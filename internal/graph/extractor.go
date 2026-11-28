@@ -236,6 +236,9 @@ func (e *Extractor) ExtractAndStore(ctx context.Context, src ExtractSource) (Ext
 			}
 		}
 		for _, relDoc := range dedupStrings(fm.Related, maxExtractedRefsPerDoc) {
+			if isNoRelationValue(relDoc) {
+				continue
+			}
 			ref, found, allowed, err := resolveDocOrSpecCached(relDoc)
 			if err != nil {
 				return report, err
@@ -255,6 +258,9 @@ func (e *Extractor) ExtractAndStore(ctx context.Context, src ExtractSource) (Ext
 			}
 		}
 		for _, supDoc := range dedupStrings(fm.Supersedes, maxExtractedRefsPerDoc) {
+			if isNoRelationValue(supDoc) {
+				continue
+			}
 			ref, found, allowed, err := resolveDocOrSpecCached(supDoc)
 			if err != nil {
 				return report, err
@@ -827,4 +833,15 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	return string(r[:maxRunes])
+}
+
+// isNoRelationValue reports whether a front matter relation value means "no
+// relation" (empty, none, null, dash, tilde, or empty list) so it does not
+// create a targetless graph edge.
+func isNoRelationValue(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "none", "null", "-", "~", "[]":
+		return true
+	}
+	return false
 }

@@ -1067,3 +1067,58 @@ func TestBackfillGenerationToleratesConcurrentChunkDeletion(t *testing.T) {
 		t.Fatalf("ChunksEmbedded = %d, want 2 (1 deleted chunk skipped cleanly)", stats.ChunksEmbedded)
 	}
 }
+
+func TestFrontMatterNoRelationValuesCreateNoEdges(t *testing.T) {
+	st := openTestPGStore(t)
+	ctx := context.Background()
+	proj, err := st.CreateProject(ctx, trOwner, pg.CreateProjectInput{Key: "NR", Name: "No relation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emb := newDeterministicEmbedder("voyage-4", 3)
+	q := NewQueue(st.Pool(), QueueConfig{BaseBackoff: 20 * time.Millisecond, WaitPollInterval: 20 * time.Millisecond})
+	w := NewWorker(WorkerConfig{Pool: st.Pool(), Queue: q, Embedder: emb, SweepInterval: 30 * time.Millisecond})
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { _ = w.Run(runCtx) }()
+
+	mk := func(name, front string) pg.RecordWriteResult {
+		t.Helper()
+		res, err := st.CreateRecord(ctx, trOwner, proj.Key, pg.CreateRecordInput{
+			Name: name, Kind: "decision", Title: name,
+			Content: "---\nkind: decision\n" + front + "---\n\n# Body\n\ntext.\n",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := q.Wait(ctx, res.IngestJobID, 5*time.Second); err != nil || r.Status != model.IngestStatusDone {
+			t.Fatalf("wait %s: %+v %v", name, r, err)
+		}
+		return res
+	}
+	old := mk("2026-10-01-1000-decision-old.md", "")
+	for i, v := range []string{"none", "None", "NULL", "-", "~", "''", "[none]", "[-, null]"} {
+		mk(fmt.Sprintf("2026-10-02-100%d-decision-nr%d.md", i, i), "supersedes: "+v+"\nrelated: "+v+"\n")
+	}
+	mk("2026-10-03-1000-decision-real.md", "supersedes: "+old.Record.Name+"\n")
+
+	var bad int
+	if err := st.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM graph_edge
+		WHERE kind IN ('supersedes', 'related') AND unresolved_target_text IS NOT NULL
+		  AND lower(btrim(unresolved_target_text, ' []''"')) IN ('', 'none', 'null', '-', '~')`).Scan(&bad); err != nil {
+		t.Fatal(err)
+	}
+	if bad != 0 {
+		t.Fatalf("%d targetless edges were created from no-relation values", bad)
+	}
+	var real int
+	if err := st.Pool().QueryRow(ctx, `
+		SELECT count(*) FROM graph_edge
+		WHERE kind = 'supersedes' AND status = 'confirmed' AND target_type = 'record' AND target_id = $1`, old.Record.ID).Scan(&real); err != nil {
+		t.Fatal(err)
+	}
+	if real != 1 {
+		t.Fatalf("the named document must still be superseded once, got %d", real)
+	}
+}

@@ -708,6 +708,11 @@ func fuseRRF(ftsHits, vecHits []chunkHit, poolLimit int) []fusedCandidate {
 			}
 			if isVec {
 				fc.vecRank = rank
+				// Prefer the vector channel's top chunk for reranking; keep the
+				// keyword chunk only when the item has no vector hit.
+				fc.chunkText = h.chunkText
+				fc.searchText = h.searchText
+				fc.sectionPath = h.sectionPath
 			} else {
 				fc.ftsRank = rank
 			}

@@ -103,6 +103,17 @@ func TestValidateAndOverlapUnit(t *testing.T) {
 	if score < 0.4 || len(shared) < 3 {
 		t.Fatalf("unexpected overlap score=%v shared=%v", score, shared)
 	}
+
+	for _, noRel := range []string{"", " ", "none", "None", "NONE", " null ", "-", "~", "[]"} {
+		if !isNoRelationValue(noRel) {
+			t.Errorf("isNoRelationValue(%q) = false, want true", noRel)
+		}
+	}
+	for _, real := range []string{"a.md", "2026-10-01-decision-example.md", "none.md", "null-check.md"} {
+		if isNoRelationValue(real) {
+			t.Errorf("isNoRelationValue(%q) = true, want false", real)
+		}
+	}
 }
 
 func TestExplicitEdgesIdempotencyAndCycleDetection(t *testing.T) {
