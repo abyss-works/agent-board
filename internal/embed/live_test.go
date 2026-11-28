@@ -74,13 +74,46 @@ func cosine(a, b []float32) float64 {
 	return dot / (math.Sqrt(na) * math.Sqrt(nb))
 }
 
+// livePacing reads AGB_LIVE_PACE (a duration slept before every call after
+// the first) and AGB_LIVE_QUERY_COUNT (how many of the queries to run). They
+// let a rate-limited account run a small sample.
+func livePacing(t *testing.T) (func(), int) {
+	t.Helper()
+	var pace time.Duration
+	if v := strings.TrimSpace(os.Getenv("AGB_LIVE_PACE")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatalf("AGB_LIVE_PACE: %v", err)
+		}
+		pace = d
+	}
+	n := len(liveQueries)
+	if v := strings.TrimSpace(os.Getenv("AGB_LIVE_QUERY_COUNT")); v != "" {
+		var c int
+		if _, err := fmt.Sscanf(v, "%d", &c); err != nil || c < 1 || c > n {
+			t.Fatalf("AGB_LIVE_QUERY_COUNT must be 1..%d", n)
+		}
+		n = c
+	}
+	first := true
+	return func() {
+		if !first && pace > 0 {
+			time.Sleep(pace)
+		}
+		first = false
+	}, n
+}
+
 func liveEmbedRerank(t *testing.T, name string, e pg.Embedder, r pg.Reranker) {
 	t.Helper()
 	ctx := context.Background()
+	wait, count := livePacing(t)
+	wait()
 	vec, _, err := e.EmbedQuery(ctx, "warm up connection")
 	if err != nil || len(vec) != 1024 {
 		t.Fatalf("%s EmbedQuery: len=%d err=%v", name, len(vec), err)
 	}
+	wait()
 	docs, u, err := e.EmbedDocuments(ctx, liveDocs)
 	if err != nil || len(docs) != len(liveDocs) || len(docs[0]) != 1024 {
 		t.Fatalf("%s EmbedDocuments: n=%d err=%v", name, len(docs), err)
@@ -92,13 +125,15 @@ func liveEmbedRerank(t *testing.T, name string, e pg.Embedder, r pg.Reranker) {
 	for i, d := range liveDocs {
 		rdocs[i] = pg.RerankDocument{ID: fmt.Sprintf("d%d", i), Text: d}
 	}
-	for _, q := range liveQueries {
+	for _, q := range liveQueries[:count] {
+		wait()
 		start := time.Now()
 		v, _, err := e.EmbedQuery(ctx, q)
 		embedLat = append(embedLat, time.Since(start))
 		if err != nil || len(v) != 1024 {
 			t.Fatalf("%s EmbedQuery(%q): len=%d err=%v", name, q, len(v), err)
 		}
+		wait()
 		start = time.Now()
 		res, _, err := r.Rerank(ctx, q, rdocs, 3)
 		rerankLat = append(rerankLat, time.Since(start))
@@ -166,31 +201,34 @@ func TestLiveOpenRouterOnlyProviders(t *testing.T) {
 }
 
 // TestLiveVectorSpaceMatches compares the same inputs embedded by both paths.
+// It makes two Voyage calls (one query, one document batch) so it fits a
+// rate-limited account.
 func TestLiveVectorSpaceMatches(t *testing.T) {
 	vk := liveKey(t, "AGB_LIVE_VOYAGE_API_KEY")
 	ok := liveKey(t, "AGB_LIVE_OPENROUTER_API_KEY")
 	ve := NewVoyageEmbedder(VoyageEmbedderConfig{APIKey: vk})
 	oe := NewOpenRouterEmbedder(OpenRouterEmbedderConfig{APIKey: ok})
 	ctx := context.Background()
-	var qmin, dmin = 1.0, 1.0
-	for _, q := range liveQueries[:8] {
-		a, _, err1 := ve.EmbedQuery(ctx, q)
-		b, _, err2 := oe.EmbedQuery(ctx, q)
-		if err := errors.Join(err1, err2); err != nil {
-			t.Fatal(err)
-		}
-		qmin = math.Min(qmin, cosine(a, b))
+	wait, _ := livePacing(t)
+	wait()
+	qa, _, err1 := ve.EmbedQuery(ctx, liveQueries[0])
+	qb, _, err2 := oe.EmbedQuery(ctx, liveQueries[0])
+	if err := errors.Join(err1, err2); err != nil {
+		t.Fatal(err)
 	}
+	wait()
 	da, _, err1 := ve.EmbedDocuments(ctx, liveDocs)
 	db, _, err2 := oe.EmbedDocuments(ctx, liveDocs)
 	if err := errors.Join(err1, err2); err != nil {
 		t.Fatal(err)
 	}
+	dmin := 1.0
 	for i := range da {
 		dmin = math.Min(dmin, cosine(da[i], db[i]))
 	}
-	t.Logf("cosine(voyage, openrouter): query min=%.6f document min=%.6f", qmin, dmin)
-	if qmin < 0.99 || dmin < 0.99 {
-		t.Fatalf("vector spaces differ: query min=%.4f doc min=%.4f", qmin, dmin)
+	qcos := cosine(qa, qb)
+	t.Logf("cosine(voyage, openrouter): query=%.6f document min=%.6f over %d documents", qcos, dmin, len(da))
+	if qcos < 0.99 || dmin < 0.99 {
+		t.Fatalf("vector spaces differ: query=%.4f doc min=%.4f", qcos, dmin)
 	}
 }
