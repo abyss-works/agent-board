@@ -434,3 +434,72 @@ func TestLoadContextEngineConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadOpenRouterFallbackConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+
+	cfg, err := Load(with())
+	if err != nil || cfg.ContextEngine.SemanticEnabled() {
+		t.Fatalf("no keys: semantic must be off, err=%v", err)
+	}
+
+	cfg, err = Load(with("AGB_OPENROUTER_API_KEY", "  or-test-key-value  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce := cfg.ContextEngine
+	if ce.VoyageEnabled() || !ce.OpenRouterEnabled() || !ce.SemanticEnabled() || ce.OpenRouterAPIKey != "or-test-key-value" {
+		t.Fatalf("openrouter only: %+v", ce)
+	}
+
+	cfg, err = Load(with(
+		"AGB_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1",
+		"AGB_OPENROUTER_EMBED_MODEL", "mongodb/voyage-4",
+		"AGB_OPENROUTER_RERANK_MODEL", "mongodb/rerank-3-lite",
+		"AGB_EMBED_QUERY_TIMEOUT", "700ms",
+		"AGB_EMBED_INDEX_TIMEOUT", "12s",
+		"AGB_EMBED_AUTH_COOLDOWN", "5m",
+		"AGB_EMBED_SOFT_COOLDOWN", "20s",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce = cfg.ContextEngine
+	if ce.EmbedQueryTimeout != 700*time.Millisecond || ce.EmbedIndexTimeout != 12*time.Second ||
+		ce.EmbedAuthCooldown != 5*time.Minute || ce.EmbedSoftCooldown != 20*time.Second ||
+		ce.OpenRouterEmbedModel != "mongodb/voyage-4" {
+		t.Fatalf("overrides: %+v", ce)
+	}
+
+	const secretKey = "or-ultra-secret-key-999"
+	if _, err := Load(with("AGB_OPENROUTER_API_KEY", secretKey+"\ninjected")); err == nil ||
+		!strings.Contains(err.Error(), "AGB_OPENROUTER_API_KEY") || strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("control-char key err = %v", err)
+	}
+	for name, badURL := range map[string]string{
+		"ftp scheme": "ftp://example.com/v1",
+		"userinfo":   "https://user:" + secretKey + "@example.com/v1",
+	} {
+		if _, err := Load(with("AGB_OPENROUTER_BASE_URL", badURL)); err == nil ||
+			!strings.Contains(err.Error(), "AGB_OPENROUTER_BASE_URL") || strings.Contains(err.Error(), secretKey) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	for _, name := range []string{"AGB_EMBED_QUERY_TIMEOUT", "AGB_EMBED_INDEX_TIMEOUT", "AGB_EMBED_AUTH_COOLDOWN", "AGB_EMBED_SOFT_COOLDOWN"} {
+		for _, bad := range []string{"0s", "-1s", "soon"} {
+			if _, err := Load(with(name, bad)); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("%s=%q: err = %v", name, bad, err)
+			}
+		}
+	}
+}

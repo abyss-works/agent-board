@@ -46,16 +46,32 @@ type Config struct {
 // ContextEngine configures optional external model adapters and retrieval
 // tuning for the PostgreSQL context query engine.
 type ContextEngine struct {
-	VoyageAPIKey            string
-	VoyageBaseURL           string
-	VoyageEmbedModel        string
-	VoyageRerankModel       string
+	VoyageAPIKey          string
+	VoyageBaseURL         string
+	VoyageEmbedModel      string
+	VoyageRerankModel     string
+	OpenRouterAPIKey      string
+	OpenRouterBaseURL     string
+	OpenRouterEmbedModel  string
+	OpenRouterRerankModel string
+	// Fallback tuning; zero keeps the adapter defaults.
+	EmbedQueryTimeout       time.Duration
+	EmbedIndexTimeout       time.Duration
+	EmbedAuthCooldown       time.Duration
+	EmbedSoftCooldown       time.Duration
 	ContextConfidenceCutoff float64
 	RerankTimeout           time.Duration
 }
 
 // VoyageEnabled reports whether Voyage AI credentials are configured.
 func (c ContextEngine) VoyageEnabled() bool { return c.VoyageAPIKey != "" }
+
+// OpenRouterEnabled reports whether OpenRouter credentials are configured.
+func (c ContextEngine) OpenRouterEnabled() bool { return c.OpenRouterAPIKey != "" }
+
+// SemanticEnabled reports whether any model provider is configured. Without
+// one the server runs keyword search only.
+func (c ContextEngine) SemanticEnabled() bool { return c.VoyageEnabled() || c.OpenRouterEnabled() }
 
 // UsePostgres reports whether the server is configured to run on PostgreSQL.
 func (c *Config) UsePostgres() bool { return c.DatabaseURL != "" }
@@ -128,6 +144,10 @@ func Load(getenv func(string) string) (*Config, error) {
 			VoyageBaseURL:           strings.TrimSpace(getenv("AGB_VOYAGE_BASE_URL")),
 			VoyageEmbedModel:        strings.TrimSpace(getenv("AGB_VOYAGE_EMBED_MODEL")),
 			VoyageRerankModel:       strings.TrimSpace(getenv("AGB_VOYAGE_RERANK_MODEL")),
+			OpenRouterAPIKey:        strings.TrimSpace(getenv("AGB_OPENROUTER_API_KEY")),
+			OpenRouterBaseURL:       strings.TrimSpace(getenv("AGB_OPENROUTER_BASE_URL")),
+			OpenRouterEmbedModel:    strings.TrimSpace(getenv("AGB_OPENROUTER_EMBED_MODEL")),
+			OpenRouterRerankModel:   strings.TrimSpace(getenv("AGB_OPENROUTER_RERANK_MODEL")),
 			ContextConfidenceCutoff: DefaultContextConfidenceCutoff,
 			RerankTimeout:           DefaultRerankTimeout,
 		},
@@ -237,6 +257,32 @@ func Load(getenv func(string) string) (*Config, error) {
 	if cfg.ContextEngine.VoyageBaseURL != "" {
 		if err := validateHTTPBaseURL("AGB_VOYAGE_BASE_URL", cfg.ContextEngine.VoyageBaseURL); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if strings.ContainsAny(cfg.ContextEngine.OpenRouterAPIKey, "\r\n\x00") {
+		errs = append(errs, errors.New("AGB_OPENROUTER_API_KEY must not contain control characters"))
+	}
+	if cfg.ContextEngine.OpenRouterBaseURL != "" {
+		if err := validateHTTPBaseURL("AGB_OPENROUTER_BASE_URL", cfg.ContextEngine.OpenRouterBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, d := range []struct {
+		env string
+		dst *time.Duration
+	}{
+		{"AGB_EMBED_QUERY_TIMEOUT", &cfg.ContextEngine.EmbedQueryTimeout},
+		{"AGB_EMBED_INDEX_TIMEOUT", &cfg.ContextEngine.EmbedIndexTimeout},
+		{"AGB_EMBED_AUTH_COOLDOWN", &cfg.ContextEngine.EmbedAuthCooldown},
+		{"AGB_EMBED_SOFT_COOLDOWN", &cfg.ContextEngine.EmbedSoftCooldown},
+	} {
+		if v := strings.TrimSpace(getenv(d.env)); v != "" {
+			dur, err := time.ParseDuration(v)
+			if err != nil || dur <= 0 {
+				errs = append(errs, fmt.Errorf("%s must be a positive duration, got %q", d.env, previewValue(v)))
+			} else {
+				*d.dst = dur
+			}
 		}
 	}
 	if v := strings.TrimSpace(getenv("AGB_CONTEXT_CONFIDENCE_CUTOFF")); v != "" {

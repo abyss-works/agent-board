@@ -120,7 +120,7 @@ curl -fsS https://<서비스 도메인>/v1/health
 |---|---|
 | 서비스 `pg` | `deploy/pg/Dockerfile`(PostgreSQL 17 + pgvector + PGroonga). 호스트 포트를 열지 않고 `agb` 서비스만 접속한다. 메모리 상한 1g. 데이터는 볼륨 `agb-pg-data`. |
 | 서비스 `agb` | 루트 `Dockerfile`의 `runtime-pg` 단계 이미지. 백업이 `pg_dump`를 실행하므로 PostgreSQL 17 클라이언트가 들어 있다. 기본 단계(distroless, SQLite 모드)와 별개다. 메모리 상한 512m. |
-| 환경 변수 | `AGB_PG_PASSWORD`(URL에 들어가므로 URL에 안전한 문자만), `AGB_TOKEN`, `AGB_ACTORS`, `AGB_IMAGE_TAG`, 선택 `AGB_VOYAGE_API_KEY`(없으면 키워드 검색만), `AGB_BACKUP_*`. 값은 배포 때 환경에서 읽고 파일에 적지 않는다. |
+| 환경 변수 | `AGB_PG_PASSWORD`(URL에 들어가므로 URL에 안전한 문자만), `AGB_TOKEN`, `AGB_ACTORS`, `AGB_IMAGE_TAG`, 선택 `AGB_VOYAGE_API_KEY`(1차)와 `AGB_OPENROUTER_API_KEY`(폴백, Voyage 키 없이 단독으로도 동작. 둘 다 없으면 키워드 검색만), `AGB_OPENROUTER_BASE_URL`, `AGB_OPENROUTER_EMBED_MODEL`, `AGB_OPENROUTER_RERANK_MODEL`, 조회·색인 지연 상한 `AGB_EMBED_QUERY_TIMEOUT`(기본 600ms)·`AGB_EMBED_INDEX_TIMEOUT`(기본 10s), 냉각 시간 `AGB_EMBED_AUTH_COOLDOWN`(기본 10m)·`AGB_EMBED_SOFT_COOLDOWN`(기본 30s), `AGB_BACKUP_*`. 값은 배포 때 환경에서 읽고 파일에 적지 않는다. |
 | 백업 | `AGB_BACKUP_BUCKET`을 주면 한 시간마다(바뀐 것이 있을 때만) `pg_dump -Fc` 결과를 `<prefix>/agb-<시각>.pgdump`로 올리고 보존 기간이 지난 것을 지운다. 보존 기간 계산은 SQLite 스냅샷(`.db.gz`)과 같은 접두어 아래에서 함께 적용된다. |
 | 복원 | 객체를 내려받아 빈 데이터베이스에 `pg_restore --clean --if-exists --no-owner --dbname=<DB> < agb-<시각>.pgdump`. 확장(`vector`, `pgroonga`)은 아카이브가 만들므로 슈퍼유저 역할이 필요하다. |
 
@@ -134,3 +134,13 @@ PostgreSQL 모드 서버는 SQLite 모드의 조회·목록·쓰기 경로를 �
 - 이슈의 `parent`는 `source_issue_key`를 가진 에픽으로, `depends_on`은 확정된 `depends_on` 간선으로 저장된다.
 - `acknowledged`는 지원하지 않는다.
 - 유사(`similar`) 간선과 의미 검색 결과는 임베딩이 켜져 있을 때만 나온다.
+
+### 임베딩·리랭커 경로와 폴백
+
+임베딩(`voyage-4`)과 리랭킹(`rerank-3-lite`)은 Voyage 직결을 1차로, OpenRouter(`mongodb/voyage-4`, `mongodb/rerank-3-lite`)를 폴백으로 쓴다. 두 경로는 같은 모델과 차원(1024)이어야 하며 다르면 서버가 기동하지 않는다.
+
+- 폴백 조건: Voyage 키 미설정, HTTP 401·402·403, 429, 5xx, 전송 오류, 1차 호출의 지연 상한 초과.
+- 401·402·403이면 `AGB_EMBED_AUTH_COOLDOWN` 동안, 429·5xx·지연이면 `AGB_EMBED_SOFT_COOLDOWN` 동안 Voyage를 건너뛴다. 상태는 프로세스 메모리에만 있어 재시작하면 초기화된다.
+- 두 경로가 모두 실패하면 조회는 PGroonga 단독과 RRF로, 색인은 재시도와 `dead_letter`로 처리한다.
+- 컨텍스트 조회 응답의 `embed_provider`, `rerank_provider`가 실제로 쓴 경로(`voyage` 또는 `openrouter`)를 보여 준다. 캐시에서 답한 질의 임베딩은 비어 있다.
+- 폴백이 일어나면 서버 로그에 `model provider fallback`이 `operation`, `from`, `to`, `reason`과 함께 남는다. 키와 주소는 남기지 않는다.

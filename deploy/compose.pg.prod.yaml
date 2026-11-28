@@ -6,7 +6,10 @@ name: agb
 # Every secret is read from the environment at deploy time; nothing is written in this file.
 #   AGB_PG_PASSWORD   password of the database role agb (URL-safe characters only, it is placed in a URL)
 #   AGB_TOKEN, AGB_ACTORS            as in compose.prod.yaml
-#   AGB_VOYAGE_API_KEY               embeddings and reranking; leave empty to run keyword search only
+#   AGB_VOYAGE_API_KEY               embeddings and reranking, primary path
+#   AGB_OPENROUTER_API_KEY           same models through OpenRouter, fallback path; it also works
+#                                    alone when the Voyage key is empty. With neither key the server
+#                                    runs keyword search only.
 #   AGB_BACKUP_*                     object store of the pg_dump backups
 
 services:
@@ -54,6 +57,14 @@ services:
       AGB_VOYAGE_BASE_URL: ${AGB_VOYAGE_BASE_URL:-}
       AGB_VOYAGE_EMBED_MODEL: ${AGB_VOYAGE_EMBED_MODEL:-}
       AGB_VOYAGE_RERANK_MODEL: ${AGB_VOYAGE_RERANK_MODEL:-}
+      AGB_OPENROUTER_API_KEY: ${AGB_OPENROUTER_API_KEY:-}
+      AGB_OPENROUTER_BASE_URL: ${AGB_OPENROUTER_BASE_URL:-}
+      AGB_OPENROUTER_EMBED_MODEL: ${AGB_OPENROUTER_EMBED_MODEL:-}
+      AGB_OPENROUTER_RERANK_MODEL: ${AGB_OPENROUTER_RERANK_MODEL:-}
+      AGB_EMBED_QUERY_TIMEOUT: ${AGB_EMBED_QUERY_TIMEOUT:-}
+      AGB_EMBED_INDEX_TIMEOUT: ${AGB_EMBED_INDEX_TIMEOUT:-}
+      AGB_EMBED_AUTH_COOLDOWN: ${AGB_EMBED_AUTH_COOLDOWN:-}
+      AGB_EMBED_SOFT_COOLDOWN: ${AGB_EMBED_SOFT_COOLDOWN:-}
       AGB_BACKUP_BUCKET: ${AGB_BACKUP_BUCKET:-}
       AGB_BACKUP_ENDPOINT: ${AGB_BACKUP_ENDPOINT:-}
       AGB_BACKUP_ACCESS_KEY_ID: ${AGB_BACKUP_ACCESS_KEY_ID:-}

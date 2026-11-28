@@ -565,6 +565,8 @@ type Usage struct {
 	PromptTokens int
 	TotalTokens  int
 	Latency      time.Duration
+	// Provider names the path that served the call ("voyage", "openrouter").
+	Provider string
 }
 
 // NormalizeInput carries raw source content for normalization.
@@ -692,6 +694,8 @@ type ContextQueryResponse struct {
 	Reranked        bool          `json:"reranked"`
 	FallbackUsed    bool          `json:"fallback_used"`
 	FallbackMode    string        `json:"fallback_mode"`
+	EmbedProvider   string        `json:"embed_provider,omitempty"`
+	RerankProvider  string        `json:"rerank_provider,omitempty"`
 	TimingMS        ContextTiming `json:"timing_ms"`
 	Items           []ContextItem `json:"items"`
 }

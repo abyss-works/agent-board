@@ -188,21 +188,33 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 
 	pgEmbedder := opts.PGEmbedder
 	pgReranker := opts.PGReranker
-	if cfg.ContextEngine.VoyageEnabled() {
+	if cfg.ContextEngine.SemanticEnabled() && (pgEmbedder == nil || pgReranker == nil) {
+		ce := cfg.ContextEngine
+		providers, err := embed.NewProviders(embed.ProviderConfig{
+			VoyageAPIKey:          ce.VoyageAPIKey,
+			VoyageBaseURL:         ce.VoyageBaseURL,
+			VoyageEmbedModel:      ce.VoyageEmbedModel,
+			VoyageRerankModel:     ce.VoyageRerankModel,
+			OpenRouterAPIKey:      ce.OpenRouterAPIKey,
+			OpenRouterBaseURL:     ce.OpenRouterBaseURL,
+			OpenRouterEmbedModel:  ce.OpenRouterEmbedModel,
+			OpenRouterRerankModel: ce.OpenRouterRerankModel,
+			RerankTimeout:         ce.RerankTimeout,
+			QueryTimeout:          ce.EmbedQueryTimeout,
+			IndexTimeout:          ce.EmbedIndexTimeout,
+			AuthCooldown:          ce.EmbedAuthCooldown,
+			SoftCooldown:          ce.EmbedSoftCooldown,
+			Logger:                opts.Logger,
+		})
+		if err != nil {
+			_ = pgs.Close()
+			return nil, err
+		}
 		if pgEmbedder == nil {
-			pgEmbedder = embed.NewVoyageEmbedder(embed.VoyageEmbedderConfig{
-				BaseURL: cfg.ContextEngine.VoyageBaseURL,
-				APIKey:  cfg.ContextEngine.VoyageAPIKey,
-				Model:   cfg.ContextEngine.VoyageEmbedModel,
-			})
+			pgEmbedder = providers.Embedder
 		}
 		if pgReranker == nil {
-			pgReranker = embed.NewVoyageReranker(embed.VoyageRerankerConfig{
-				BaseURL: cfg.ContextEngine.VoyageBaseURL,
-				APIKey:  cfg.ContextEngine.VoyageAPIKey,
-				Model:   cfg.ContextEngine.VoyageRerankModel,
-				Timeout: cfg.ContextEngine.RerankTimeout,
-			})
+			pgReranker = providers.Reranker
 		}
 	}
 
@@ -231,7 +243,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 		Logger:        opts.Logger,
 		PGStore:       pgs,
 		GraphStore:    graphStore,
-		PGSemantic:    cfg.ContextEngine.VoyageEnabled() || opts.PGEmbedder != nil,
+		PGSemantic:    cfg.ContextEngine.SemanticEnabled() || opts.PGEmbedder != nil,
 		IngestQueue:   ingestQueue,
 		ContextEngine: contextEngine,
 		Web:           web,

@@ -305,7 +305,7 @@ func (e *VoyageEmbedder) embed(ctx context.Context, texts []string, inputType st
 
 	endpoint := e.baseURL + "/embeddings"
 	start := time.Now()
-	raw, err := doVoyageJSON(ctx, e.httpClient, endpoint, e.apiKey, reqBody, "embed", e.timeout, e.maxRetries, e.retryBaseDelay)
+	raw, err := doProviderJSON(ctx, VoyageProvider, e.httpClient, endpoint, e.apiKey, reqBody, "embed", e.timeout, e.maxRetries, e.retryBaseDelay)
 	usage := pg.Usage{Latency: time.Since(start)}
 	if err != nil {
 		return nil, usage, err
@@ -502,7 +502,7 @@ func (r *VoyageReranker) Rerank(ctx context.Context, query string, docs []pg.Rer
 
 	endpoint := r.baseURL + "/rerank"
 	start := time.Now()
-	raw, err := doVoyageJSON(ctx, r.httpClient, endpoint, r.apiKey, reqBody, "rerank", r.timeout, r.maxRetries, r.retryBaseDelay)
+	raw, err := doProviderJSON(ctx, VoyageProvider, r.httpClient, endpoint, r.apiKey, reqBody, "rerank", r.timeout, r.maxRetries, r.retryBaseDelay)
 	usage := pg.Usage{Latency: time.Since(start)}
 	if err != nil {
 		return nil, usage, err
@@ -615,8 +615,9 @@ func validateVoyageConfig(baseURL, apiKey string) error {
 	return nil
 }
 
-func doVoyageJSON(
+func doProviderJSON(
 	ctx context.Context,
+	provider string,
 	hc *http.Client,
 	endpoint, apiKey string,
 	body []byte,
@@ -637,7 +638,7 @@ func doVoyageJSON(
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, classifyTransportError(ctx.Err(), op, apiKey)
+				return nil, classifyTransportError(ctx.Err(), provider, op, apiKey)
 			case <-timer.C:
 			}
 		}
@@ -654,9 +655,9 @@ func doVoyageJSON(
 				cancel()
 			}
 			return nil, &APIError{
-				Provider:  VoyageProvider,
+				Provider:  provider,
 				Operation: op,
-				Message:   sanitizeText(fmt.Sprintf("voyage %s: build request: %v", op, err), apiKey),
+				Message:   sanitizeText(fmt.Sprintf("%s %s: build request: %v", provider, op, err), apiKey),
 				Sentinels: []error{ErrInvalidConfig},
 			}
 		}
@@ -668,7 +669,7 @@ func doVoyageJSON(
 			if cancel != nil {
 				cancel()
 			}
-			apiErr := classifyTransportError(err, op, apiKey)
+			apiErr := classifyTransportError(err, provider, op, apiKey)
 			lastErr = apiErr
 			if apiErr.Retryable && attempt < maxRetries && ctx.Err() == nil {
 				continue
@@ -682,7 +683,7 @@ func doVoyageJSON(
 			cancel()
 		}
 		if readErr != nil {
-			apiErr := classifyTransportError(readErr, op, apiKey)
+			apiErr := classifyTransportError(readErr, provider, op, apiKey)
 			lastErr = apiErr
 			if apiErr.Retryable && attempt < maxRetries && ctx.Err() == nil {
 				continue
@@ -694,7 +695,7 @@ func doVoyageJSON(
 			return raw, nil
 		}
 
-		apiErr := classifyStatusError(resp.StatusCode, resp.Status, raw, op, apiKey)
+		apiErr := classifyStatusError(resp.StatusCode, resp.Status, raw, provider, op, apiKey)
 		lastErr = apiErr
 		if apiErr.Retryable && attempt < maxRetries && ctx.Err() == nil {
 			continue
@@ -704,11 +705,11 @@ func doVoyageJSON(
 	return nil, lastErr
 }
 
-func classifyTransportError(err error, op, apiKey string) *APIError {
-	sanitized := sanitizeText(fmt.Sprintf("voyage %s: %v", op, err), apiKey)
+func classifyTransportError(err error, provider, op, apiKey string) *APIError {
+	sanitized := sanitizeText(fmt.Sprintf("%s %s: %v", provider, op, err), apiKey)
 	if errors.Is(err, context.Canceled) {
 		return &APIError{
-			Provider:  VoyageProvider,
+			Provider:  provider,
 			Operation: op,
 			Retryable: false,
 			Message:   sanitized,
@@ -719,7 +720,7 @@ func classifyTransportError(err error, op, apiKey string) *APIError {
 	isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 	if isTimeout {
 		return &APIError{
-			Provider:  VoyageProvider,
+			Provider:  provider,
 			Operation: op,
 			Retryable: true,
 			Timeout:   true,
@@ -728,7 +729,7 @@ func classifyTransportError(err error, op, apiKey string) *APIError {
 		}
 	}
 	return &APIError{
-		Provider:  VoyageProvider,
+		Provider:  provider,
 		Operation: op,
 		Retryable: true,
 		Message:   sanitized,
@@ -736,9 +737,9 @@ func classifyTransportError(err error, op, apiKey string) *APIError {
 	}
 }
 
-func classifyStatusError(code int, status string, raw []byte, op, apiKey string) *APIError {
+func classifyStatusError(code int, status string, raw []byte, provider, op, apiKey string) *APIError {
 	msg := sanitizeText(extractVoyageErrorMessage(raw), apiKey)
-	detail := sanitizeText(fmt.Sprintf("voyage %s: HTTP %s", op, status), apiKey)
+	detail := sanitizeText(fmt.Sprintf("%s %s: HTTP %s", provider, op, status), apiKey)
 	if msg != "" {
 		detail += ": " + shorten(msg, 200)
 	}
@@ -746,7 +747,7 @@ func classifyStatusError(code int, status string, raw []byte, op, apiKey string)
 	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
 		return &APIError{
-			Provider:   VoyageProvider,
+			Provider:   provider,
 			Operation:  op,
 			StatusCode: code,
 			Retryable:  false,
@@ -755,7 +756,7 @@ func classifyStatusError(code int, status string, raw []byte, op, apiKey string)
 		}
 	case code == http.StatusTooManyRequests:
 		return &APIError{
-			Provider:   VoyageProvider,
+			Provider:   provider,
 			Operation:  op,
 			StatusCode: code,
 			Retryable:  true,
@@ -764,7 +765,7 @@ func classifyStatusError(code int, status string, raw []byte, op, apiKey string)
 		}
 	case code == http.StatusRequestTimeout || code == http.StatusGatewayTimeout:
 		return &APIError{
-			Provider:   VoyageProvider,
+			Provider:   provider,
 			Operation:  op,
 			StatusCode: code,
 			Retryable:  true,
@@ -774,7 +775,7 @@ func classifyStatusError(code int, status string, raw []byte, op, apiKey string)
 		}
 	case code >= 500:
 		return &APIError{
-			Provider:   VoyageProvider,
+			Provider:   provider,
 			Operation:  op,
 			StatusCode: code,
 			Retryable:  true,
@@ -783,7 +784,7 @@ func classifyStatusError(code int, status string, raw []byte, op, apiKey string)
 		}
 	default:
 		return &APIError{
-			Provider:   VoyageProvider,
+			Provider:   provider,
 			Operation:  op,
 			StatusCode: code,
 			Retryable:  false,

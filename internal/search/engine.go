@@ -159,7 +159,7 @@ func (e *Engine) Query(ctx context.Context, req pg.ContextQueryRequest) (pg.Cont
 	// Stage 1: Query embedding cache lookup (or embed + upsert on miss).
 	embedStart := time.Now()
 	normQuery := NormalizeQuery(req.Query)
-	activeGenID, queryVecLit, cacheHit, embedFailed := e.resolveQueryEmbedding(ctx, normQuery)
+	activeGenID, queryVecLit, cacheHit, embedFailed := e.resolveQueryEmbedding(ctx, normQuery, &resp.EmbedProvider)
 	resp.CacheHit = cacheHit
 	resp.TimingMS.Embed = msSince(embedStart)
 	if embedFailed {
@@ -197,7 +197,7 @@ func (e *Engine) Query(ctx context.Context, req pg.ContextQueryRequest) (pg.Cont
 	// Stage 3: Dedicated cross-encoder reranker with bounded timeout and RRF fallback.
 	rerankStart := time.Now()
 	if e.reranker != nil {
-		rerankedCandidates, rErr := e.rerankWithTimeout(ctx, req.Query, candidates)
+		rerankedCandidates, rErr := e.rerankWithTimeout(ctx, req.Query, candidates, &resp.RerankProvider)
 		if rErr != nil {
 			if ctx.Err() != nil {
 				return pg.ContextQueryResponse{}, ctx.Err()
@@ -410,7 +410,7 @@ func (e *Engine) resolveProjectScope(ctx context.Context, projectKey string, inc
 	return ids, rows.Err()
 }
 
-func (e *Engine) resolveQueryEmbedding(ctx context.Context, normQuery string) (genID int64, vecLit string, cacheHit bool, embedFailed bool) {
+func (e *Engine) resolveQueryEmbedding(ctx context.Context, normQuery string, provider *string) (genID int64, vecLit string, cacheHit bool, embedFailed bool) {
 	var dims int
 	err := e.pool.QueryRow(ctx, `
 		SELECT id, dimensions
@@ -452,11 +452,12 @@ func (e *Engine) resolveQueryEmbedding(ctx context.Context, normQuery string) (g
 	embedCtx, cancel := context.WithTimeout(ctx, e.embedTimeout)
 	defer cancel()
 
-	vec, _, err := e.embedder.EmbedQuery(embedCtx, normQuery)
+	vec, usage, err := e.embedder.EmbedQuery(embedCtx, normQuery)
 	if err != nil {
 		e.logger.Warn("query embedding failed; falling back to fts", "err", err)
 		return genID, "", false, true
 	}
+	*provider = usage.Provider
 	lit, err := embed.FormatVectorChecked(vec, dims)
 	if err != nil {
 		e.logger.Warn("query embedding vector invalid; falling back to fts", "err", err)
@@ -737,7 +738,7 @@ func fuseRRF(ftsHits, vecHits []chunkHit, poolLimit int) []fusedCandidate {
 	return out
 }
 
-func (e *Engine) rerankWithTimeout(ctx context.Context, query string, candidates []fusedCandidate) ([]fusedCandidate, error) {
+func (e *Engine) rerankWithTimeout(ctx context.Context, query string, candidates []fusedCandidate, provider *string) ([]fusedCandidate, error) {
 	rerankCtx, cancel := context.WithTimeout(ctx, e.rerankTimeout)
 	defer cancel()
 
@@ -749,10 +750,11 @@ func (e *Engine) rerankWithTimeout(ctx context.Context, query string, candidates
 		}
 	}
 
-	results, _, err := e.reranker.Rerank(rerankCtx, query, docs, len(docs))
+	results, usage, err := e.reranker.Rerank(rerankCtx, query, docs, len(docs))
 	if err != nil {
 		return nil, err
 	}
+	*provider = usage.Provider
 	if len(results) == 0 {
 		return nil, errors.New("reranker returned empty results")
 	}

@@ -181,7 +181,7 @@ func (d *deterministicEmbedder) EmbedQuery(_ context.Context, query string) ([]f
 	if d.failQuery.Load() {
 		return nil, pg.Usage{}, embed.ErrUpstream
 	}
-	return d.vecFor(query), pg.Usage{}, nil
+	return d.vecFor(query), pg.Usage{Provider: "openrouter"}, nil
 }
 
 type mockReranker struct {
@@ -386,7 +386,7 @@ func TestContextEngineKoreanParticlesHybridCacheCutoffFallbackAndGraph(t *testin
 				}
 				out[i] = pg.RerankResult{Index: i, ID: d.ID, Score: score}
 			}
-			return out, pg.Usage{}, nil
+			return out, pg.Usage{Provider: "voyage"}, nil
 		},
 	}
 	engCutoff := NewEngine(EngineConfig{
@@ -400,6 +400,9 @@ func TestContextEngineKoreanParticlesHybridCacheCutoffFallbackAndGraph(t *testin
 	resCut, err := engCutoff.Query(ctx, pg.ContextQueryRequest{Query: "비밀번호를", Project: proj.Key})
 	if err != nil {
 		t.Fatalf("high-gap rerank Query: %v", err)
+	}
+	if resCut.RerankProvider != "voyage" || (!resCut.CacheHit && resCut.EmbedProvider != "openrouter") {
+		t.Fatalf("providers not reported: embed=%q rerank=%q cache=%v", resCut.EmbedProvider, resCut.RerankProvider, resCut.CacheHit)
 	}
 	if !resCut.Reranked || !resCut.CutoffApplied || len(resCut.Items) != 1 || resCut.ConfidenceGap < 0.15 {
 		t.Fatalf("expected single-item cutoff, got reranked=%v cutoff=%v len=%d gap=%v",
