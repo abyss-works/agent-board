@@ -223,6 +223,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 		Queue:      ingestQueue,
 		GraphStore: graphStore,
 		Embedder:   pgEmbedder,
+		Chunker:    ingest.NewSemanticChunker(ingest.ChunkerConfig{HeaderTags: cfg.ContextEngine.IndexHeaderTags}),
 		Logger:     opts.Logger,
 	})
 	contextEngine := search.NewEngine(search.EngineConfig{
@@ -232,6 +233,10 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 		Reranker:        pgReranker,
 		CutoffThreshold: cfg.ContextEngine.ContextConfidenceCutoff,
 		RerankTimeout:   cfg.ContextEngine.RerankTimeout,
+		ChannelLimit:    cfg.ContextEngine.ChannelLimit,
+		PoolLimit:       cfg.ContextEngine.PoolLimit,
+		ExpandTop:       cfg.ContextEngine.ExpandTop,
+		ExpandMax:       cfg.ContextEngine.ExpandMax,
 		Logger:          opts.Logger,
 	})
 

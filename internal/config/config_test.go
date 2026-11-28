@@ -503,3 +503,35 @@ func TestLoadOpenRouterFallbackConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadRetrievalTuningConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+	cfg, err := Load(with())
+	ce := cfg.ContextEngine
+	if err != nil || ce.ChannelLimit != 0 || ce.PoolLimit != 0 || ce.ExpandTop != 0 || ce.ExpandMax != 0 || ce.IndexHeaderTags {
+		t.Fatalf("defaults must stay off: %+v err=%v", ce, err)
+	}
+	cfg, err = Load(with("AGB_CONTEXT_CHANNEL_LIMIT", "100", "AGB_CONTEXT_POOL_LIMIT", "50", "AGB_CONTEXT_EXPAND_TOP", "5", "AGB_CONTEXT_EXPAND_MAX", "12", "AGB_INDEX_HEADER_TAGS", "true"))
+	ce = cfg.ContextEngine
+	if err != nil || ce.ChannelLimit != 100 || ce.PoolLimit != 50 || ce.ExpandTop != 5 || ce.ExpandMax != 12 || !ce.IndexHeaderTags {
+		t.Fatalf("overrides: %+v err=%v", ce, err)
+	}
+	for _, c := range []struct{ name, val string }{
+		{"AGB_CONTEXT_CHANNEL_LIMIT", "0"}, {"AGB_CONTEXT_CHANNEL_LIMIT", "501"}, {"AGB_CONTEXT_POOL_LIMIT", "-1"},
+		{"AGB_CONTEXT_POOL_LIMIT", "x"}, {"AGB_CONTEXT_EXPAND_TOP", "26"}, {"AGB_CONTEXT_EXPAND_MAX", "0"}, {"AGB_INDEX_HEADER_TAGS", "maybe"},
+	} {
+		if _, err := Load(with(c.name, c.val)); err == nil || !strings.Contains(err.Error(), c.name) {
+			t.Errorf("%s=%q: err = %v", c.name, c.val, err)
+		}
+	}
+}

@@ -55,10 +55,17 @@ type ContextEngine struct {
 	OpenRouterEmbedModel  string
 	OpenRouterRerankModel string
 	// Fallback tuning; zero keeps the adapter defaults.
-	EmbedQueryTimeout       time.Duration
-	EmbedIndexTimeout       time.Duration
-	EmbedAuthCooldown       time.Duration
-	EmbedSoftCooldown       time.Duration
+	EmbedQueryTimeout time.Duration
+	EmbedIndexTimeout time.Duration
+	EmbedAuthCooldown time.Duration
+	EmbedSoftCooldown time.Duration
+	// Retrieval tuning; zero keeps the engine defaults (40 chunks per channel,
+	// 25 pool items, no neighbor expansion, plain chunk headers).
+	ChannelLimit            int
+	PoolLimit               int
+	ExpandTop               int
+	ExpandMax               int
+	IndexHeaderTags         bool
 	ContextConfidenceCutoff float64
 	RerankTimeout           time.Duration
 }
@@ -283,6 +290,33 @@ func Load(getenv func(string) string) (*Config, error) {
 			} else {
 				*d.dst = dur
 			}
+		}
+	}
+	for _, n := range []struct {
+		env      string
+		dst      *int
+		min, max int
+	}{
+		{"AGB_CONTEXT_CHANNEL_LIMIT", &cfg.ContextEngine.ChannelLimit, 1, 500},
+		{"AGB_CONTEXT_POOL_LIMIT", &cfg.ContextEngine.PoolLimit, 1, 100},
+		{"AGB_CONTEXT_EXPAND_TOP", &cfg.ContextEngine.ExpandTop, 0, 25},
+		{"AGB_CONTEXT_EXPAND_MAX", &cfg.ContextEngine.ExpandMax, 1, 50},
+	} {
+		if v := strings.TrimSpace(getenv(n.env)); v != "" {
+			i, err := strconv.Atoi(v)
+			if err != nil || i < n.min || i > n.max {
+				errs = append(errs, fmt.Errorf("%s must be an integer between %d and %d, got %q", n.env, n.min, n.max, previewValue(v)))
+			} else {
+				*n.dst = i
+			}
+		}
+	}
+	if v := strings.TrimSpace(getenv("AGB_INDEX_HEADER_TAGS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("AGB_INDEX_HEADER_TAGS must be true or false, got %q", previewValue(v)))
+		} else {
+			cfg.ContextEngine.IndexHeaderTags = b
 		}
 	}
 	if v := strings.TrimSpace(getenv("AGB_CONTEXT_CONFIDENCE_CUTOFF")); v != "" {

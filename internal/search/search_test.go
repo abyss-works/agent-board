@@ -474,3 +474,75 @@ func TestContextEngineKoreanParticlesHybridCacheCutoffFallbackAndGraph(t *testin
 		t.Fatalf("expected PGroonga fts_only fallback results, got mode=%q len=%d", resFTSOnly.FallbackMode, len(resFTSOnly.Items))
 	}
 }
+
+func TestContextEnginePoolExpansionAddsGraphNeighbors(t *testing.T) {
+	st := openSearchTestDB(t)
+	ctx := context.Background()
+	pool := st.Pool()
+	gs := graph.NewStore(pool)
+	q := ingest.NewQueue(pool, ingest.QueueConfig{})
+	defer q.Close()
+	emb := &deterministicEmbedder{}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	worker := ingest.NewWorker(ingest.WorkerConfig{Pool: pool, Queue: q, GraphStore: gs, Embedder: emb, Logger: logger})
+
+	proj, err := st.CreateProject(ctx, trSearchOwner, pg.CreateProjectInput{Key: "EXP", Name: "Expansion"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	neighborRec, err := st.CreateRecord(ctx, trSearchOwner, proj.Key, pg.CreateRecordInput{
+		Name: "2026-10-01-1000-note-vector-index.md", Kind: "note", Title: "벡터 색인 구성",
+		Content: "# 벡터 색인\nHNSW 색인 구성을 정리한다.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	neighborIssue, err := st.CreateIssue(ctx, trSearchOwner, proj.Key, pg.CreateIssueInput{
+		Title: "색인 운영 점검", Body: "색인 운영 점검 항목", Type: model.TypeFeature, Priority: model.P2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainWorker(t, ctx, worker)
+	if _, err := st.CreateRecord(ctx, trSearchOwner, proj.Key, pg.CreateRecordInput{
+		Name: "2026-10-02-1000-note-password-rules.md", Kind: "note", Title: "비밀번호 규칙",
+		Content: "---\nkind: note\nrelated: [" + neighborRec.Record.Name + "]\nissue: " + neighborIssue.Issue.Key + "\n---\n\n# 비밀번호 규칙\n비밀번호는 해시로만 보관한다.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainWorker(t, ctx, worker)
+
+	inOrder := &mockReranker{fn: func(_ context.Context, _ string, docs []pg.RerankDocument, _ int) ([]pg.RerankResult, pg.Usage, error) {
+		out := make([]pg.RerankResult, len(docs))
+		for i, d := range docs {
+			out[i] = pg.RerankResult{Index: i, ID: d.ID, Score: 0.9 - 0.1*float64(i)}
+		}
+		return out, pg.Usage{}, nil
+	}}
+	run := func(expandTop int, sourceTypes []string) []string {
+		eng := NewEngine(EngineConfig{Pool: pool, GraphStore: gs, Embedder: emb, Reranker: inOrder, Logger: logger, PoolLimit: 1, ExpandTop: expandTop})
+		cut := 1.0
+		res, err := eng.Query(ctx, pg.ContextQueryRequest{
+			Query: "비밀번호", Project: proj.Key, SourceTypes: sourceTypes, MaxResults: 10, ConfidenceCutoff: &cut,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, 0, len(res.Items))
+		for _, it := range res.Items {
+			names = append(names, it.KeyOrName)
+		}
+		return names
+	}
+	if got := run(0, nil); len(got) != 1 {
+		t.Fatalf("without expansion the one-item pool returns one item, got %v", got)
+	}
+	gotAll := run(1, nil)
+	if len(gotAll) != 3 {
+		t.Fatalf("with expansion both record and issue neighbors join the pool, got %v", gotAll)
+	}
+	gotRecordOnly := run(1, []string{"record"})
+	if len(gotRecordOnly) != 2 || gotRecordOnly[1] != neighborRec.Record.Name {
+		t.Fatalf("source_types filter must apply to expanded neighbors, got %v", gotRecordOnly)
+	}
+}

@@ -285,6 +285,8 @@ func (w *Worker) ProcessJob(ctx context.Context, job *model.IngestJob) error {
 		Kind:       src.kind,
 		Body:       normOut.NormalizedBody,
 		Summary:    normOut.Summary,
+		Tags:       mergeTags(src.tags, metaStrings(normOut.Metadata["tags"])),
+		Outline:    metaStrings(normOut.Metadata["headings"]),
 	})
 
 	// Stage 3: Graph edge extraction (explicit refs + inferred about/related + candidate supersedes).
@@ -541,6 +543,42 @@ func parseJSONStringArray(raw []byte) []string {
 	var out []string
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil
+	}
+	return out
+}
+
+// metaStrings reads a metadata value holding a list of strings whether it is
+// []string or decoded from JSON as []any.
+func metaStrings(v any) []string {
+	switch t := v.(type) {
+	case []string:
+		return t
+	case []any:
+		out := make([]string, 0, len(t))
+		for _, x := range t {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// mergeTags combines structured source tags/labels with front matter tags,
+// preserving order and removing blanks and duplicates.
+func mergeTags(lists ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, raw := range list {
+			t := strings.TrimSpace(raw)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
 	}
 	return out
 }

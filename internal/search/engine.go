@@ -34,6 +34,7 @@ const (
 	DefaultRRFK               = 60.0
 	channelCandidateLimit     = 40
 	rrfCandidatePoolLimit     = 25
+	defaultExpandMax          = 10
 	defaultNeighborContentCap = 4096
 	defaultItemContentCap     = 32768
 	defaultItemSummaryCap     = 320
@@ -52,6 +53,17 @@ type EngineConfig struct {
 	RerankTimeout   time.Duration
 	EmbedTimeout    time.Duration
 	Logger          *slog.Logger
+
+	// ChannelLimit caps the chunks each retrieval channel contributes and
+	// PoolLimit caps the fused items sent to the reranker. Zero keeps the
+	// defaults (40 and 25).
+	ChannelLimit int
+	PoolLimit    int
+	// ExpandTop adds confirmed about and related neighbors of the top
+	// ExpandTop pool items into the reranker pool (at most ExpandMax new
+	// neighbors). Zero disables neighbor expansion.
+	ExpandTop int
+	ExpandMax int
 }
 
 // Engine executes hybrid PGroonga + pgvector HNSW retrieval, RRF fusion,
@@ -66,6 +78,10 @@ type Engine struct {
 	rerankTimeout   time.Duration
 	embedTimeout    time.Duration
 	logger          *slog.Logger
+	channelLimit    int
+	poolLimit       int
+	expandTop       int
+	expandMax       int
 }
 
 // NewEngine constructs an Engine with safe defaults.
@@ -90,6 +106,19 @@ func NewEngine(cfg EngineConfig) *Engine {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	channelLimit := cfg.ChannelLimit
+	if channelLimit <= 0 {
+		channelLimit = channelCandidateLimit
+	}
+	poolLimit := cfg.PoolLimit
+	if poolLimit <= 0 {
+		poolLimit = rrfCandidatePoolLimit
+	}
+	expandTop := max(cfg.ExpandTop, 0)
+	expandMax := cfg.ExpandMax
+	if expandMax <= 0 {
+		expandMax = defaultExpandMax
+	}
 	return &Engine{
 		pool:            cfg.Pool,
 		graphStore:      gs,
@@ -99,6 +128,10 @@ func NewEngine(cfg EngineConfig) *Engine {
 		rerankTimeout:   rerankTimeout,
 		embedTimeout:    embedTimeout,
 		logger:          logger,
+		channelLimit:    channelLimit,
+		poolLimit:       poolLimit,
+		expandTop:       expandTop,
+		expandMax:       expandMax,
 	}
 }
 
@@ -185,7 +218,10 @@ func (e *Engine) Query(ctx context.Context, req pg.ContextQueryRequest) (pg.Cont
 		}
 	}
 
-	candidates := fuseRRF(ftsHits, vecHits, rrfCandidatePoolLimit)
+	candidates := fuseRRF(ftsHits, vecHits, e.poolLimit)
+	if e.expandTop > 0 && len(candidates) > 0 {
+		candidates = e.expandPool(ctx, candidates, projectIDs, validated.sourceTypes, validated.includeArchived, validated.includeSuperseded, activeGenID, queryVecLit)
+	}
 	dbElapsed := msSince(dbStart)
 
 	if len(candidates) == 0 {
@@ -490,15 +526,15 @@ func (e *Engine) searchPGroonga(
 		return nil, nil
 	}
 
-	hits, err := e.runPGroongaQuery(ctx, strictQ, projectIDs, sourceTypes, includeArchived, includeSuperseded, channelCandidateLimit)
+	hits, err := e.runPGroongaQuery(ctx, strictQ, projectIDs, sourceTypes, includeArchived, includeSuperseded, e.channelLimit)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(hits) < rrfCandidatePoolLimit {
+	if len(hits) < e.poolLimit {
 		relaxedQ := BuildPGroongaRelaxedQuery(rawQuery)
 		if relaxedQ != "" && relaxedQ != strictQ {
-			extra, err := e.runPGroongaQuery(ctx, relaxedQ, projectIDs, sourceTypes, includeArchived, includeSuperseded, channelCandidateLimit)
+			extra, err := e.runPGroongaQuery(ctx, relaxedQ, projectIDs, sourceTypes, includeArchived, includeSuperseded, e.channelLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -510,7 +546,7 @@ func (e *Engine) searchPGroonga(
 				if !seen[h.chunkID] {
 					seen[h.chunkID] = true
 					hits = append(hits, h)
-					if len(hits) >= channelCandidateLimit {
+					if len(hits) >= e.channelLimit {
 						break
 					}
 				}
@@ -600,7 +636,8 @@ func (e *Engine) searchVectorHNSW(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.ef_search = 100`); err != nil {
+	efSearch := max(100, e.channelLimit)
+	if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL hnsw.ef_search = %d`, efSearch)); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`); err != nil {
@@ -631,7 +668,7 @@ func (e *Engine) searchVectorHNSW(
 		conds = append(conds, notSupersededSQL)
 	}
 
-	args = append(args, channelCandidateLimit)
+	args = append(args, e.channelLimit)
 	limitArg := fmt.Sprintf("$%d", len(args))
 
 	sql := `
@@ -954,3 +991,121 @@ func msSince(start time.Time) float64 {
 
 func round3(v float64) float64 { return math.Round(v*1000) / 1000 }
 func round6(v float64) float64 { return math.Round(v*1000000) / 1000000 }
+
+// expandPool appends up to expandMax confirmed about/related 1-hop neighbors of
+// the top expandTop pool items that are not already in the pool. Neighbors are
+// prioritized by best seed rank and then vector similarity to the query (when
+// an embedding is available), carrying each neighbor's best chunk for reranking.
+// Any query error leaves the pool unchanged.
+func (e *Engine) expandPool(
+	ctx context.Context,
+	pool []fusedCandidate,
+	projectIDs []int64,
+	sourceTypes []string,
+	includeArchived, includeSuperseded bool,
+	genID int64,
+	queryVecLit string,
+) []fusedCandidate {
+	top := min(e.expandTop, len(pool))
+	seedTypes := make([]string, top)
+	seedIDs := make([]int64, top)
+	seedRank := make([]int32, top)
+	for i := 0; i < top; i++ {
+		seedTypes[i] = pool[i].key.sourceType
+		seedIDs[i] = pool[i].key.sourceID
+		seedRank[i] = int32(i + 1)
+	}
+	poolTypes := make([]string, len(pool))
+	poolIDs := make([]int64, len(pool))
+	inPool := make(map[sourceKey]bool, len(pool))
+	for i, c := range pool {
+		poolTypes[i] = c.key.sourceType
+		poolIDs[i] = c.key.sourceID
+		inPool[c.key] = true
+	}
+
+	args := []any{seedTypes, seedIDs, seedRank, poolTypes, poolIDs, projectIDs, e.expandMax}
+	conds := []string{"c.project_id = ANY($6)"}
+	if len(sourceTypes) > 0 {
+		args = append(args, sourceTypes)
+		conds = append(conds, fmt.Sprintf("c.source_type = ANY($%d)", len(args)))
+	}
+	if !includeArchived {
+		conds = append(conds, "NOT c.archived")
+	}
+	if !includeSuperseded {
+		conds = append(conds, notSupersededSQL)
+	}
+
+	join := ""
+	distExpr := "0.0::double precision"
+	chunkOrder := "c.chunk_index ASC, c.id ASC"
+	if genID > 0 && queryVecLit != "" {
+		args = append(args, queryVecLit, genID)
+		vecArg := fmt.Sprintf("$%d", len(args)-1)
+		genArg := fmt.Sprintf("$%d", len(args))
+		join = "JOIN rag_embedding re ON re.chunk_id = c.id AND re.generation_id = " + genArg
+		distExpr = "(re.embedding <=> " + vecArg + "::vector)"
+		chunkOrder = distExpr + " ASC, c.id ASC"
+	}
+
+	sql := `
+		WITH seed AS (
+			SELECT * FROM unnest($1::text[], $2::bigint[], $3::int[]) AS s(t, id, r)
+		), existing AS (
+			SELECT * FROM unnest($4::text[], $5::bigint[]) AS p(t, id)
+		), nb AS (
+			SELECT ed.target_type AS t, ed.target_id AS id, min(s.r) AS r
+			FROM graph_edge ed JOIN seed s ON ed.source_type = s.t AND ed.source_id = s.id
+			WHERE ed.status = 'confirmed' AND ed.kind IN ('about', 'related') AND ed.target_id IS NOT NULL
+			GROUP BY 1, 2
+			UNION ALL
+			SELECT ed.source_type, ed.source_id, min(s.r)
+			FROM graph_edge ed JOIN seed s ON ed.target_type = s.t AND ed.target_id = s.id
+			WHERE ed.status = 'confirmed' AND ed.kind IN ('about', 'related')
+			GROUP BY 1, 2
+		), nbu AS (
+			SELECT nb.t, nb.id, min(nb.r) AS r
+			FROM nb
+			WHERE NOT EXISTS (SELECT 1 FROM existing ex WHERE ex.t = nb.t AND ex.id = nb.id)
+			GROUP BY 1, 2
+		), best_chunk AS (
+			SELECT DISTINCT ON (c.source_type, c.source_id)
+			       c.project_id, c.source_type, c.source_id, c.section_path, c.chunk_text, c.search_text,
+			       nbu.r AS seed_rank, ` + distExpr + ` AS dist
+			FROM nbu
+			JOIN rag_chunk c ON c.source_type = nbu.t AND c.source_id = nbu.id
+			` + join + `
+			WHERE ` + strings.Join(conds, " AND ") + `
+			ORDER BY c.source_type, c.source_id, ` + chunkOrder + `
+		)
+		SELECT project_id, source_type, source_id, section_path, chunk_text, search_text
+		FROM best_chunk
+		ORDER BY seed_rank ASC, dist ASC, source_type ASC, source_id ASC
+		LIMIT $7`
+
+	rows, err := e.pool.Query(ctx, sql, args...)
+	if err != nil {
+		e.logger.Warn("pool expansion failed", "err", err)
+		return pool
+	}
+	defer rows.Close()
+	out := pool
+	for rows.Next() {
+		var c fusedCandidate
+		if err := rows.Scan(&c.projectID, &c.key.sourceType, &c.key.sourceID, &c.sectionPath, &c.chunkText, &c.searchText); err != nil {
+			e.logger.Warn("pool expansion scan failed", "err", err)
+			return pool
+		}
+		if inPool[c.key] {
+			continue
+		}
+		inPool[c.key] = true
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		e.logger.Warn("pool expansion rows failed", "err", err)
+		return pool
+	}
+	return out
+}

@@ -23,6 +23,9 @@ const (
 // ChunkerConfig configures SemanticChunker behavior.
 type ChunkerConfig struct {
 	MaxChunkRunes int
+	// HeaderTags appends document tags and heading outline to every chunk
+	// header so chunks match vocabulary carried only in tags or headings.
+	HeaderTags bool
 }
 
 // ChunkInput describes a normalized source document to split into semantic chunks.
@@ -32,6 +35,9 @@ type ChunkInput struct {
 	Kind       string
 	Body       string
 	Summary    string
+	// Tags and Outline extend the chunk header when HeaderTags is enabled.
+	Tags    []string
+	Outline []string
 }
 
 // SemanticChunk is one heading-aware chunk ready for rag_chunk insertion.
@@ -65,7 +71,8 @@ type StoredChunk struct {
 // keeping fenced code blocks and markdown tables intact and prepending a
 // structured breadcrumb header to every chunk's search_text.
 type SemanticChunker struct {
-	maxRunes int
+	maxRunes   int
+	headerTags bool
 }
 
 // NewSemanticChunker returns a SemanticChunker with safe defaults.
@@ -74,7 +81,7 @@ func NewSemanticChunker(cfg ChunkerConfig) *SemanticChunker {
 	if maxRunes <= 0 {
 		maxRunes = DefaultMaxChunkRunes
 	}
-	return &SemanticChunker{maxRunes: maxRunes}
+	return &SemanticChunker{maxRunes: maxRunes, headerTags: cfg.HeaderTags}
 }
 
 type mdSection struct {
@@ -107,7 +114,11 @@ func (c *SemanticChunker) Chunk(in ChunkInput) []SemanticChunk {
 		if fallback == "" {
 			return nil
 		}
-		return []SemanticChunk{buildChunk(0, "", buildBreadcrumb(in.Title, in.ProjectKey, in.Kind, ""), fallback)}
+		prefix := buildBreadcrumb(in.Title, in.ProjectKey, in.Kind, "")
+		if c.headerTags {
+			prefix = extendBreadcrumb(prefix, in.Tags, in.Outline)
+		}
+		return []SemanticChunk{buildChunk(0, "", prefix, fallback)}
 	}
 
 	sections := parseMarkdownSections(body)
@@ -118,6 +129,9 @@ func (c *SemanticChunker) Chunk(in ChunkInput) []SemanticChunk {
 			break
 		}
 		headerPrefix := buildBreadcrumb(in.Title, in.ProjectKey, in.Kind, sec.sectionPath)
+		if c.headerTags {
+			headerPrefix = extendBreadcrumb(headerPrefix, in.Tags, in.Outline)
+		}
 		pieces := packBlocks(sec.headingLine, sec.blocks, c.maxRunes)
 		for _, text := range pieces {
 			if len(out) >= maxChunksPerDocument {
@@ -202,6 +216,39 @@ func buildBreadcrumb(title, projectKey, kind, sectionPath string) string {
 		}
 	}
 	return truncateChunkRunes(strings.Join(parts, " · "), maxBreadcrumbTotalRunes)
+}
+
+const (
+	maxHeaderTagsRunes    = 128
+	maxHeaderOutlineRunes = 192
+	maxHeaderOutlineItems = 8
+)
+
+// extendBreadcrumb appends document tags and heading outline to a breadcrumb.
+func extendBreadcrumb(prefix string, tags, outline []string) string {
+	parts := []string{prefix}
+	if t := joinTrimmed(tags, ", ", len(tags)); t != "" {
+		parts = append(parts, "tags: "+truncateChunkRunes(t, maxHeaderTagsRunes))
+	}
+	if o := joinTrimmed(outline, " / ", maxHeaderOutlineItems); o != "" {
+		parts = append(parts, "outline: "+truncateChunkRunes(o, maxHeaderOutlineRunes))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func joinTrimmed(items []string, sep string, limit int) string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		it = strings.TrimSpace(it)
+		if it == "" {
+			continue
+		}
+		out = append(out, it)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return strings.Join(out, sep)
 }
 
 func truncateChunkRunes(s string, maxRunes int) string {

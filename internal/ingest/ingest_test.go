@@ -1122,3 +1122,48 @@ func TestFrontMatterNoRelationValuesCreateNoEdges(t *testing.T) {
 		t.Fatalf("the named document must still be superseded once, got %d", real)
 	}
 }
+
+func TestSemanticChunkerHeaderTagsOption(t *testing.T) {
+	in := ChunkInput{
+		Title: "Title", ProjectKey: "P", Kind: "decision",
+		Body:    "# Title\n\n## Background\n\ntext about hooks.\n",
+		Tags:    []string{"hooks", " ", "governance"},
+		Outline: []string{"Title", "Background"},
+	}
+	plain := NewSemanticChunker(ChunkerConfig{}).Chunk(in)
+	if len(plain) == 0 || strings.Contains(plain[0].SearchText, "tags:") || strings.Contains(plain[0].SearchText, "outline:") {
+		t.Fatalf("default header must stay plain: %+v", plain)
+	}
+	tagged := NewSemanticChunker(ChunkerConfig{HeaderTags: true}).Chunk(in)
+	if len(tagged) == 0 {
+		t.Fatal("no chunks")
+	}
+	for _, c := range tagged {
+		if !strings.Contains(c.HeaderPrefix, "tags: hooks, governance") || !strings.Contains(c.HeaderPrefix, "outline: Title / Background") {
+			t.Fatalf("header lacks tags or outline: %q", c.HeaderPrefix)
+		}
+		if !strings.HasPrefix(c.SearchText, c.HeaderPrefix) {
+			t.Fatalf("search text must start with the header: %q", c.SearchText)
+		}
+	}
+	bare := NewSemanticChunker(ChunkerConfig{HeaderTags: true}).Chunk(ChunkInput{Title: "T", ProjectKey: "P", Kind: "k", Body: "# T\n\nbody\n"})
+	if len(bare) == 0 || strings.Contains(bare[0].HeaderPrefix, "tags:") || strings.Contains(bare[0].HeaderPrefix, "outline:") {
+		t.Fatalf("empty tags and outline must add nothing: %+v", bare)
+	}
+}
+
+func TestMetaStringsAndMergeTags(t *testing.T) {
+	if got := metaStrings([]string{"a", "b"}); len(got) != 2 {
+		t.Fatalf("[]string: %v", got)
+	}
+	if got := metaStrings([]any{"a", 3, "b"}); len(got) != 2 || got[1] != "b" {
+		t.Fatalf("[]any: %v", got)
+	}
+	if got := metaStrings(nil); got != nil {
+		t.Fatalf("nil: %v", got)
+	}
+	merged := mergeTags([]string{"hooks", " ", "policy"}, []string{"policy", "harness"})
+	if len(merged) != 3 || merged[0] != "hooks" || merged[1] != "policy" || merged[2] != "harness" {
+		t.Fatalf("mergeTags: %v", merged)
+	}
+}
