@@ -204,7 +204,7 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 	}
 	model.NormalizeIssue(&cand)
 	checks := []error{model.ValidateIssue(&cand)}
-	if s.isAgent(ctx, tr.Actor) {
+	if agent, _ := isAgent(ctx, s.pool, tr.Actor); agent {
 		// An agent writes every body to the template of its type; the user writes freely.
 		checks = append(checks, model.CheckTemplate(cand.Type, cand.Body))
 	}
@@ -560,9 +560,15 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 
 		reason, reasonErr := model.ResolveStatusReason(cur.Status, next.Status, patch.StatusReason)
 		checks := []error{model.ValidateIssue(&next.Issue), reasonErr}
-		if (next.Body != cur.Body || next.Type != cur.Type) && s.isAgent(ctx, tr.Actor) {
-			// A new body or a new type puts the body to the template of the type it ends up with.
-			checks = append(checks, model.CheckTemplate(next.Type, next.Body))
+		if next.Body != cur.Body || next.Type != cur.Type {
+			agent, err := isAgent(ctx, tx, tr.Actor)
+			if err != nil {
+				return err
+			}
+			if agent {
+				// The resulting type determines which template the body must use.
+				checks = append(checks, model.CheckTemplate(next.Type, next.Body))
+			}
 		}
 		if err := model.MergeValidation(checks...); err != nil {
 			return err
@@ -1017,10 +1023,14 @@ func nonNilStrings(v []string) []string {
 }
 
 // isAgent reports whether actor is an agent actor.
-func (s *Store) isAgent(ctx context.Context, actor string) bool {
+func isAgent(ctx context.Context, q pgQuerier, actor string) (bool, error) {
 	var kind string
-	if err := s.pool.QueryRow(ctx, `SELECT kind FROM actor WHERE id = $1`, actor).Scan(&kind); err != nil {
-		return false
+	err := q.QueryRow(ctx, `SELECT kind FROM actor WHERE id = $1`, actor).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	return model.ActorKind(kind) == model.ActorAgent
+	if err != nil {
+		return false, err
+	}
+	return model.ActorKind(kind) == model.ActorAgent, nil
 }
