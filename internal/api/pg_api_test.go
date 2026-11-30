@@ -321,6 +321,17 @@ func TestPGDocumentWriteSizeLimits(t *testing.T) {
 			}
 		})
 	}
+	t.Run("content escaping only increases the JSON allowance", func(t *testing.T) {
+		raw, err := json.Marshal(map[string]string{"title": "Size limit", "content": strings.Repeat("<", model.MaxDocumentBytes/2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(bytes.Repeat([]byte{' '}, maxPGDocumentBaseBytes-model.MaxDocumentBytes/2), raw...)
+		rec := pgDo(h, "PUT", "/v1/projects/DOC/specs/oversize-unescaped-envelope", raw, "")
+		if rec.Code != http.StatusRequestEntityTooLarge || decodeErr(t, rec).Error.Code != "payload_too_large" {
+			t.Fatalf("status = %d, want 413 payload_too_large", rec.Code)
+		}
+	})
 	t.Run("JSON envelope exceeded", func(t *testing.T) {
 		raw := append(bytes.Repeat([]byte{' '}, maxDocumentBodyBytes), []byte(`{"title":"Small","content":"text"}`)...)
 		rec := pgDo(h, "PUT", "/v1/projects/DOC/specs/oversize-envelope", raw, "")

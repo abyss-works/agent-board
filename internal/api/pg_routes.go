@@ -21,6 +21,9 @@ import (
 	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
 )
 
+// maxPGDocumentBaseBytes bounds the request before JSON escaping of content.
+const maxPGDocumentBaseBytes = 3 << 20
+
 func (h *handler) registerPGRoutes(mux *http.ServeMux) {
 	// Projects
 	route(mux, "/v1/projects", methods{"GET": h.pgListProjects, "POST": h.pgCreateProject})
@@ -271,7 +274,21 @@ func readDocumentUTF8Body(w http.ResponseWriter, r *http.Request, allowed map[st
 			Details: []Detail{{Field: "content", Reason: "binary_payload"}},
 		}
 	}
-	return decodeBodyObject(raw, allowed)
+	b, aerr := decodeBodyObject(raw, allowed)
+	if len(raw) <= maxPGDocumentBaseBytes {
+		return b, aerr
+	}
+	encodedContent := b["content"]
+	var content string
+	if aerr != nil || len(encodedContent) == 0 || encodedContent[0] != '"' || json.Unmarshal(encodedContent, &content) != nil {
+		return nil, errDocumentTooLarge
+	}
+	// Replace only the encoded content with its decoded byte count and quotes.
+	// All other request bytes still count against the original request limit.
+	if len(raw)-len(encodedContent)+len(content)+2 > maxPGDocumentBaseBytes {
+		return nil, errDocumentTooLarge
+	}
+	return b, nil
 }
 
 // --- Projects ---
