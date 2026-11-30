@@ -43,11 +43,6 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return serve(stdout, stderr, args[1:], getenv)
 	case "migrate":
 		return runMigrate(stdout, stderr, args[1:], getenv)
-	case "help":
-		if len(args) == 2 && args[1] == "migrate" {
-			fmt.Fprint(stdout, migrateUsage)
-			return 0
-		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

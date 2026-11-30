@@ -11,22 +11,10 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/wsk0715/agent-board/internal/cli"
 	"github.com/wsk0715/agent-board/internal/migrate"
 	"github.com/wsk0715/agent-board/internal/store/pg"
 )
-
-const migrateUsage = `사용법: agb migrate --source <sqlite> [--target <pg-dsn>] [--plan] [--verify-only] [--json] [--no-backfill]
-
-SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이관하거나 사전 계획·사후 무결성을 검증합니다.
-
-옵션:
-  --source <경로>      원본 SQLite 파일 경로 (필수, 읽기 전용으로만 열림)
-  --target <pg-dsn>    대상 PostgreSQL 연결 문자열 (미지정 시 AGB_DATABASE_URL 사용)
-  --plan               PostgreSQL에 쓰지 않고 드라이런 분석만 출력
-  --verify-only        이관 없이 원본 SQLite와 대상 PostgreSQL 무결성 검증만 실행
-  --json               표 요약 대신 JSON으로 출력
-  --no-backfill        이관 후 검색/임베딩 백필 작업(ingest_job) 적재를 생략
-`
 
 type migrateCombinedOutput struct {
 	Migration    *migrate.RunResult    `json:"migration"`
@@ -49,21 +37,21 @@ func runMigrate(stdout, stderr io.Writer, args []string, getenv func(string) str
 
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
-			fmt.Fprint(stdout, migrateUsage)
+			fmt.Fprint(stdout, cli.MigrateUsage)
 			return 0
 		}
-		fmt.Fprintf(stderr, "agb migrate: %v\n\n%s", err, migrateUsage)
+		fmt.Fprintf(stderr, "agb migrate: %v\n\n%s", err, cli.MigrateUsage)
 		return 2
 	}
 	if fs.NArg() > 0 {
-		fmt.Fprintf(stderr, "agb migrate: 인자가 너무 많습니다\n\n%s", migrateUsage)
+		fmt.Fprintf(stderr, "agb migrate: 인자가 너무 많습니다\n\n%s", cli.MigrateUsage)
 		return 2
 	}
 
 	source = strings.TrimSpace(source)
 	target = strings.TrimSpace(target)
 	if source == "" {
-		fmt.Fprintf(stderr, "agb migrate: --source 는 필수입니다.\n\n%s", migrateUsage)
+		fmt.Fprintf(stderr, "agb migrate: --source 는 필수입니다.\n\n%s", cli.MigrateUsage)
 		return 2
 	}
 	if planOnly && verifyOnly {
