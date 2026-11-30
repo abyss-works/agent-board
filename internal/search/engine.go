@@ -934,9 +934,10 @@ func (e *Engine) hydrateSource(ctx context.Context, c fusedCandidate) (pg.Contex
 		}
 	case model.IngestSourceActivity:
 		var commentKind *string
-		var body, summary *string
+		var summary *string
+		var body []byte
 		err := e.pool.QueryRow(ctx, `
-			SELECT p.key, i.key, i.title, a.comment_kind, a.body, a.summary
+			SELECT p.key, i.key, i.title, a.comment_kind, COALESCE(a.body_raw, convert_to(a.body, 'UTF8')), a.summary
 			FROM activity a
 			JOIN issue i ON i.id = a.issue_id
 			JOIN project p ON p.id = i.project_id
@@ -951,7 +952,7 @@ func (e *Engine) hydrateSource(ctx context.Context, c fusedCandidate) (pg.Contex
 			item.Kind = *commentKind
 		}
 		if body != nil {
-			fullBody = *body
+			fullBody = string(body)
 		} else if summary != nil {
 			fullBody = *summary
 		}
