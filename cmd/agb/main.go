@@ -1,5 +1,5 @@
-// Command agb is the agent-board binary. "agb serve" runs the API server;
-// every other command is a client that talks to the server over HTTP only.
+// Command agb runs the API server, performs database migrations, and provides
+// the agent-board client.
 package main
 
 import (
@@ -41,6 +41,8 @@ func run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return 0
 	case "serve":
 		return serve(stdout, stderr, args[1:], getenv)
+	case "migrate":
+		return runMigrate(stdout, stderr, args[1:], getenv)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

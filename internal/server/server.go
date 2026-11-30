@@ -20,7 +20,11 @@ import (
 	"github.com/wsk0715/agent-board/internal/backup"
 	"github.com/wsk0715/agent-board/internal/config"
 	"github.com/wsk0715/agent-board/internal/embed"
+	"github.com/wsk0715/agent-board/internal/graph"
+	"github.com/wsk0715/agent-board/internal/ingest"
+	"github.com/wsk0715/agent-board/internal/search"
 	"github.com/wsk0715/agent-board/internal/store"
+	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
 )
 
 // Options are the process level settings not read from the environment.
@@ -31,27 +35,52 @@ type Options struct {
 	Release     string
 	Logger      *slog.Logger
 	BackupStore backup.ObjectStore
+	// PGDumpBin overrides the pg_dump executable of the PostgreSQL backup.
+	PGDumpBin string
+	// PGEmbedder and PGReranker optionally override the Voyage AI adapters in
+	// PostgreSQL mode (primarily for tests and custom wiring).
+	PGEmbedder pgstore.Embedder
+	PGReranker pgstore.Reranker
 }
 
 // Server is a configured, not yet listening, API server.
 type Server struct {
-	cfg    *config.Config
-	opts   Options
-	store  *store.Store
-	http   *http.Server
-	ln     net.Listener
-	cancel context.CancelFunc
-	done   chan struct{}
-	bg     sync.WaitGroup
+	cfg          *config.Config
+	opts         Options
+	store        *store.Store
+	pgStore      *pgstore.Store
+	ingestQueue  *ingest.Queue
+	ingestWorker *ingest.Worker
+	http         *http.Server
+	ln           net.Listener
+	cancel       context.CancelFunc
+	done         chan struct{}
+	bg           sync.WaitGroup
 	// embedder and searcher are set only when the search by meaning is enabled.
 	embedder *embed.Runner
 	searcher *embed.Searcher
+}
+
+func (s *Server) closeStore() error {
+	if s.ingestQueue != nil {
+		s.ingestQueue.Close()
+	}
+	if s.pgStore != nil {
+		return s.pgStore.Close()
+	}
+	if s.store != nil {
+		return s.store.Close()
+	}
+	return nil
 }
 
 // New opens the store and prepares the HTTP server.
 func New(cfg *config.Config, opts Options) (*Server, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
+	}
+	if cfg.UsePostgres() {
+		return newPostgresServer(cfg, opts)
 	}
 	if cfg.Backup.Enabled() && opts.BackupStore == nil {
 		return nil, errors.New("AGB_BACKUP_BUCKET is set but this build has no object store adapter")
@@ -123,6 +152,121 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	}, nil
 }
 
+func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
+	ctx := context.Background()
+	pgs, err := pgstore.Open(ctx, cfg.DatabaseURL, cfg.DBMaxConns)
+	if err != nil {
+		return nil, fmt.Errorf("open postgres database: %w", err)
+	}
+	if err := pgs.EnsureActors(ctx, cfg.Actors); err != nil {
+		_ = pgs.Close()
+		return nil, fmt.Errorf("declare actors: %w", err)
+	}
+	for actor, secret := range cfg.SeedTokens {
+		if _, err := pgs.EnsureSeedToken(ctx, pgstore.CreateTokenInput{
+			Actor:      actor,
+			ClientHost: "local",
+			Secret:     secret,
+			CreatedBy:  "system",
+		}); err != nil {
+			_ = pgs.Close()
+			return nil, fmt.Errorf("seed token for %s: %w", actor, err)
+		}
+	}
+	persisted, err := pgs.ListActors(ctx)
+	if err != nil {
+		_ = pgs.Close()
+		return nil, fmt.Errorf("list actors: %w", err)
+	}
+	var web fs.FS
+	if cfg.WebDir != "" {
+		web = os.DirFS(cfg.WebDir)
+	}
+
+	graphStore := graph.NewStore(pgs.Pool())
+	ingestQueue := ingest.NewQueue(pgs.Pool(), ingest.QueueConfig{})
+
+	pgEmbedder := opts.PGEmbedder
+	pgReranker := opts.PGReranker
+	if cfg.ContextEngine.SemanticEnabled() && (pgEmbedder == nil || pgReranker == nil) {
+		ce := cfg.ContextEngine
+		providers, err := embed.NewProviders(embed.ProviderConfig{
+			VoyageAPIKey:          ce.VoyageAPIKey,
+			VoyageBaseURL:         ce.VoyageBaseURL,
+			VoyageEmbedModel:      ce.VoyageEmbedModel,
+			VoyageRerankModel:     ce.VoyageRerankModel,
+			OpenRouterAPIKey:      ce.OpenRouterAPIKey,
+			OpenRouterBaseURL:     ce.OpenRouterBaseURL,
+			OpenRouterEmbedModel:  ce.OpenRouterEmbedModel,
+			OpenRouterRerankModel: ce.OpenRouterRerankModel,
+			RerankTimeout:         ce.RerankTimeout,
+			QueryTimeout:          ce.EmbedQueryTimeout,
+			IndexTimeout:          ce.EmbedIndexTimeout,
+			AuthCooldown:          ce.EmbedAuthCooldown,
+			SoftCooldown:          ce.EmbedSoftCooldown,
+			Logger:                opts.Logger,
+		})
+		if err != nil {
+			_ = pgs.Close()
+			return nil, err
+		}
+		if pgEmbedder == nil {
+			pgEmbedder = providers.Embedder
+		}
+		if pgReranker == nil {
+			pgReranker = providers.Reranker
+		}
+	}
+
+	ingestWorker := ingest.NewWorker(ingest.WorkerConfig{
+		Pool:       pgs.Pool(),
+		Queue:      ingestQueue,
+		GraphStore: graphStore,
+		Embedder:   pgEmbedder,
+		Chunker:    ingest.NewSemanticChunker(ingest.ChunkerConfig{HeaderTags: cfg.ContextEngine.IndexHeaderTags}),
+		Logger:     opts.Logger,
+	})
+	contextEngine := search.NewEngine(search.EngineConfig{
+		Pool:            pgs.Pool(),
+		GraphStore:      graphStore,
+		Embedder:        pgEmbedder,
+		Reranker:        pgReranker,
+		CutoffThreshold: cfg.ContextEngine.ContextConfidenceCutoff,
+		RerankTimeout:   cfg.ContextEngine.RerankTimeout,
+		ChannelLimit:    cfg.ContextEngine.ChannelLimit,
+		PoolLimit:       cfg.ContextEngine.PoolLimit,
+		ExpandTop:       cfg.ContextEngine.ExpandTop,
+		ExpandMax:       cfg.ContextEngine.ExpandMax,
+		Logger:          opts.Logger,
+	})
+
+	h := api.New(api.Options{
+		Token:         cfg.Token,
+		Actors:        persisted,
+		Version:       opts.Version,
+		Release:       opts.Release,
+		Logger:        opts.Logger,
+		PGStore:       pgs,
+		GraphStore:    graphStore,
+		PGSemantic:    cfg.ContextEngine.SemanticEnabled() || opts.PGEmbedder != nil,
+		IngestQueue:   ingestQueue,
+		ContextEngine: contextEngine,
+		Web:           web,
+	})
+	return &Server{
+		cfg:          cfg,
+		opts:         opts,
+		pgStore:      pgs,
+		ingestQueue:  ingestQueue,
+		ingestWorker: ingestWorker,
+		http: &http.Server{
+			Handler:           h,
+			ReadHeaderTimeout: 10 * time.Second,
+		},
+		done: make(chan struct{}),
+	}, nil
+}
+
 // Start binds the address and serves in the background. It returns the
 // bound address, which matters when the configured port is 0. When Start
 // fails it closes the store, so the Server is unusable and Shutdown must not
@@ -130,7 +274,7 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 func (s *Server) Start() (string, error) {
 	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
-		s.store.Close()
+		_ = s.closeStore()
 		return "", err
 	}
 	s.ln = ln
@@ -153,7 +297,7 @@ func (s *Server) Start() (string, error) {
 // startBackground launches the backup runner when a bucket is configured and
 // the embedding runner when an embeddings API key is configured.
 func (s *Server) startBackground(ctx context.Context) {
-	if s.cfg.Backup.Enabled() {
+	if s.store != nil && s.cfg.Backup.Enabled() {
 		r := &backup.Runner{
 			Store:     s.opts.BackupStore,
 			Source:    s.store,
@@ -164,14 +308,53 @@ func (s *Server) startBackground(ctx context.Context) {
 			Logger:    s.opts.Logger,
 		}
 		s.bg.Go(func() { r.Run(ctx) })
-	} else {
+	} else if s.store != nil {
 		s.opts.Logger.Info("backup disabled: AGB_BACKUP_BUCKET is empty")
+	}
+	if s.pgStore != nil {
+		s.startPGBackup(ctx)
 	}
 	if s.embedder != nil {
 		s.bg.Go(func() { s.embedder.Run(ctx) })
-	} else {
+	} else if s.store != nil {
 		s.opts.Logger.Info("semantic search disabled: AGB_EMBEDDING_API_KEY is empty")
 	}
+	if s.ingestWorker != nil {
+		s.bg.Go(func() { _ = s.ingestWorker.Run(ctx) })
+	}
+}
+
+// startPGBackup launches the pg_dump backup runner in PostgreSQL mode when a
+// bucket is configured.
+func (s *Server) startPGBackup(ctx context.Context) {
+	if !s.cfg.Backup.Enabled() {
+		s.opts.Logger.Info("backup disabled: AGB_BACKUP_BUCKET is empty")
+		return
+	}
+	if s.opts.BackupStore == nil {
+		s.opts.Logger.Error("backup disabled: no object store configured")
+		return
+	}
+	src, err := backup.NewPGSource(s.cfg.DatabaseURL)
+	if err != nil {
+		s.opts.Logger.Error("backup disabled", "err", err.Error())
+		return
+	}
+	src.DumpBin = s.opts.PGDumpBin
+	tmp := os.TempDir()
+	if s.cfg.DataDir != "" {
+		tmp = s.cfg.DataDir
+	}
+	r := &backup.Runner{
+		Store:     s.opts.BackupStore,
+		Source:    src,
+		Prefix:    s.cfg.Backup.Prefix,
+		Interval:  s.cfg.Backup.Interval,
+		Retention: s.cfg.Backup.Retention,
+		TempDir:   filepath.Join(tmp, "backup-tmp"),
+		Logger:    s.opts.Logger,
+	}
+	s.bg.Go(func() { r.Run(ctx) })
 }
 
 // Shutdown stops accepting connections, closes open SSE streams, waits for
@@ -187,7 +370,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.http.Shutdown(ctx)
 	<-s.done
 	s.bg.Wait()
-	if cerr := s.store.Close(); err == nil {
+	if cerr := s.closeStore(); err == nil {
 		err = cerr
 	}
 	return err

@@ -5,28 +5,83 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wsk0715/agent-board/internal/model"
 )
 
+// DefaultDBMaxConns is the default PostgreSQL connection pool size when
+// AGB_DATABASE_URL is configured and AGB_DB_MAX_CONNS is unset.
+const (
+	DefaultDBMaxConns              = 16
+	MaxDBMaxConns                  = 1000
+	DefaultContextConfidenceCutoff = 0.15
+	DefaultRerankTimeout           = 1500 * time.Millisecond
+)
+
 // Config is the complete server configuration.
 type Config struct {
-	Addr    string
-	DataDir string
-	Token   string
-	Actors  []model.Actor
-	WebDir  string // folder with the built web client; empty means it is not served
-	Backup  Backup
+	Addr        string
+	DataDir     string
+	DatabaseURL string // PostgreSQL connection URL; empty keeps SQLite mode
+	DBMaxConns  int    // PostgreSQL connection pool limit
+	Token       string
+	Actors      []model.Actor
+	WebDir      string // folder with the built web client; empty means it is not served
+	Backup      Backup
 	// Embedding configures the search by meaning; it is off without an API key.
 	Embedding Embedding
+	// ContextEngine configures PostgreSQL hybrid retrieval, embedding, and reranking.
+	ContextEngine ContextEngine
 	// SeedTokens are per-actor secrets a local server registers at startup,
 	// so agent actors can authenticate without a browser login. Empty for a
 	// remote server.
 	SeedTokens map[string]string
 }
+
+// ContextEngine configures optional external model adapters and retrieval
+// tuning for the PostgreSQL context query engine.
+type ContextEngine struct {
+	VoyageAPIKey          string
+	VoyageBaseURL         string
+	VoyageEmbedModel      string
+	VoyageRerankModel     string
+	OpenRouterAPIKey      string
+	OpenRouterBaseURL     string
+	OpenRouterEmbedModel  string
+	OpenRouterRerankModel string
+	// Fallback tuning; zero keeps the adapter defaults.
+	EmbedQueryTimeout time.Duration
+	EmbedIndexTimeout time.Duration
+	EmbedAuthCooldown time.Duration
+	EmbedSoftCooldown time.Duration
+	// Retrieval tuning; zero keeps the engine defaults (40 chunks per channel,
+	// 25 pool items, no neighbor expansion, plain chunk headers).
+	ChannelLimit            int
+	PoolLimit               int
+	ExpandTop               int
+	ExpandMax               int
+	IndexHeaderTags         bool
+	ContextConfidenceCutoff float64
+	RerankTimeout           time.Duration
+}
+
+// VoyageEnabled reports whether Voyage AI credentials are configured.
+func (c ContextEngine) VoyageEnabled() bool { return c.VoyageAPIKey != "" }
+
+// OpenRouterEnabled reports whether OpenRouter credentials are configured.
+func (c ContextEngine) OpenRouterEnabled() bool { return c.OpenRouterAPIKey != "" }
+
+// SemanticEnabled reports whether any model provider is configured. Without
+// one the server runs keyword search only.
+func (c ContextEngine) SemanticEnabled() bool { return c.VoyageEnabled() || c.OpenRouterEnabled() }
+
+// UsePostgres reports whether the server is configured to run on PostgreSQL.
+func (c *Config) UsePostgres() bool { return c.DatabaseURL != "" }
 
 // Backup configures the periodic snapshot upload. It is off until a bucket
 // is named.
@@ -68,10 +123,12 @@ const MinTokenLength = 32
 // Load reads the configuration through getenv (usually os.Getenv).
 func Load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
-		Addr:    getenv("AGB_ADDR"),
-		DataDir: getenv("AGB_DATA_DIR"),
-		Token:   getenv("AGB_TOKEN"),
-		WebDir:  getenv("AGB_WEB_DIR"),
+		Addr:        getenv("AGB_ADDR"),
+		DataDir:     getenv("AGB_DATA_DIR"),
+		DatabaseURL: strings.TrimSpace(getenv("AGB_DATABASE_URL")),
+		DBMaxConns:  DefaultDBMaxConns,
+		Token:       getenv("AGB_TOKEN"),
+		WebDir:      getenv("AGB_WEB_DIR"),
 		Backup: Backup{
 			Bucket:          getenv("AGB_BACKUP_BUCKET"),
 			Endpoint:        getenv("AGB_BACKUP_ENDPOINT"),
@@ -88,6 +145,18 @@ func Load(getenv func(string) string) (*Config, error) {
 			QueryPrefix:  strings.ReplaceAll(getenv("AGB_EMBEDDING_QUERY_PREFIX"), `\n`, "\n"),
 			Interval:     time.Minute,
 			QueryTimeout: 10 * time.Second,
+		},
+		ContextEngine: ContextEngine{
+			VoyageAPIKey:            strings.TrimSpace(getenv("AGB_VOYAGE_API_KEY")),
+			VoyageBaseURL:           strings.TrimSpace(getenv("AGB_VOYAGE_BASE_URL")),
+			VoyageEmbedModel:        strings.TrimSpace(getenv("AGB_VOYAGE_EMBED_MODEL")),
+			VoyageRerankModel:       strings.TrimSpace(getenv("AGB_VOYAGE_RERANK_MODEL")),
+			OpenRouterAPIKey:        strings.TrimSpace(getenv("AGB_OPENROUTER_API_KEY")),
+			OpenRouterBaseURL:       strings.TrimSpace(getenv("AGB_OPENROUTER_BASE_URL")),
+			OpenRouterEmbedModel:    strings.TrimSpace(getenv("AGB_OPENROUTER_EMBED_MODEL")),
+			OpenRouterRerankModel:   strings.TrimSpace(getenv("AGB_OPENROUTER_RERANK_MODEL")),
+			ContextConfidenceCutoff: DefaultContextConfidenceCutoff,
+			RerankTimeout:           DefaultRerankTimeout,
 		},
 	}
 	if cfg.Addr == "" {
@@ -112,6 +181,20 @@ func Load(getenv func(string) string) (*Config, error) {
 		errs = append(errs, err)
 	}
 	cfg.Actors = actors
+
+	if cfg.DatabaseURL != "" {
+		if err := validateDatabaseURL(cfg.DatabaseURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if v := strings.TrimSpace(getenv("AGB_DB_MAX_CONNS")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > MaxDBMaxConns {
+			errs = append(errs, fmt.Errorf("AGB_DB_MAX_CONNS must be an integer between 1 and %d, got %q", MaxDBMaxConns, previewValue(v)))
+		} else {
+			cfg.DBMaxConns = n
+		}
+	}
 
 	if cfg.WebDir != "" {
 		if info, err := os.Stat(cfg.WebDir); err != nil || !info.IsDir() {
@@ -175,6 +258,83 @@ func Load(getenv func(string) string) (*Config, error) {
 			errs = append(errs, errors.New("AGB_EMBEDDING_MODEL is required when AGB_EMBEDDING_API_KEY is set"))
 		}
 	}
+	if strings.ContainsAny(cfg.ContextEngine.VoyageAPIKey, "\r\n\x00") {
+		errs = append(errs, errors.New("AGB_VOYAGE_API_KEY must not contain control characters"))
+	}
+	if cfg.ContextEngine.VoyageBaseURL != "" {
+		if err := validateHTTPBaseURL("AGB_VOYAGE_BASE_URL", cfg.ContextEngine.VoyageBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if strings.ContainsAny(cfg.ContextEngine.OpenRouterAPIKey, "\r\n\x00") {
+		errs = append(errs, errors.New("AGB_OPENROUTER_API_KEY must not contain control characters"))
+	}
+	if cfg.ContextEngine.OpenRouterBaseURL != "" {
+		if err := validateHTTPBaseURL("AGB_OPENROUTER_BASE_URL", cfg.ContextEngine.OpenRouterBaseURL); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, d := range []struct {
+		env string
+		dst *time.Duration
+	}{
+		{"AGB_EMBED_QUERY_TIMEOUT", &cfg.ContextEngine.EmbedQueryTimeout},
+		{"AGB_EMBED_INDEX_TIMEOUT", &cfg.ContextEngine.EmbedIndexTimeout},
+		{"AGB_EMBED_AUTH_COOLDOWN", &cfg.ContextEngine.EmbedAuthCooldown},
+		{"AGB_EMBED_SOFT_COOLDOWN", &cfg.ContextEngine.EmbedSoftCooldown},
+	} {
+		if v := strings.TrimSpace(getenv(d.env)); v != "" {
+			dur, err := time.ParseDuration(v)
+			if err != nil || dur <= 0 {
+				errs = append(errs, fmt.Errorf("%s must be a positive duration, got %q", d.env, previewValue(v)))
+			} else {
+				*d.dst = dur
+			}
+		}
+	}
+	for _, n := range []struct {
+		env      string
+		dst      *int
+		min, max int
+	}{
+		{"AGB_CONTEXT_CHANNEL_LIMIT", &cfg.ContextEngine.ChannelLimit, 1, 500},
+		{"AGB_CONTEXT_POOL_LIMIT", &cfg.ContextEngine.PoolLimit, 1, 100},
+		{"AGB_CONTEXT_EXPAND_TOP", &cfg.ContextEngine.ExpandTop, 0, 25},
+		{"AGB_CONTEXT_EXPAND_MAX", &cfg.ContextEngine.ExpandMax, 1, 50},
+	} {
+		if v := strings.TrimSpace(getenv(n.env)); v != "" {
+			i, err := strconv.Atoi(v)
+			if err != nil || i < n.min || i > n.max {
+				errs = append(errs, fmt.Errorf("%s must be an integer between %d and %d, got %q", n.env, n.min, n.max, previewValue(v)))
+			} else {
+				*n.dst = i
+			}
+		}
+	}
+	if v := strings.TrimSpace(getenv("AGB_INDEX_HEADER_TAGS")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("AGB_INDEX_HEADER_TAGS must be true or false, got %q", previewValue(v)))
+		} else {
+			cfg.ContextEngine.IndexHeaderTags = b
+		}
+	}
+	if v := strings.TrimSpace(getenv("AGB_CONTEXT_CONFIDENCE_CUTOFF")); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil || f < 0 || f > 1 || f != f {
+			errs = append(errs, fmt.Errorf("AGB_CONTEXT_CONFIDENCE_CUTOFF must be a number between 0 and 1, got %q", previewValue(v)))
+		} else {
+			cfg.ContextEngine.ContextConfidenceCutoff = f
+		}
+	}
+	if v := strings.TrimSpace(getenv("AGB_RERANK_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			errs = append(errs, fmt.Errorf("AGB_RERANK_TIMEOUT must be a positive duration, got %q", previewValue(v)))
+		} else {
+			cfg.ContextEngine.RerankTimeout = d
+		}
+	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
@@ -224,4 +384,47 @@ func previewValue(s string) string {
 		n++
 	}
 	return strings.ToValidUTF8(s, "�")
+}
+
+// validateDatabaseURL checks that raw uses the postgres:// or postgresql://
+// scheme with a host. Error messages never echo raw values or credentials.
+func validateDatabaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("AGB_DATABASE_URL must be a valid postgres:// or postgresql:// URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "postgres", "postgresql":
+	default:
+		return errors.New("AGB_DATABASE_URL must use the postgres:// or postgresql:// scheme")
+	}
+	if u.Host == "" && u.Query().Get("host") == "" {
+		return errors.New("AGB_DATABASE_URL must include a database host")
+	}
+	return nil
+}
+
+// validateHTTPBaseURL checks that raw is a valid http:// or https:// base URL
+// without userinfo, query parameters, or fragments. Error messages never echo
+// raw values or credentials.
+func validateHTTPBaseURL(envName, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s must be a valid http:// or https:// URL", envName)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("%s must use the http:// or https:// scheme", envName)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s must include a host", envName)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s must not contain userinfo", envName)
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return fmt.Errorf("%s must not contain query parameters or fragments", envName)
+	}
+	return nil
 }

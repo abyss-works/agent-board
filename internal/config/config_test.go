@@ -283,3 +283,255 @@ func TestLoadTruncatesLongInvalidValues(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadDatabaseConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+
+	// Default SQLite mode when AGB_DATABASE_URL is empty.
+	cfg, err := Load(with())
+	if err != nil {
+		t.Fatalf("default: %v", err)
+	}
+	if cfg.UsePostgres() || cfg.DatabaseURL != "" || cfg.DBMaxConns != DefaultDBMaxConns {
+		t.Errorf("default db config = %+v", cfg)
+	}
+
+	// Valid postgres:// and postgresql:// URLs and custom max conns.
+	for _, u := range []string{
+		"postgres://agb:secret@127.0.0.1:5432/agb?sslmode=disable",
+		"postgresql://agb:secret@localhost:5432/agb",
+		"postgres:///agb?host=/var/run/postgresql",
+	} {
+		cfg, err := Load(with("AGB_DATABASE_URL", u, "AGB_DB_MAX_CONNS", "32"))
+		if err != nil {
+			t.Fatalf("valid url %q: %v", u, err)
+		}
+		if !cfg.UsePostgres() || cfg.DatabaseURL != u || cfg.DBMaxConns != 32 {
+			t.Errorf("cfg = %+v", cfg)
+		}
+	}
+
+	// Invalid URLs must reject and NEVER leak credentials or userinfo.
+	const secretPass = "super-secret-pg-pass-9876"
+	for name, badURL := range map[string]string{
+		"wrong scheme":  "mysql://admin:" + secretPass + "@127.0.0.1:3306/agb",
+		"http scheme":   "http://admin:" + secretPass + "@127.0.0.1:8080/agb",
+		"missing host":  "postgres://admin:" + secretPass + "@/agb",
+		"malformed url": "postgres://admin:" + secretPass + "@127.0.0.1:badport/agb",
+		"bare text":     "admin:" + secretPass + "@localhost",
+	} {
+		_, err := Load(with("AGB_DATABASE_URL", badURL))
+		if err == nil {
+			t.Errorf("%s: expected error", name)
+			continue
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "AGB_DATABASE_URL") {
+			t.Errorf("%s: error %q does not name AGB_DATABASE_URL", name, msg)
+		}
+		if strings.Contains(msg, secretPass) || strings.Contains(msg, "admin:") {
+			t.Errorf("%s: error leaked credentials: %q", name, msg)
+		}
+	}
+
+	// Upper bound accepted at MaxDBMaxConns.
+	if cfg, err := Load(with("AGB_DB_MAX_CONNS", "1000")); err != nil || cfg.DBMaxConns != 1000 {
+		t.Errorf("AGB_DB_MAX_CONNS=1000: cfg=%+v err=%v", cfg, err)
+	}
+
+	// Invalid AGB_DB_MAX_CONNS values including int32 overflow and > MaxDBMaxConns.
+	for _, bad := range []string{"0", "-4", "abc", "1001", "2147483648"} {
+		_, err := Load(with("AGB_DB_MAX_CONNS", bad))
+		if err == nil || !strings.Contains(err.Error(), "AGB_DB_MAX_CONNS") {
+			t.Errorf("AGB_DB_MAX_CONNS=%q: err = %v, want AGB_DB_MAX_CONNS error", bad, err)
+		}
+	}
+}
+
+func TestLoadContextEngineConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+
+	// Defaults without Voyage credentials.
+	cfg, err := Load(with())
+	if err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	if cfg.ContextEngine.VoyageEnabled() ||
+		cfg.ContextEngine.ContextConfidenceCutoff != DefaultContextConfidenceCutoff ||
+		cfg.ContextEngine.RerankTimeout != DefaultRerankTimeout {
+		t.Fatalf("unexpected defaults: %+v", cfg.ContextEngine)
+	}
+
+	// Valid overrides.
+	cfg, err = Load(with(
+		"AGB_VOYAGE_API_KEY", "  test-voyage-key-value  ",
+		"AGB_VOYAGE_BASE_URL", "https://api.voyageai.com/v1",
+		"AGB_VOYAGE_EMBED_MODEL", "voyage-4",
+		"AGB_VOYAGE_RERANK_MODEL", "rerank-3-lite",
+		"AGB_CONTEXT_CONFIDENCE_CUTOFF", "0.25",
+		"AGB_RERANK_TIMEOUT", "2s",
+	))
+	if err != nil {
+		t.Fatalf("overrides: %v", err)
+	}
+	ce := cfg.ContextEngine
+	if !ce.VoyageEnabled() || ce.VoyageAPIKey != "test-voyage-key-value" ||
+		ce.VoyageBaseURL != "https://api.voyageai.com/v1" ||
+		ce.VoyageEmbedModel != "voyage-4" ||
+		ce.VoyageRerankModel != "rerank-3-lite" ||
+		ce.ContextConfidenceCutoff != 0.25 ||
+		ce.RerankTimeout != 2*time.Second {
+		t.Fatalf("unexpected overrides: %+v", ce)
+	}
+
+	// Control characters in API key and bad URLs must fail without leaking secrets.
+	const secretKey = "pa-ultra-secret-key-999"
+	_, err = Load(with("AGB_VOYAGE_API_KEY", secretKey+"\ninjected"))
+	if err == nil || !strings.Contains(err.Error(), "AGB_VOYAGE_API_KEY") || strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("control-char key err = %v, want AGB_VOYAGE_API_KEY without leaking secret", err)
+	}
+
+	for name, badURL := range map[string]string{
+		"ftp scheme":  "ftp://example.com/v1",
+		"userinfo":    "https://user:" + secretKey + "@example.com/v1",
+		"query param": "https://example.com/v1?key=" + secretKey,
+		"missinghost": "https:///v1",
+	} {
+		_, err := Load(with("AGB_VOYAGE_BASE_URL", badURL))
+		if err == nil || !strings.Contains(err.Error(), "AGB_VOYAGE_BASE_URL") || strings.Contains(err.Error(), secretKey) {
+			t.Errorf("%s: err = %v, want AGB_VOYAGE_BASE_URL without leaking secret", name, err)
+		}
+	}
+
+	for _, bad := range []string{"-0.1", "1.5", "NaN", "abc"} {
+		if _, err := Load(with("AGB_CONTEXT_CONFIDENCE_CUTOFF", bad)); err == nil || !strings.Contains(err.Error(), "AGB_CONTEXT_CONFIDENCE_CUTOFF") {
+			t.Errorf("cutoff %q: err = %v", bad, err)
+		}
+	}
+	for _, bad := range []string{"0s", "-100ms", "soon"} {
+		if _, err := Load(with("AGB_RERANK_TIMEOUT", bad)); err == nil || !strings.Contains(err.Error(), "AGB_RERANK_TIMEOUT") {
+			t.Errorf("rerank timeout %q: err = %v", bad, err)
+		}
+	}
+}
+
+func TestLoadOpenRouterFallbackConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+
+	cfg, err := Load(with())
+	if err != nil || cfg.ContextEngine.SemanticEnabled() {
+		t.Fatalf("no keys: semantic must be off, err=%v", err)
+	}
+
+	cfg, err = Load(with("AGB_OPENROUTER_API_KEY", "  or-test-key-value  "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce := cfg.ContextEngine
+	if ce.VoyageEnabled() || !ce.OpenRouterEnabled() || !ce.SemanticEnabled() || ce.OpenRouterAPIKey != "or-test-key-value" {
+		t.Fatalf("openrouter only: %+v", ce)
+	}
+
+	cfg, err = Load(with(
+		"AGB_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1",
+		"AGB_OPENROUTER_EMBED_MODEL", "mongodb/voyage-4",
+		"AGB_OPENROUTER_RERANK_MODEL", "mongodb/rerank-3-lite",
+		"AGB_EMBED_QUERY_TIMEOUT", "700ms",
+		"AGB_EMBED_INDEX_TIMEOUT", "12s",
+		"AGB_EMBED_AUTH_COOLDOWN", "5m",
+		"AGB_EMBED_SOFT_COOLDOWN", "20s",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ce = cfg.ContextEngine
+	if ce.EmbedQueryTimeout != 700*time.Millisecond || ce.EmbedIndexTimeout != 12*time.Second ||
+		ce.EmbedAuthCooldown != 5*time.Minute || ce.EmbedSoftCooldown != 20*time.Second ||
+		ce.OpenRouterEmbedModel != "mongodb/voyage-4" {
+		t.Fatalf("overrides: %+v", ce)
+	}
+
+	const secretKey = "or-ultra-secret-key-999"
+	if _, err := Load(with("AGB_OPENROUTER_API_KEY", secretKey+"\ninjected")); err == nil ||
+		!strings.Contains(err.Error(), "AGB_OPENROUTER_API_KEY") || strings.Contains(err.Error(), secretKey) {
+		t.Fatalf("control-char key err = %v", err)
+	}
+	for name, badURL := range map[string]string{
+		"ftp scheme": "ftp://example.com/v1",
+		"userinfo":   "https://user:" + secretKey + "@example.com/v1",
+	} {
+		if _, err := Load(with("AGB_OPENROUTER_BASE_URL", badURL)); err == nil ||
+			!strings.Contains(err.Error(), "AGB_OPENROUTER_BASE_URL") || strings.Contains(err.Error(), secretKey) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	for _, name := range []string{"AGB_EMBED_QUERY_TIMEOUT", "AGB_EMBED_INDEX_TIMEOUT", "AGB_EMBED_AUTH_COOLDOWN", "AGB_EMBED_SOFT_COOLDOWN"} {
+		for _, bad := range []string{"0s", "-1s", "soon"} {
+			if _, err := Load(with(name, bad)); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("%s=%q: err = %v", name, bad, err)
+			}
+		}
+	}
+}
+
+func TestLoadRetrievalTuningConfig(t *testing.T) {
+	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return env(m)
+	}
+	cfg, err := Load(with())
+	ce := cfg.ContextEngine
+	if err != nil || ce.ChannelLimit != 0 || ce.PoolLimit != 0 || ce.ExpandTop != 0 || ce.ExpandMax != 0 || ce.IndexHeaderTags {
+		t.Fatalf("defaults must stay off: %+v err=%v", ce, err)
+	}
+	cfg, err = Load(with("AGB_CONTEXT_CHANNEL_LIMIT", "100", "AGB_CONTEXT_POOL_LIMIT", "50", "AGB_CONTEXT_EXPAND_TOP", "5", "AGB_CONTEXT_EXPAND_MAX", "12", "AGB_INDEX_HEADER_TAGS", "true"))
+	ce = cfg.ContextEngine
+	if err != nil || ce.ChannelLimit != 100 || ce.PoolLimit != 50 || ce.ExpandTop != 5 || ce.ExpandMax != 12 || !ce.IndexHeaderTags {
+		t.Fatalf("overrides: %+v err=%v", ce, err)
+	}
+	for _, c := range []struct{ name, val string }{
+		{"AGB_CONTEXT_CHANNEL_LIMIT", "0"}, {"AGB_CONTEXT_CHANNEL_LIMIT", "501"}, {"AGB_CONTEXT_POOL_LIMIT", "-1"},
+		{"AGB_CONTEXT_POOL_LIMIT", "x"}, {"AGB_CONTEXT_EXPAND_TOP", "26"}, {"AGB_CONTEXT_EXPAND_MAX", "0"}, {"AGB_INDEX_HEADER_TAGS", "maybe"},
+	} {
+		if _, err := Load(with(c.name, c.val)); err == nil || !strings.Contains(err.Error(), c.name) {
+			t.Errorf("%s=%q: err = %v", c.name, c.val, err)
+		}
+	}
+}

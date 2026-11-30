@@ -3,8 +3,8 @@ name: deploy
 # Runs only for pushes to main and manual runs. Never add a pull_request or
 # pull_request_target trigger: the deploy job runs on a self-hosted runner.
 #
-# Deployment builds a linux/amd64 container image on GitHub-hosted runners,
-# pushes it to GHCR, and then invokes deploy-agb.sh on the hs self-hosted runner.
+# Build both linux/amd64 images on GitHub-hosted runners before invoking the
+# configured deployment script on the self-hosted runner.
 on:
   push:
     branches: [main]
@@ -88,7 +88,9 @@ jobs:
           # Use the latest release commit title vX.Y.Z in git history so follow-up CI commits keep the current release.
           release="$(git log --format=%s | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
           docker build --platform linux/amd64 --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}" -t "${IMAGE}:main" .
+          docker build --platform linux/amd64 --target runtime-pg --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}-pg" .
           docker push "${IMAGE}:${tag}"
+          docker push "${IMAGE}:${tag}-pg"
           docker push "${IMAGE}:main"
       - name: Log out of GHCR
         if: always()
@@ -103,5 +105,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Deploy to hs via docker compose
-        run: /home/ubuntu/workspaces/wsk0715/homeserver/infra/scripts/deploy-agb.sh "git-${GITHUB_SHA::7}"
+      - name: Deploy via Docker Compose
+        env:
+          AGB_DEPLOY_SCRIPT: ${{ secrets.AGB_DEPLOY_SCRIPT }}
+        run: |
+          if [[ "$AGB_DEPLOY_SCRIPT" != /* || ! -f "$AGB_DEPLOY_SCRIPT" || ! -x "$AGB_DEPLOY_SCRIPT" ]]; then
+            echo '::error::Set the production AGB_DEPLOY_SCRIPT secret to the absolute path of an executable deployment script on the runner.'
+            exit 1
+          fi
+          exec "$AGB_DEPLOY_SCRIPT" "git-${GITHUB_SHA::7}"

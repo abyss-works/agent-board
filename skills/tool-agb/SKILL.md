@@ -21,6 +21,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 | 댓글 읽기 | `agb issue activity <ISSUE> --fields kind,actor,at,body --text` ("출력과 종료 코드") |
 | 기록 문서 | `agb doc new <종류> --slug <s> --title "<제목>"`, `agb doc put <경로>`, `agb doc get -p <KEY> <이름> --content` ("기록 문서") |
 | 검색 | `agb search "<핵심어>" -p <KEY>`, 과거 기록 `agb recall "<질문>"` ("기록 문서" 끝의 "작업 전에 과거 기록을 찾을 때") |
+| 새 조회·쓰기 | `agb context "<질문>"` 외 ("한 번에 조회와 새 쓰기 명령") |
 | 값 뽑기 | `--fields a,b --text`. JSON은 스크립트로 가공하지 않는다 ("출력과 종료 코드") |
 | 메시지 | `agb msg put -p <KEY> --title "<제목>" --body "<내용>"`, `agb msg list -p <KEY> --unread`, `agb msg ack <ID>` ("메시지 공간") |
 | 이벤트 구독 | `agb watch [-p <KEY>] [--kind <접두사>] [--after <id>] [--timeout <기간>]` ("이벤트 스트림") |
@@ -49,7 +50,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 - 이슈, 프로젝트, 주제의 삭제도 자율이다. agb의 삭제는 모두 상태를 `deleted`로 바꾸는 soft delete이고 되살릴 수 있다.
   - 이슈는 사유(`--reason`)를 붙여 지운다. 되살리기: `agb issue update <KEY> --status <상태>`
   - 프로젝트 되살리기: `agb project update <KEY> --status active`
-  - 주제 되살리기: `agb topic update <ID> --status active`
+  - SQLite 모드에서 주제 되살리기: `agb topic update <ID> --status active`
   - 지운 것은 최종 보고에 키와 사유를 쓴다.
 - 다음 중대 결정은 질문 도구로 사용자에게 묻고, 승인받은 뒤 에이전트가 실행한다.
   - 마일스톤 범위(버전 이름과 담을 이슈) 고르기, 마일스톤 고치기, 다시 열기, 지우기. 마일스톤은 로드맵 버전이다.
@@ -159,7 +160,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 
 ## 2. 등록할 때
 
-최소 경로는 1~4(찾기, 종류 고르기, 등록, 주제 붙이기)다. 마일스톤 배정은 그 뒤의 선택 단계다.
+최소 경로는 찾기, 종류 고르기, 등록이다. 분류와 마일스톤 배정은 이어지는 선택 단계에서 서버 모드에 맞게 한다.
 
 1. 같은 내용이 이미 있는지 찾는다.
    ```
@@ -211,19 +212,13 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
      - 참조로 이슈를 찾을 때는 `agb issue list --ref <종류:값>`을 쓴다.
    - 사용자 검증 표시(`--verification pending`, `--verify-note "<확인할 내용>"`)는 화면·사용감·실기기 QA처럼 사용자가 직접 눈으로 확인해야 하는 항목에만 선택적으로 붙인다. 코드·테스트·조사 항목은 기본값 `none`으로 둔다. `--verify-note`만 주면 `--verification pending`이 함께 설정된다.
    - Expected: 종료 코드 0과 새 이슈 키(`<KEY>-<번호>`)
-4. 주제를 붙인다. 프로젝트의 주제 목록을 보고 맞는 주제를 `--topic`으로 붙인다. 등록할 때 `agb issue create`에 `--topic "<대주제/주제>"`로 함께 주거나, 등록한 뒤 `agb issue update <ISSUE> --topic "<대주제/주제>"`로 붙인다.
-   ```
-   agb topic list -p <KEY>
-   ```
-   - 주제는 대주제와 그 아래 주제 두 단계다. 가장 구체적으로 맞는 주제를 고르고, 경로(`"이슈 흐름/트리아지"`)나 ID로 붙인다. 대주제만 맞으면 대주제(`"이슈 흐름"`)를 붙인다.
-   - 맞는 주제가 없으면 기존 대주제 아래에 주제를 만든다.
-     ```
-     agb topic create -p <KEY> "<주제 이름>" --parent "<대주제>"
-     ```
-   - 맞는 대주제가 없으면 대주제를 만들고 그 아래에 주제를 만든다. 만든 대주제는 최종 보고에 쓴다.
-     ```
-     agb topic create -p <KEY> "<대주제 이름>"
-     ```
+
+### 선택 단계: 분류
+
+- PostgreSQL 모드에서 주제는 라벨로 대체된다. `agb topic list`는 빈 목록을 반환하고 주제 쓰기는 `410 topic_removed`로 거절된다. 이슈를 등록하거나 수정할 때 `--topic`을 생략한다.
+- 라벨은 두 서버 모드에서 쓸 수 있다. `agb labels -p <KEY>`로 기존 라벨을 확인하고, 등록할 때 `--label <라벨>`로 주거나 등록한 뒤 `agb issue update <ISSUE> --add-label <라벨>`로 더한다. PostgreSQL에서 큰 작업 묶음은 `agb epic list -p <KEY>`로 확인한다.
+- SQLite 모드에서는 `agb topic list -p <KEY>`에서 맞는 주제를 고른 뒤 생성 또는 수정 명령에 `--topic "<대주제/주제>"`로 붙인다. 경로나 숫자 ID를 쓸 수 있다. 대주제만 맞으면 대주제를 붙인다.
+- SQLite에서 맞는 주제가 없으면 `agb topic create -p <KEY> "<주제 이름>" --parent "<대주제>"`로 만든다. 대주제도 없으면 `agb topic create -p <KEY> "<대주제 이름>"`으로 먼저 만들고 최종 보고에 쓴다.
 
 ### 선택 단계: 마일스톤
 
@@ -234,10 +229,11 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 agb milestone list -p <KEY>
 ```
 
-- Expected: `items`에 열린 마일스톤의 `id`, `name`, `target_date`, `progress`가 나온다. 이 목록에 있는 마일스톤에만 이슈를 배정한다.
-- 이름(`"v0.2.0"`)이나 ID를 `--milestone`에 준다. 이름 규칙은 `agb issue create --help`.
-- 맞는 마일스톤이 없거나 어느 버전인지 알 수 없으면 붙이지 않고 둔다. 새 마일스톤이 필요하다고 판단하면 질문 도구로 사용자에게 범위(버전 이름과 담을 이슈)를 고르게 하고, 고른 뒤 `agb milestone create`로 만들고 이슈에 `--milestone`으로 붙인다.
-- 이미 등록한 이슈는 `agb issue update <ISSUE> --milestone "<이름>"`으로 배정한다.
+- 목록의 `id`, `name`, `status`, `progress`를 확인한다. `--milestone`에는 이름이나 숫자 ID를 준다. 이미 등록한 이슈는 `agb issue update <ISSUE> --milestone "<이름>"`으로 배정한다.
+- SQLite 모드는 기본 목록에 `open` 마일스톤을 보여 준다. 목표일은 `target_date`로 조회하고 `--target-date`로 입력한다.
+- PostgreSQL 모드의 기본 목록에는 `planned`와 `active`가 나오며 `--status open`도 두 상태를 뜻한다. `agb milestone create`로 `planned`를 만들고, 계획한 이슈를 배정한 뒤 `agb milestone start <ID>`로 시작한다. `active`에는 `P0` 또는 `bug` 이슈만 새로 배정하며, 그 밖의 이슈는 `422 milestone_scope_locked`로 거절된다.
+- PostgreSQL 모드에 목표일을 입력하면 `422` 응답의 세부 사유가 `target_date_removed`로 나온다. 날짜가 필요하면 `--description`에 적는다.
+- 맞는 마일스톤이 없거나 어느 버전인지 알 수 없으면 배정을 보류한다. 새 마일스톤이 필요하면 사용자가 버전 이름과 담을 이슈를 고른 뒤 `agb milestone create`로 만든다.
 
 ## 3. 작업을 시작할 때
 
@@ -581,6 +577,20 @@ agb doc activity <PROJECT> <이름>
    ```
    - Expected: 원문이 그대로 출력된다. `agb doc get <PROJECT> <이름>`은 상태와 관계를 보인다. 프로젝트는 `-p <PROJECT> <이름>`으로도 줄 수 있다.
    - 댓글을 읽는 명령은 `agb issue activity`이고, `agb issue comment`는 댓글을 쓴다. `agb issue comments`나 `agb doc show`는 없는 명령이며, 오류가 가까운 명령을 알려 준다.
+
+### 한 번에 조회와 새 쓰기 명령
+
+PostgreSQL 모드 서버는 위 검색을 한 번의 호출로 묶은 `context`와 큐·검토·쓰기 명령을 갖는다. 같은 호출이 MCP 도구로도 있다(`agb mcp`, 아래).
+
+- 한 번에 조회: `agb context "<질문>" -p <KEY>`는 키워드·의미 검색을 합쳐 순위를 매기고 상위 항목의 본문과 연결된 이웃(양방향, 확정된 간선)을 함께 돌려준다.
+  - 1위와 2위의 점수 차가 하한(기본 0.15) 이상이면 1위만 나온다(`cutoff_applied`). 결과가 모자라 보이면 `--max-results`를 늘리거나 `--cutoff 1`로 컷오프를 끈다.
+  - 리랭커나 임베딩이 실패하면 출력 끝에 대체 경로 알림이 붙는다. 이때 순위는 덜 정확하므로 원문을 읽어 확인한다.
+  - 대체됨 문서는 `--include-superseded`를 줘야 나오고, 나오면 `대체됨 →` 줄이 최신 문서를 가리킨다.
+- 착수 가능 큐: `agb ready <KEY>`는 선행 이슈가 모두 닫히고 아무도 잡지 않은 이슈를 우선순위 순으로 보인다. 잡은 것까지 보려면 `--include-claimed`.
+- 간선 후보: `agb edge candidates`로 수집 단계가 제안한 연결을 보고, 맞으면 `agb edge confirm <ID>`, 틀리면 `agb edge reject <ID>`. 확정한 간선만 `context`의 이웃과 대체 관계에 반영된다.
+- 스펙·기록 쓰기: `agb spec put <KEY> <slug> --body-file -`는 가변 스펙에 새 개정을 쌓고, `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다. `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
+- 에픽·마일스톤: 에픽(`agb epic ...`)으로 큰 작업을 묶는다. 마일스톤은 `planned` → `active`(`agb milestone start <ID>`) → `closed`(`agb milestone close <ID>`)로 진행한다. 배정 조건은 2절 "선택 단계: 마일스톤"을 따른다.
+- MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add` 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
 
 ## 메시지 공간
 

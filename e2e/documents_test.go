@@ -63,7 +63,7 @@ type documentConflict struct {
 	} `json:"error"`
 }
 
-const maxDocumentBytes = 1 << 20
+const maxDocumentBytes = 2 << 20
 
 func contentSHA(content string) string {
 	sum := sha256.Sum256([]byte(content))
@@ -321,7 +321,7 @@ func TestDocuments(t *testing.T) {
 		}
 		wantError(t, owner.doRaw(t, "PUT", path, []byte(`{"content":`)), 400, "bad_request")
 		wantError(t, owner.doRaw(t, "PUT", path, []byte(`["history"]`)), 400, "bad_request")
-		huge := owner.do(t, "PUT", path, map[string]any{"content": head + strings.Repeat("a", 7<<20)})
+		huge := owner.do(t, "PUT", path, map[string]any{"content": head + strings.Repeat("a", 13<<20)})
 		wantError(t, huge, 413, "payload_too_large")
 		wantError(t, putDocument(t, owner, projectKey("NOPE"), "2026-10-20-1544-decision-x.md", "history", ok), 404, "not_found")
 
@@ -386,7 +386,11 @@ func TestDocuments(t *testing.T) {
 			t.Errorf("project without documents = %+v", got)
 		}
 
-		for _, missing := range []string{documentPath(p.Key, nLock), documentPath(p.Key, "priority-model.md"), documentPath(projectKey("NOPE"), nBare), documentPath(strings.ToLower(p.Key), nBare)} {
+		missingPaths := []string{documentPath(p.Key, nLock), documentPath(p.Key, "priority-model.md"), documentPath(projectKey("NOPE"), nBare)}
+		if !pgMode { // PostgreSQL mode reads a project key without regard to case
+			missingPaths = append(missingPaths, documentPath(strings.ToLower(p.Key), nBare))
+		}
+		for _, missing := range missingPaths {
 			wantError(t, owner.do(t, "GET", missing, nil), 404, "not_found")
 		}
 		wantError(t, owner.do(t, "GET", documentPath(p.Key, nBare)+"?content=false", nil), 400, "bad_request")
