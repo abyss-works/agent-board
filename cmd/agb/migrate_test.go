@@ -87,6 +87,13 @@ func TestHelpMigrateMatchesCommandHelp(t *testing.T) {
 	if code, out, errb := run2("help", "migrate"); code != 0 || out != want || errb != "" {
 		t.Fatalf("help migrate: code=%d out=%q err=%q", code, out, errb)
 	}
+	configPath := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(configPath, []byte("invalid JSON"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errb := run2("--config", configPath, "help", "migrate"); code != 0 || out != want || errb != "" {
+		t.Fatalf("--config PATH help migrate: code=%d out=%q err=%q", code, out, errb)
+	}
 }
 
 func TestMigrateCLIPlanTableAndJSON(t *testing.T) {

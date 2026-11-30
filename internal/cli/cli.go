@@ -285,6 +285,20 @@ local 대상은 시드 토큰(local-auth.json) > 설정 파일의 공용 토큰 
 agb help <명령> 또는 agb <명령> --help 로 자세한 사용법을, agb help <주제> 로 주제별 명세를 봅니다.
 `
 
+// MigrateUsage is shared by help and the migration command in package main.
+const MigrateUsage = `사용법: agb migrate --source <sqlite> [--target <pg-dsn>] [--plan] [--verify-only] [--json] [--no-backfill]
+
+SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이관하거나 사전 계획·사후 무결성을 검증합니다.
+
+옵션:
+  --source <경로>      원본 SQLite 파일 경로 (필수, 읽기 전용으로만 열림)
+  --target <pg-dsn>    대상 PostgreSQL 연결 문자열 (미지정 시 AGB_DATABASE_URL 사용)
+  --plan               PostgreSQL에 쓰지 않고 드라이런 분석만 출력
+  --verify-only        이관 없이 원본 SQLite와 대상 PostgreSQL 무결성 검증만 실행
+  --json               표 요약 대신 JSON으로 출력
+  --no-backfill        이관 후 검색/임베딩 백필 작업(ingest_job) 적재를 생략
+`
+
 var root = &command{name: "agb", subs: []*command{
 	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, releaseCmd, docCmd, msgCmd, initCmd,
 	agendaCmd, digestCmd, activityCmd, watchCmd, boardCmd, queueCmd, labelsCmd, searchCmd, findCmd, graphCmd, recallCmd, contextCmd, readyCmd, edgeCmd, specCmd, recordCmd, epicCmd, mcpCmd,
@@ -325,7 +339,14 @@ func (a *App) Run(ctx context.Context, args []string) int {
 // topic it names.
 func (a *App) helpFor(path []string) int {
 	if len(path) == 1 && root.find(path[0]) == nil {
-		if text := helpTopicText(path[0]); text != "" {
+		var text string
+		switch path[0] {
+		case "migrate":
+			text = MigrateUsage
+		default:
+			text = helpTopicText(path[0])
+		}
+		if text != "" {
 			io.WriteString(a.Stdout, text)
 			return 0
 		}
