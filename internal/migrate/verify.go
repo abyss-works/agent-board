@@ -54,9 +54,9 @@ type VerifyReport struct {
 
 // Verify compares the read-only SQLite source database against the target
 // PostgreSQL database across counts, epic/FK integrity, document sha256 hashes,
-// GLOBAL scope preservation, and IDENTITY sequence alignment. Verify before
-// allowing ordinary application writes. Graph edges added by indexing do not
-// alter the match against the imported edge identities.
+// activity body bytes, GLOBAL scope preservation, and IDENTITY sequence
+// alignment. Verify before allowing ordinary application writes. Graph edges
+// added by indexing do not alter the match against imported edge identities.
 func Verify(ctx context.Context, sqlitePath string, pgPool *pgxpool.Pool) (*VerifyReport, error) {
 	return VerifyWithOptions(ctx, sqlitePath, pgPool, VerifyOptions{})
 }
@@ -312,6 +312,11 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 		return nil, err
 	}
 	addCount("activity", int64(len(activities)), pgActs)
+	matchedBodies, err := countMatchingActivityBodies(ctx, pgPool, activities)
+	if err != nil {
+		return nil, err
+	}
+	addCount("activity(body)", int64(len(activities)), matchedBodies)
 
 	pgDocActs, err := pgCount(`SELECT COUNT(*) FROM document_activity WHERE target_type = 'record'`)
 	if err != nil {
@@ -610,6 +615,38 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 	}
 
 	return rep, nil
+}
+
+func countMatchingActivityBodies(ctx context.Context, pool *pgxpool.Pool, activities []sqliteActivity) (int64, error) {
+	expected := make(map[int64]*string, len(activities))
+	for _, activity := range activities {
+		expected[activity.ID] = activity.Body
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT id, body_raw IS NOT NULL OR body IS NOT NULL,
+		       COALESCE(body_raw, convert_to(body, 'UTF8'))
+		FROM activity`)
+	if err != nil {
+		return 0, fmt.Errorf("query pg activity body bytes: %w", err)
+	}
+	defer rows.Close()
+	var matched int64
+	for rows.Next() {
+		var id int64
+		var hasBody bool
+		var body []byte
+		if err := rows.Scan(&id, &hasBody, &body); err != nil {
+			return 0, fmt.Errorf("read pg activity body bytes: %w", err)
+		}
+		source, ok := expected[id]
+		if !ok || hasBody != (source != nil) {
+			continue
+		}
+		if source == nil || string(body) == *source {
+			matched++
+		}
+	}
+	return matched, rows.Err()
 }
 
 type migrationGraphEdge struct {

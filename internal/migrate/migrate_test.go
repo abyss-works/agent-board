@@ -672,6 +672,62 @@ func TestRunVerifyAndSequenceSyncOnPG17(t *testing.T) {
 	}
 }
 
+func TestRunAndVerifyPreserveActivityBodyBytesOnPG17(t *testing.T) {
+	st, dsn := createIsolatedPGDB(t, testPGDSN(t))
+	srcPath := buildFull24TableSQLiteFixture(t)
+	src, err := store.Open(srcPath)
+	if err != nil {
+		t.Fatalf("open SQLite fixture: %v", err)
+	}
+	const bodyWithNUL = "한\x00글\x00"
+	const sanitizedBody = "한 글 "
+	_, insertErr := src.DB().Exec(`
+		INSERT INTO activity(id, issue_id, kind, actor_id, session_id, client_host, at, body)
+		VALUES (5, 1, 'commented', 'owner', 'sess-root', 'devbox', '2026-10-03T12:00:00Z', ?),
+		       (6, 1, 'commented', 'owner', 'sess-root', 'devbox', '2026-10-03T12:00:00Z', ''),
+		       (7, 1, 'commented', 'owner', 'sess-root', 'devbox', '2026-10-03T12:00:00Z', NULL)`, bodyWithNUL)
+	closeErr := src.Close()
+	if insertErr != nil || closeErr != nil {
+		t.Fatalf("prepare SQLite activities: insert=%v close=%v", insertErr, closeErr)
+	}
+
+	ctx := context.Background()
+	if _, err := migrate.Run(ctx, migrate.Options{SourcePath: srcPath, TargetDSN: dsn, Pool: st.Pool()}); err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+	var display string
+	var raw []byte
+	if err := st.Pool().QueryRow(ctx, `SELECT body, body_raw FROM activity WHERE id = 5`).Scan(&display, &raw); err != nil {
+		t.Fatalf("read migrated NUL body: %v", err)
+	}
+	if display != sanitizedBody || string(raw) != bodyWithNUL {
+		t.Fatalf("NUL body representation = (%q, %q)", display, raw)
+	}
+	for range 2 {
+		report, err := migrate.Verify(ctx, srcPath, st.Pool())
+		if err != nil || !report.OK {
+			t.Fatalf("migrate.Verify after import: report=%+v err=%v", report, err)
+		}
+	}
+
+	if _, err := st.Pool().Exec(ctx, `UPDATE activity SET body_raw = NULL WHERE id = 5`); err != nil {
+		t.Fatalf("remove original bytes from a NUL body: %v", err)
+	}
+	if _, err := st.Pool().Exec(ctx, `UPDATE activity SET body = NULL WHERE id = 6`); err != nil {
+		t.Fatalf("replace an empty body with SQL NULL: %v", err)
+	}
+	report, err := migrate.Verify(ctx, srcPath, st.Pool())
+	if err != nil || report.OK {
+		t.Fatalf("migrate.Verify after corruption: report=%+v err=%v", report, err)
+	}
+	for _, check := range report.TableCounts {
+		if check.Name == "activity(body)" && !check.Passed && check.Expected-check.Actual == 2 {
+			return
+		}
+	}
+	t.Fatalf("expected both corrupted activity bodies to fail verification: %v", report.Failures)
+}
+
 func TestVerifyGraphEdgesAfterBackfillOnPG17(t *testing.T) {
 	st, dsn := createIsolatedPGDB(t, testPGDSN(t))
 	srcPath := buildFull24TableSQLiteFixture(t)

@@ -860,6 +860,24 @@ func (s *Store) setIssueVerificationState(ctx context.Context, tr Trace, key str
 	return out, err
 }
 
+// EncodeActivityBody returns searchable PostgreSQL text and, for a body with
+// embedded NULs, its original bytes. PostgreSQL text cannot store NUL.
+func EncodeActivityBody(body *string) (text *string, raw []byte) {
+	if body == nil || !strings.ContainsRune(*body, '\x00') {
+		return body, nil
+	}
+	projection := strings.ReplaceAll(*body, "\x00", " ")
+	return &projection, []byte(*body)
+}
+
+func activityBodyFromBytes(raw []byte) *string {
+	if raw == nil {
+		return nil
+	}
+	body := string(raw)
+	return &body
+}
+
 // AddComment appends a comment activity row, emits an event, and enqueues an ingest job.
 func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in AddCommentInput) (ActivityWriteResult, error) {
 	if err := model.ValidateComment(in.Body, in.Summary); err != nil {
@@ -889,12 +907,13 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 			s := string(*in.CommentKind)
 			ck = &s
 		}
+		body, rawBody := EncodeActivityBody(&in.Body)
 		var actID int64
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, body, summary, comment_kind)
-			 VALUES ($1, 'commented', $2, $3, $4, $5, $6, $7, $8)
+			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, body, body_raw, summary, comment_kind)
+			 VALUES ($1, 'commented', $2, $3, $4, $5, $6, $7, $8, $9)
 			 RETURNING id`,
-			issueID, tr.Actor, tr.SessionID, tr.ClientHost, now, in.Body, in.Summary, ck,
+			issueID, tr.Actor, tr.SessionID, tr.ClientHost, now, body, rawBody, in.Summary, ck,
 		).Scan(&actID); err != nil {
 			return err
 		}
@@ -908,7 +927,6 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 		if err != nil {
 			return err
 		}
-		body := in.Body
 		res = ActivityWriteResult{
 			Activity: model.Activity{
 				ID:          actID,
@@ -921,7 +939,7 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 				At:          model.NewTime(now),
 				Summary:     in.Summary,
 				CommentKind: in.CommentKind,
-				Body:        &body,
+				Body:        &in.Body,
 			},
 			IngestJobID: jobID,
 		}
@@ -951,7 +969,8 @@ func (s *Store) ListIssueActivities(ctx context.Context, issueKey string, limit,
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, kind, actor_id, session_id, client_host, at, changes, body, summary, comment_kind
+		`SELECT id, kind, actor_id, session_id, client_host, at, changes,
+		        COALESCE(body_raw, convert_to(body, 'UTF8')), summary, comment_kind
 		 FROM activity
 		 WHERE issue_id = $1
 		 ORDER BY id ASC
@@ -965,11 +984,11 @@ func (s *Store) ListIssueActivities(ctx context.Context, issueKey string, limit,
 		var a model.Activity
 		var kind string
 		var at time.Time
-		var changesRaw []byte
+		var changesRaw, body []byte
 		var commentKind *string
 		if err := rows.Scan(
 			&a.ID, &kind, &a.Actor, &a.SessionID, &a.ClientHost, &at,
-			&changesRaw, &a.Body, &a.Summary, &commentKind,
+			&changesRaw, &body, &a.Summary, &commentKind,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -977,6 +996,7 @@ func (s *Store) ListIssueActivities(ctx context.Context, issueKey string, limit,
 		a.Project = projectKey
 		a.Kind = model.ActivityKind(kind)
 		a.At = model.NewTime(at)
+		a.Body = activityBodyFromBytes(body)
 		if len(changesRaw) > 0 {
 			_ = json.Unmarshal(changesRaw, &a.Changes)
 		}
