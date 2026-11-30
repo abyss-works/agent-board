@@ -61,6 +61,41 @@ func TestMigrateCLIHelpAndFlagValidation(t *testing.T) {
 	}
 }
 
+func TestHelpListsNewCommands(t *testing.T) {
+	code, out, errb := run2("help")
+	if code != 0 || errb != "" {
+		t.Fatalf("help: code=%d out=%q err=%q", code, out, errb)
+	}
+	listed := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 {
+			listed[fields[0]] = true
+		}
+	}
+	for _, name := range []string{"context", "ready", "edge", "spec", "record", "epic", "mcp", "migrate"} {
+		if !listed[name] {
+			t.Errorf("help does not list %q", name)
+		}
+	}
+}
+
+func TestHelpMigrateMatchesCommandHelp(t *testing.T) {
+	code, want, errb := run2("migrate", "--help")
+	if code != 0 || errb != "" || !strings.Contains(want, "--verify-only") {
+		t.Fatalf("migrate --help: code=%d out=%q err=%q", code, want, errb)
+	}
+	if code, out, errb := run2("help", "migrate"); code != 0 || out != want || errb != "" {
+		t.Fatalf("help migrate: code=%d out=%q err=%q", code, out, errb)
+	}
+	configPath := filepath.Join(t.TempDir(), "invalid.json")
+	if err := os.WriteFile(configPath, []byte("invalid JSON"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, errb := run2("--config", configPath, "help", "migrate"); code != 0 || out != want || errb != "" {
+		t.Fatalf("--config PATH help migrate: code=%d out=%q err=%q", code, out, errb)
+	}
+}
+
 func TestMigrateCLIPlanTableAndJSON(t *testing.T) {
 	src := makeMinimalSQLiteForCLI(t)
 

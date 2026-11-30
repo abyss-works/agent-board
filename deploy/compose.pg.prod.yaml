@@ -1,7 +1,7 @@
 name: agb
 
-# PostgreSQL-mode stack. compose.prod.yaml (SQLite mode) stays as it is, so rolling back is
-# "stop this stack, start that one" on the untouched agb-data volume.
+# PostgreSQL-mode stack with separate database and backup scratch volumes.
+# See README.md for the SQLite rollback conditions.
 #
 # Every secret is read from the environment at deploy time; nothing is written in this file.
 #   AGB_PG_PASSWORD   password of the database role agb (URL-safe characters only, it is placed in a URL)
@@ -70,11 +70,13 @@ services:
       AGB_BACKUP_ACCESS_KEY_ID: ${AGB_BACKUP_ACCESS_KEY_ID:-}
       AGB_BACKUP_SECRET_ACCESS_KEY: ${AGB_BACKUP_SECRET_ACCESS_KEY:-}
       AGB_BACKUP_PREFIX: ${AGB_BACKUP_PREFIX:-}
+      AGB_BACKUP_INTERVAL: ${AGB_BACKUP_INTERVAL:-}
+      AGB_BACKUP_RETENTION: ${AGB_BACKUP_RETENTION:-}
     volumes:
       # Scratch space for the dump before it is uploaded.
-      - agb-data:/data
+      - agb-pg-scratch:/data
     mem_limit: 512m
 
 volumes:
   agb-pg-data:
-  agb-data:
+  agb-pg-scratch:

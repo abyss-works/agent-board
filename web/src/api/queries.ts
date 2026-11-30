@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useApi } from '@/app/state'
+import { BASE_URL, useApi } from '@/app/state'
 import { milestoneListParams, normalizeMilestone } from '@/lib/milestones'
 import { issueListQuery, type IssueListFilters, type SessionListParams } from './client'
 import type {
@@ -11,6 +11,7 @@ import type {
   Board,
   DeviceAuthorization,
   DeviceAuthorizationPatch,
+  Health,
   Issue,
   IssueCreate,
   IssuePatch,
@@ -37,6 +38,20 @@ import type {
 
 /** 모든 질의 키는 이 값으로 시작한다. 쓰기 뒤 이 값으로 모든 조회를 다시 불러온다. */
 export const QUERY_ROOT = 'agb'
+
+/** 토큰 없이 조회한다. 로그인 화면에서는 연결 상태를 계속 갱신한다. */
+export function useHealth(poll = false) {
+  return useQuery({
+    queryKey: [QUERY_ROOT, 'health'],
+    queryFn: async ({ signal }): Promise<Health & { milestone_target_dates?: boolean }> => {
+      const res = await fetch(`${BASE_URL}/v1/health`, { signal })
+      if (!res.ok || !(res.headers.get('content-type') ?? '').includes('application/json')) throw new Error(`HTTP ${res.status}`)
+      return await res.json()
+    },
+    refetchInterval: poll ? 5000 : false,
+    retry: false,
+  })
+}
 
 export function useProjects() {
   const api = useApi()

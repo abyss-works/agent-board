@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { toast } from 'sonner'
 import { ApiError } from '@/api/client'
-import { useCreateMilestone, usePatchMilestone } from '@/api/queries'
+import { useCreateMilestone, useHealth, usePatchMilestone } from '@/api/queries'
 import type { Milestone } from '@/api/types'
 import { FieldError } from '@/components/feedback'
 import { Button } from '@/components/ui/button'
@@ -32,6 +32,8 @@ interface Props {
 function MilestoneForm({ projectKey, milestone, onDone }: { projectKey: string; milestone?: Milestone; onDone: () => void }) {
   const [form, setForm] = useState<FormValues>(() => formFromMilestone(milestone))
   const [errors, setErrors] = useState<Record<string, string>>({})
+  const { data: health } = useHealth()
+  const supportsTargetDate = health !== undefined && health.milestone_target_dates !== false
   const create = useCreateMilestone()
   const patch = usePatchMilestone()
   const pending = create.isPending || patch.isPending
@@ -53,14 +55,16 @@ function MilestoneForm({ projectKey, milestone, onDone }: { projectKey: string; 
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
-    const local = validateMilestoneForm(form)
+    const values = supportsTargetDate ? form : { ...form, targetDate: '' }
+    const local = validateMilestoneForm(values)
     if (Object.keys(local).length > 0) {
       setErrors(local)
       return
     }
     setErrors({})
     if (milestone) {
-      const body = milestonePatchBody(milestone, form)
+      const body = milestonePatchBody(milestone, values)
+      if (!supportsTargetDate) delete body.target_date
       if (Object.keys(body).length === 0) {
         onDone()
         return
@@ -77,7 +81,7 @@ function MilestoneForm({ projectKey, milestone, onDone }: { projectKey: string; 
       )
     } else {
       create.mutate(
-        { project: projectKey, body: milestoneCreateBody(form) },
+        { project: projectKey, body: milestoneCreateBody(values) },
         {
           onSuccess: (m) => {
             toast.success(`마일스톤 ${m.name}을(를) 만들었습니다`)
@@ -94,7 +98,9 @@ function MilestoneForm({ projectKey, milestone, onDone }: { projectKey: string; 
       <DialogHeader>
         <DialogTitle>{milestone ? `마일스톤 ${milestone.name} 수정` : `${projectKey} 새 마일스톤`}</DialogTitle>
         <DialogDescription>
-          {milestone ? '이름, 설명, 목표일을 바꿉니다. 닫기와 삭제는 목록에서 합니다.' : '출시나 목표 단위로 이슈를 묶습니다. 이슈는 마일스톤 하나에만 속합니다.'}
+          {milestone
+            ? `${supportsTargetDate ? '이름, 설명, 목표일' : '이름과 설명'}을 바꿉니다. 닫기와 삭제는 목록에서 합니다.`
+            : '출시나 목표 단위로 이슈를 묶습니다. 이슈는 마일스톤 하나에만 속합니다.'}
         </DialogDescription>
       </DialogHeader>
       <div className="space-y-3">
@@ -124,26 +130,28 @@ function MilestoneForm({ projectKey, milestone, onDone }: { projectKey: string; 
           />
           <FieldError message={errors.description} />
         </div>
-        <div>
-          <div className="flex h-6 items-center justify-between">
-            <Label htmlFor="milestone-target-date">목표일</Label>
-            {form.targetDate ? (
-              <Button type="button" variant="ghost" size="xs" onClick={() => setForm((cur) => ({ ...cur, targetDate: '' }))}>
-                지우기
-              </Button>
-            ) : null}
+        {supportsTargetDate ? (
+          <div>
+            <div className="flex h-6 items-center justify-between">
+              <Label htmlFor="milestone-target-date">목표일</Label>
+              {form.targetDate ? (
+                <Button type="button" variant="ghost" size="xs" onClick={() => setForm((cur) => ({ ...cur, targetDate: '' }))}>
+                  지우기
+                </Button>
+              ) : null}
+            </div>
+            <Input
+              id="milestone-target-date"
+              type="date"
+              value={form.targetDate}
+              onChange={(e) => setForm((cur) => ({ ...cur, targetDate: e.target.value }))}
+              aria-invalid={!!errors.target_date}
+              className="mt-1"
+            />
+            <p className="mt-1 text-[0.6875rem] text-muted-foreground">비워 두면 목표일이 없습니다.</p>
+            <FieldError message={errors.target_date} />
           </div>
-          <Input
-            id="milestone-target-date"
-            type="date"
-            value={form.targetDate}
-            onChange={(e) => setForm((cur) => ({ ...cur, targetDate: e.target.value }))}
-            aria-invalid={!!errors.target_date}
-            className="mt-1"
-          />
-          <p className="mt-1 text-[0.6875rem] text-muted-foreground">비워 두면 목표일이 없습니다.</p>
-          <FieldError message={errors.target_date} />
-        </div>
+        ) : null}
       </div>
       <DialogFooter>
         <Button type="button" variant="ghost" onClick={onDone} disabled={pending}>

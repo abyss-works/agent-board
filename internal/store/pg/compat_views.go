@@ -559,7 +559,8 @@ func (s *Store) CompatListActivity(ctx context.Context, f CompatActivityFilter) 
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `SELECT a.id, i.key, p.key, a.kind, a.actor_id, a.session_id, a.client_host, a.at, a.changes, a.summary, a.comment_kind, a.body`+
+	rows, err := s.pool.Query(ctx, `SELECT a.id, i.key, p.key, a.kind, a.actor_id, a.session_id, a.client_host, a.at, a.changes, a.summary, a.comment_kind,
+		COALESCE(a.body_raw, convert_to(a.body, 'UTF8'))`+
 		from+cond+fmt.Sprintf(" ORDER BY a.at %s, a.id %s LIMIT %s OFFSET %s", dir, dir, add(limit), add(f.Offset)), args...)
 	if err != nil {
 		return nil, 0, err
@@ -579,12 +580,13 @@ func (s *Store) CompatListActivity(ctx context.Context, f CompatActivityFilter) 
 func scanCompatActivity(row pgx.Row) (model.Activity, error) {
 	var a model.Activity
 	var at time.Time
-	var changes []byte
+	var changes, body []byte
 	var commentKind *string
-	if err := row.Scan(&a.ID, &a.Issue, &a.Project, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &at, &changes, &a.Summary, &commentKind, &a.Body); err != nil {
+	if err := row.Scan(&a.ID, &a.Issue, &a.Project, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &at, &changes, &a.Summary, &commentKind, &body); err != nil {
 		return a, err
 	}
 	a.At = model.NewTime(at)
+	a.Body = activityBodyFromBytes(body)
 	if len(changes) > 0 {
 		if err := json.Unmarshal(changes, &a.Changes); err != nil {
 			return a, err

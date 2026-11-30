@@ -54,7 +54,9 @@ type VerifyReport struct {
 
 // Verify compares the read-only SQLite source database against the target
 // PostgreSQL database across counts, epic/FK integrity, document sha256 hashes,
-// GLOBAL scope preservation, and IDENTITY sequence alignment.
+// activity body bytes, GLOBAL scope preservation, and IDENTITY sequence
+// alignment. Verify before allowing ordinary application writes. Graph edges
+// added by indexing do not alter the match against imported edge identities.
 func Verify(ctx context.Context, sqlitePath string, pgPool *pgxpool.Pool) (*VerifyReport, error) {
 	return VerifyWithOptions(ctx, sqlitePath, pgPool, VerifyOptions{})
 }
@@ -310,6 +312,11 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 		return nil, err
 	}
 	addCount("activity", int64(len(activities)), pgActs)
+	matchedBodies, err := countMatchingActivityBodies(ctx, pgPool, activities)
+	if err != nil {
+		return nil, err
+	}
+	addCount("activity(body)", int64(len(activities)), matchedBodies)
 
 	pgDocActs, err := pgCount(`SELECT COUNT(*) FROM document_activity WHERE target_type = 'record'`)
 	if err != nil {
@@ -359,46 +366,14 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 	}
 	addCount("event", int64(len(events)), pgEvents)
 
-	// graph_edge breakdown: depends_on + record relations (confirmed/removed/unresolved).
-	expectedDeps := int64(0)
-	for _, d := range issueDeps {
-		if d.IssueID != d.DependsOnID {
-			expectedDeps++
-		}
-	}
-	pgDepEdges, err := pgCount(`SELECT COUNT(*) FROM graph_edge WHERE source_type = 'issue' AND target_type = 'issue' AND kind = 'depends_on' AND origin = 'explicit'`)
+	expectedEdges, matchedEdges, err := verifyGraphEdges(ctx, pgPool, issues, issueDeps, documents, docRels, parentSet)
 	if err != nil {
 		return nil, err
 	}
-	addCount("graph_edge(depends_on)", expectedDeps, pgDepEdges)
-
-	pgDocEdges, err := pgCount(`SELECT COUNT(*) FROM graph_edge WHERE source_type = 'record' AND origin = 'explicit'`)
-	if err != nil {
-		return nil, err
-	}
-	addCount("graph_edge(document_relation)", int64(len(docRels)), pgDocEdges)
-
-	expectedUnresolved := int64(0)
-	expectedRemoved := int64(0)
-	for _, r := range docRels {
-		if r.TargetText != nil {
-			expectedUnresolved++
-		}
-		if r.RemovedAt != nil {
-			expectedRemoved++
-		}
-	}
-	pgUnresolved, err := pgCount(`SELECT COUNT(*) FROM graph_edge WHERE source_type = 'record' AND unresolved_target_text IS NOT NULL`)
-	if err != nil {
-		return nil, err
-	}
-	addCount("graph_edge(unresolved_target_text)", expectedUnresolved, pgUnresolved)
-
-	pgRemoved, err := pgCount(`SELECT COUNT(*) FROM graph_edge WHERE source_type = 'record' AND status = 'removed'`)
-	if err != nil {
-		return nil, err
-	}
-	addCount("graph_edge(removed)", expectedRemoved, pgRemoved)
+	addCount("graph_edge(depends_on)", expectedEdges.dependencies, matchedEdges.dependencies)
+	addCount("graph_edge(document_relation)", expectedEdges.relations, matchedEdges.relations)
+	addCount("graph_edge(unresolved_target_text)", expectedEdges.unresolved, matchedEdges.unresolved)
+	addCount("graph_edge(removed)", expectedEdges.removed, matchedEdges.removed)
 
 	// 3. 100% record_document sha256 + content hash check.
 	pgDocHashes := make(map[int64][2]string, len(documents))
@@ -443,10 +418,6 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 	}
 
 	// 4. Verify promoted epic.source_issue_id, exact child->epic mapping, and dependent FKs.
-	issueByID := make(map[int64]sqliteIssue, len(issues))
-	for _, i := range issues {
-		issueByID[i.ID] = i
-	}
 	epicBySourceIssue := map[int64]int64{}
 	eRows, err := pgPool.Query(ctx, `
 		SELECT e.id, e.project_id, e.source_issue_id, e.source_issue_key, i.key, i.project_id
@@ -538,7 +509,7 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 		}
 		sort.Slice(promotedIDs, func(i, j int) bool { return promotedIDs[i] < promotedIDs[j] })
 
-		var sqlitePromotedAct, sqlitePromotedLabel, sqlitePromotedRef, sqlitePromotedMsg, sqlitePromotedClaim, sqlitePromotedEdge int64
+		var sqlitePromotedAct, sqlitePromotedLabel, sqlitePromotedRef, sqlitePromotedMsg, sqlitePromotedClaim int64
 		for _, a := range activities {
 			if parentSet[a.IssueID] {
 				sqlitePromotedAct++
@@ -564,17 +535,6 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 				sqlitePromotedClaim++
 			}
 		}
-		for _, dep := range issueDeps {
-			if dep.IssueID != dep.DependsOnID && (parentSet[dep.IssueID] || parentSet[dep.DependsOnID]) {
-				sqlitePromotedEdge++
-			}
-		}
-		for _, rel := range docRels {
-			if rel.TargetIssueID != nil && parentSet[*rel.TargetIssueID] {
-				sqlitePromotedEdge++
-			}
-		}
-
 		depChecks := []struct {
 			name  string
 			want  int64
@@ -585,7 +545,6 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 			{"promoted_issue.issue_ref", sqlitePromotedRef, `SELECT COUNT(*) FROM issue_ref WHERE issue_id = ANY($1)`},
 			{"promoted_issue.message", sqlitePromotedMsg, `SELECT COUNT(*) FROM message WHERE issue_id = ANY($1)`},
 			{"promoted_issue.issue_claim", sqlitePromotedClaim, `SELECT COUNT(*) FROM issue_claim WHERE issue_id = ANY($1)`},
-			{"promoted_issue.graph_edge", sqlitePromotedEdge, `SELECT COUNT(*) FROM graph_edge WHERE (source_type = 'issue' AND source_id = ANY($1)) OR (target_type = 'issue' AND target_id = ANY($1))`},
 		}
 		for _, dc := range depChecks {
 			var got int64
@@ -597,6 +556,11 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 				rep.EpicFKViolations = append(rep.EpicFKViolations, msg)
 				fail(msg)
 			}
+		}
+		if matchedEdges.promoted != expectedEdges.promoted {
+			msg := fmt.Sprintf("dependent FK count mismatch for promoted_issue.graph_edge: expected=%d actual=%d", expectedEdges.promoted, matchedEdges.promoted)
+			rep.EpicFKViolations = append(rep.EpicFKViolations, msg)
+			fail(msg)
 		}
 	}
 
@@ -651,6 +615,134 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 	}
 
 	return rep, nil
+}
+
+func countMatchingActivityBodies(ctx context.Context, pool *pgxpool.Pool, activities []sqliteActivity) (int64, error) {
+	expected := make(map[int64]*string, len(activities))
+	for _, activity := range activities {
+		expected[activity.ID] = activity.Body
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT id, body_raw IS NOT NULL OR body IS NOT NULL,
+		       COALESCE(body_raw, convert_to(body, 'UTF8'))
+		FROM activity`)
+	if err != nil {
+		return 0, fmt.Errorf("query pg activity body bytes: %w", err)
+	}
+	defer rows.Close()
+	var matched int64
+	for rows.Next() {
+		var id int64
+		var hasBody bool
+		var body []byte
+		if err := rows.Scan(&id, &hasBody, &body); err != nil {
+			return 0, fmt.Errorf("read pg activity body bytes: %w", err)
+		}
+		source, ok := expected[id]
+		if !ok || hasBody != (source != nil) {
+			continue
+		}
+		if source == nil || string(body) == *source {
+			matched++
+		}
+	}
+	return matched, rows.Err()
+}
+
+type migrationGraphEdge struct {
+	projectID, sourceID, targetID int64
+	sourceType, targetType        string
+	unresolved, kind, status      string
+}
+
+type migrationGraphCounts struct {
+	dependencies, relations, unresolved, removed, promoted int64
+}
+
+func (c *migrationGraphCounts) add(edge migrationGraphEdge, parents map[int64]bool) {
+	if edge.sourceType == "issue" {
+		c.dependencies++
+	} else {
+		c.relations++
+		if edge.targetType == "" {
+			c.unresolved++
+		}
+		if edge.status == "removed" {
+			c.removed++
+		}
+	}
+	if (edge.sourceType == "issue" && parents[edge.sourceID]) || (edge.targetType == "issue" && parents[edge.targetID]) {
+		c.promoted++
+	}
+}
+
+func verifyGraphEdges(ctx context.Context, pool *pgxpool.Pool, issues []sqliteIssue, deps []sqliteIssueDependency, docs []sqliteDocument, relations []sqliteDocumentRelation, parents map[int64]bool) (expected, matched migrationGraphCounts, err error) {
+	issueProjects := make(map[int64]int64, len(issues))
+	for _, issue := range issues {
+		issueProjects[issue.ID] = issue.ProjectID
+	}
+	docProjects := make(map[int64]int64, len(docs))
+	for _, doc := range docs {
+		docProjects[doc.ID] = doc.ProjectID
+	}
+
+	// Both the importer and backfill can write explicit edges. Compare the
+	// endpoints, kind and status from SQLite so a backfill addition cannot
+	// stand in for a missing edge or make an intact migration fail.
+	remaining := make(map[migrationGraphEdge]int, len(deps)+len(relations))
+	addExpected := func(edge migrationGraphEdge) {
+		remaining[edge]++
+		expected.add(edge, parents)
+	}
+	for _, dep := range deps {
+		if dep.IssueID != dep.DependsOnID {
+			addExpected(migrationGraphEdge{
+				projectID: issueProjects[dep.IssueID], sourceType: "issue", sourceID: dep.IssueID,
+				targetType: "issue", targetID: dep.DependsOnID, kind: "depends_on", status: "confirmed",
+			})
+		}
+	}
+	for _, rel := range relations {
+		edge := migrationGraphEdge{
+			projectID: docProjects[rel.DocumentID], sourceType: "record", sourceID: rel.DocumentID,
+			kind: rel.Kind, status: "confirmed",
+		}
+		switch {
+		case rel.TargetDocumentID != nil:
+			edge.targetType, edge.targetID = "record", *rel.TargetDocumentID
+		case rel.TargetIssueID != nil:
+			edge.targetType, edge.targetID = "issue", *rel.TargetIssueID
+		case rel.TargetText != nil:
+			edge.unresolved = *rel.TargetText
+		default:
+			return expected, matched, fmt.Errorf("verify graph_edge: SQLite document_relation id=%d has no target", rel.ID)
+		}
+		if rel.RemovedAt != nil {
+			edge.status = "removed"
+		}
+		addExpected(edge)
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT project_id, source_type, source_id, COALESCE(target_type, ''), COALESCE(target_id, 0),
+		       COALESCE(unresolved_target_text, ''), kind, status
+		FROM graph_edge WHERE origin = 'explicit' AND source_type IN ('issue', 'record')`)
+	if err != nil {
+		return expected, matched, fmt.Errorf("query pg graph_edge: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var edge migrationGraphEdge
+		if err := rows.Scan(&edge.projectID, &edge.sourceType, &edge.sourceID, &edge.targetType, &edge.targetID,
+			&edge.unresolved, &edge.kind, &edge.status); err != nil {
+			return expected, matched, fmt.Errorf("read pg graph_edge: %w", err)
+		}
+		if remaining[edge] > 0 {
+			remaining[edge]--
+			matched.add(edge, parents)
+		}
+	}
+	return expected, matched, rows.Err()
 }
 
 // FormatTable writes a human-readable integrity verification summary.

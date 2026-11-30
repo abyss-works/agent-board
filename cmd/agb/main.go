@@ -1,5 +1,5 @@
-// Command agb is the agent-board binary. "agb serve" runs the API server;
-// every other command is a client that talks to the server over HTTP only.
+// Command agb runs the API server, performs database migrations, and provides
+// the agent-board client.
 package main
 
 import (

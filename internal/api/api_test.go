@@ -168,6 +168,30 @@ func TestHealthNeedsNoHeaders(t *testing.T) {
 	}
 }
 
+func TestHealthMilestoneTargetDates(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		makeHandler func(*testing.T) http.Handler
+		want        bool
+	}{
+		{"SQLite", func(t *testing.T) http.Handler { return newEnv(t).h }, true},
+		{"PostgreSQL", newPGTestHandler, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			tt.makeHandler(t).ServeHTTP(rec, httptest.NewRequest("GET", "/v1/health", nil))
+			if rec.Code != 200 {
+				t.Fatalf("health = %d %s", rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			decodeJSON(t, rec, &body)
+			if body["milestone_target_dates"] != tt.want {
+				t.Errorf("milestone_target_dates = %v, want %v", body["milestone_target_dates"], tt.want)
+			}
+		})
+	}
+}
+
 func TestHealthRelease(t *testing.T) {
 	t.Run("set", func(t *testing.T) {
 		e := newEnvWith(t, testActors, func(o *Options) { o.Release = "v1.2.3" })

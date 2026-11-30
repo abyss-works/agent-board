@@ -158,15 +158,18 @@ func (a *App) renderMilestone(w io.Writer, resp *client.Response) error {
 }
 
 var milestoneListCmd = &command{
-	name: "list", summary: "마일스톤 목록 (목표일 순, 진행 포함)",
+	name: "list", summary: "마일스톤 목록 (진행 포함)",
 	usage: `사용법: agb milestone list --project <KEY> [--status <S>]
 
-목표일이 이른 순으로 보이고 목표일이 없는 마일스톤은 뒤에 옵니다. PROGRESS 는 취소·삭제한 이슈를 뺀
-이슈 중 완료한 수와 비율(소수점 이하 버림)입니다.
+SQLite에서는 목표일이 이른 순으로 보이고 목표일이 없는 마일스톤은 뒤에 옵니다.
+PROGRESS 는 취소·삭제한 이슈를 제외한 완료 수와 비율(소수점 이하 버림)입니다.
 
 옵션:
   --project, -p <KEY>     프로젝트 키 (필수)
-  --status <S>            open(기본), closed, deleted 를 쉼표로 잇거나 all
+  --status <S>            SQLite: open(기본), closed, deleted
+                          PostgreSQL: planned, active, closed, deleted
+                          PostgreSQL의 open(기본)은 planned 와 active 를 함께 조회합니다.
+                          상태를 쉼표로 잇거나 all 을 줍니다.
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("milestone list", g)
@@ -231,7 +234,9 @@ var milestoneCreateCmd = &command{
 옵션:
   --project, -p <KEY>     프로젝트 키 (필수)
   --description <텍스트>  설명. 2000자 이하
-  --target-date <날짜>    목표일. YYYY-MM-DD
+  --target-date <날짜>    SQLite의 목표일. YYYY-MM-DD
+
+PostgreSQL에서는 날짜를 지정하면 거절됩니다. 일정은 설명에 적을 수 있습니다.
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("milestone create", g)
@@ -272,8 +277,13 @@ var milestoneUpdateCmd = &command{
 옵션:
   --name <이름>           이름 변경. 1~50자
   --description <텍스트>  설명 변경. 빈 문자열이면 설명을 지움
-  --target-date <날짜>    목표일 변경. YYYY-MM-DD, none 이면 목표일을 지움
-  --status <S>            planned, active, open, closed. 같은 변경을 plan, start, close, reopen 으로도 합니다
+  --target-date <날짜>    SQLite의 목표일 변경. YYYY-MM-DD, none 이면 목표일을 지움
+  --status <S>            SQLite: open, closed
+                          PostgreSQL: planned, active, closed
+
+PostgreSQL에서는 날짜를 지정하면 거절되고 none 은 값 변경 없이 처리됩니다.
+PostgreSQL의 open 은 active 상태를 유지하며 그 밖의 상태를 planned 로 바꿉니다.
+plan, start, close, reopen 으로도 상태를 바꿀 수 있습니다.
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("milestone update", g)
@@ -352,18 +362,19 @@ var milestoneCloseCmd = milestoneStatusCmd("close", "마일스톤 닫기", `사�
 
 var milestoneReopenCmd = milestoneStatusCmd("reopen", "마일스톤 다시 열기", `사용법: agb milestone reopen <ID>
 
-상태를 open 으로 바꾸고 닫은 시각을 지웁니다. 닫은 마일스톤을 다시 열고, 삭제한 마일스톤도 되살립니다.
+SQLite에서는 상태를 open 으로 바꿉니다. PostgreSQL에서는 active 를 유지하고 나머지는 planned 로 바꿉니다.
+닫은 시각을 지우며 삭제한 마일스톤도 되살립니다.
 삭제한 마일스톤은 같은 이름의 삭제되지 않은 마일스톤이 없을 때만 되살아납니다(있으면 409).
 `, "open")
 
 var milestonePlanCmd = milestoneStatusCmd("plan", "마일스톤을 계획(planned) 단계로", `사용법: agb milestone plan <ID>
 
-상태를 planned 로 바꿉니다. 계획 단계에서는 이슈를 자유롭게 편입합니다.
+PostgreSQL에서 상태를 planned 로 바꿉니다. 계획 단계에서는 이슈를 자유롭게 편입합니다.
 `, "planned")
 
 var milestoneStartCmd = milestoneStatusCmd("start", "마일스톤을 진행(active) 단계로", `사용법: agb milestone start <ID>
 
-상태를 active 로 바꿉니다. 진행 중 마일스톤에는 P0 또는 bug 이슈만 편입할 수 있고, 그 밖의 이슈는 422
+PostgreSQL에서 상태를 active 로 바꿉니다. 진행 중 마일스톤에는 P0 또는 bug 이슈만 편입할 수 있고, 그 밖의 이슈는 422
 milestone_scope_locked 입니다. 예외는 이슈 수정 요청에 force 와 reason 을 함께 보내야 합니다.
 `, "active")
 
