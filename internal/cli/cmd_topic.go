@@ -102,9 +102,13 @@ func (a *App) renderTopic(w io.Writer, resp *client.Response) error {
 const topicRefUsage = `주제는 ID(숫자)나 경로로 줍니다. 경로는 대주제 "이슈 흐름"이나 주제 "이슈 흐름/트리아지"이고,
 프로젝트의 활성 주제 목록(agb topic list)에서 찾습니다.`
 
+const topicWriteUsage = `주제 쓰기는 SQLite에서만 지원합니다. PostgreSQL에서는 이슈에 라벨을 붙입니다.`
+
 var topicListCmd = &command{
 	name: "list", summary: "주제 목록 (대주제 아래 주제를 들여써서)",
 	usage: `사용법: agb topic list --project <KEY> [--status <S>]
+
+PostgreSQL에서는 빈 목록을 반환합니다. 분류에는 이슈 라벨을 씁니다.
 
 옵션:
   --project, -p <KEY>     프로젝트 키 (필수)
@@ -141,6 +145,8 @@ var topicListCmd = &command{
 var topicCreateCmd = &command{
 	name: "create", summary: "주제 생성",
 	usage: `사용법: agb topic create --project <KEY> <이름> [--parent <대주제>]
+
+` + topicWriteUsage + `
 
 --parent 없이 만들면 대주제이고, 대주제를 주면 그 아래 주제입니다. 이름은 1~50자이고 '/'를 넣을 수 없으며,
 같은 상위 아래 활성 주제와 겹칠 수 없습니다. 단계는 대주제와 주제 둘뿐입니다.
@@ -191,6 +197,8 @@ var topicCreateCmd = &command{
 var topicUpdateCmd = &command{
 	name: "update", summary: "주제 이름·상위·상태 수정",
 	usage: `사용법: agb topic update <ID> [옵션]
+
+` + topicWriteUsage + `
 
 준 옵션만 바꿉니다.
 
@@ -264,6 +272,8 @@ var topicUpdateCmd = &command{
 var topicDeleteCmd = &command{
 	name: "delete", summary: "주제 소프트 삭제",
 	usage: `사용법: agb topic delete <ID>
+
+` + topicWriteUsage + `
 
 상태를 deleted 로 바꿉니다. 활성 하위 주제가 있는 대주제는 지울 수 없습니다.
 이 주제를 가진 이슈는 그대로 둡니다. 되살리려면 agb topic update <ID> --status active.
