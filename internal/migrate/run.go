@@ -605,10 +605,11 @@ func Run(ctx context.Context, opts Options) (*RunResult, error) {
 			}
 			changesArg = &norm
 		}
+		body, bodyRaw := pg.EncodeActivityBody(a.Body)
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO activity (id, issue_id, kind, actor_id, session_id, client_host, at, changes, body, summary, comment_kind)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
-			a.ID, a.IssueID, a.Kind, a.ActorID, a.SessionID, a.ClientHost, a.At, changesArg, a.Body, a.Summary, a.CommentKind,
+			`INSERT INTO activity (id, issue_id, kind, actor_id, session_id, client_host, at, changes, body, body_raw, summary, comment_kind)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12)`,
+			a.ID, a.IssueID, a.Kind, a.ActorID, a.SessionID, a.ClientHost, a.At, changesArg, body, bodyRaw, a.Summary, a.CommentKind,
 		); err != nil {
 			return nil, fmt.Errorf("insert activity id=%d: %w", a.ID, err)
 		}
