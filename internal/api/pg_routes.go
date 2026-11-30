@@ -21,10 +21,8 @@ import (
 	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
 )
 
-// maxPGDocumentBodyBytes caps the JSON envelope size of spec/record writes.
-// It allows a full 2 MiB UTF-8 payload plus JSON escaping and metadata headroom
-// without allowing oversized metadata payloads to bypass the content cap.
-const maxPGDocumentBodyBytes = 3 * 1024 * 1024
+// maxPGDocumentBaseBytes bounds the request before JSON escaping of content.
+const maxPGDocumentBaseBytes = 3 << 20
 
 func (h *handler) registerPGRoutes(mux *http.ServeMux) {
 	// Projects
@@ -239,7 +237,7 @@ func (h *handler) pgStoreError(r *http.Request, err error) *apiError {
 
 // readDocumentUTF8Body validates Content-Type, checks raw bytes for strict UTF-8
 // and NUL bytes prior to JSON unmarshaling (because encoding/json replaces
-// invalid UTF-8 with U+FFFD), and enforces maxPGDocumentBodyBytes.
+// invalid UTF-8 with U+FFFD), and enforces the shared document JSON limit.
 func readDocumentUTF8Body(w http.ResponseWriter, r *http.Request, allowed map[string]bool) (body, *apiError) {
 	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
 		mt, _, err := mime.ParseMediaType(ct)
@@ -252,16 +250,11 @@ func readDocumentUTF8Body(w http.ResponseWriter, r *http.Request, allowed map[st
 			}
 		}
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPGDocumentBodyBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDocumentBodyBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
-			return nil, &apiError{
-				Status:  http.StatusRequestEntityTooLarge,
-				Code:    "payload_too_large",
-				Message: "문서 본문은 2MiB(2097152바이트)를 넘을 수 없습니다.",
-				Details: []Detail{{Field: "content", Reason: "content_exceeds_2mib"}},
-			}
+			return nil, errDocumentTooLarge
 		}
 		return nil, badRequest("요청 본문을 읽지 못했습니다.")
 	}
@@ -281,7 +274,21 @@ func readDocumentUTF8Body(w http.ResponseWriter, r *http.Request, allowed map[st
 			Details: []Detail{{Field: "content", Reason: "binary_payload"}},
 		}
 	}
-	return decodeBodyObject(raw, allowed)
+	b, aerr := decodeBodyObject(raw, allowed)
+	if len(raw) <= maxPGDocumentBaseBytes {
+		return b, aerr
+	}
+	encodedContent := b["content"]
+	var content string
+	if aerr != nil || len(encodedContent) == 0 || encodedContent[0] != '"' || json.Unmarshal(encodedContent, &content) != nil {
+		return nil, errDocumentTooLarge
+	}
+	// Replace only the encoded content with its decoded byte count and quotes.
+	// All other request bytes still count against the original request limit.
+	if len(raw)-len(encodedContent)+len(content)+2 > maxPGDocumentBaseBytes {
+		return nil, errDocumentTooLarge
+	}
+	return b, nil
 }
 
 // --- Projects ---

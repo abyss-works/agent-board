@@ -280,6 +280,71 @@ func TestPGAPIHealthStatsAndDomainContracts(t *testing.T) {
 	}
 }
 
+func TestPGDocumentWriteSizeLimits(t *testing.T) {
+	h := newPGTestHandler(t)
+	if rec := pgDo(h, "POST", "/v1/projects", []byte(`{"key":"DOC","name":"Documents"}`), ""); rec.Code != http.StatusCreated {
+		t.Fatalf("create project = %d %s", rec.Code, rec.Body.String())
+	}
+	for _, route := range []struct {
+		name, method, path string
+		payload            map[string]string
+	}{
+		{"spec", "PUT", "/v1/projects/DOC/specs/size-limit", map[string]string{"title": "Size limit"}},
+		{"record", "POST", "/v1/projects/DOC/records", map[string]string{"title": "Size limit", "name": "size-limit.md", "kind": "decision"}},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				size int
+				want int
+			}{
+				{"decoded limit", model.MaxDocumentBytes, http.StatusCreated},
+				{"decoded limit exceeded", model.MaxDocumentBytes + 1, http.StatusRequestEntityTooLarge},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					route.payload["content"] = strings.Repeat("<", tc.size)
+					raw, err := json.Marshal(route.payload)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rec := pgDo(h, route.method, route.path, raw, "")
+					if rec.Code != tc.want {
+						t.Fatalf("status = %d, want %d", rec.Code, tc.want)
+					}
+					if tc.want == http.StatusRequestEntityTooLarge {
+						got := decodeErr(t, rec).Error
+						if got.Code != "payload_too_large" || len(got.Details) != 1 || got.Details[0].Reason != "content_exceeds_2mib" {
+							t.Fatalf("decoded size error = %+v", got)
+						}
+					}
+				})
+			}
+		})
+	}
+	t.Run("content escaping only increases the JSON allowance", func(t *testing.T) {
+		raw, err := json.Marshal(map[string]string{"title": "Size limit", "content": strings.Repeat("<", model.MaxDocumentBytes/2)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(bytes.Repeat([]byte{' '}, maxPGDocumentBaseBytes-model.MaxDocumentBytes/2), raw...)
+		rec := pgDo(h, "PUT", "/v1/projects/DOC/specs/oversize-unescaped-envelope", raw, "")
+		if rec.Code != http.StatusRequestEntityTooLarge || decodeErr(t, rec).Error.Code != "payload_too_large" {
+			t.Fatalf("status = %d, want 413 payload_too_large", rec.Code)
+		}
+	})
+	t.Run("JSON envelope exceeded", func(t *testing.T) {
+		raw := append(bytes.Repeat([]byte{' '}, maxDocumentBodyBytes), []byte(`{"title":"Small","content":"text"}`)...)
+		rec := pgDo(h, "PUT", "/v1/projects/DOC/specs/oversize-envelope", raw, "")
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413", rec.Code)
+		}
+		got := decodeErr(t, rec).Error
+		if got.Code != "payload_too_large" || len(got.Details) != 0 {
+			t.Fatalf("envelope size error = %+v", got)
+		}
+	})
+}
+
 func TestPGAPIRegressionGuardsSessionsMessagesAndSSE(t *testing.T) {
 	baseDSN := strings.TrimSpace(os.Getenv("AGB_TEST_PG_DSN"))
 	if baseDSN == "" {

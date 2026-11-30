@@ -28,6 +28,10 @@ var migrationFS embed.FS
 // server startups against the same PostgreSQL database.
 const migrationAdvisoryLockKey int64 = 741852963
 
+// eventCursorAdvisoryLockKey ("AGBEVNTS") is in the database-local bigint
+// advisory lock namespace, outside the range of hashtext-based locks.
+const eventCursorAdvisoryLockKey int64 = 0x41474245564E5453
+
 // Compile-time check that Store implements DomainStore.
 var _ DomainStore = (*Store)(nil)
 
@@ -206,6 +210,13 @@ func (s *Store) withTx(ctx context.Context, fn func(tx pgx.Tx, events *[]model.E
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize serving writes before any domain locks. An event with a
+	// higher cursor must not become visible while a lower one can still
+	// commit. Some writers continue mutating rows after emitting an event.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, eventCursorAdvisoryLockKey); err != nil {
+		return fmt.Errorf("lock event cursor: %w", err)
+	}
 
 	var events []model.Event
 	if err := fn(tx, &events); err != nil {
