@@ -107,10 +107,10 @@ jobs:
     steps:
       - name: Deploy via Docker Compose
         env:
-          AGB_DEPLOY_SCRIPT: ${{ vars.AGB_DEPLOY_SCRIPT }}
+          AGB_DEPLOY_SCRIPT: ${{ secrets.AGB_DEPLOY_SCRIPT }}
         run: |
           if [[ "$AGB_DEPLOY_SCRIPT" != /* || ! -f "$AGB_DEPLOY_SCRIPT" || ! -x "$AGB_DEPLOY_SCRIPT" ]]; then
-            echo '::error::Set the production AGB_DEPLOY_SCRIPT variable to the absolute path of an executable deployment script on the runner.'
+            echo '::error::Set the production AGB_DEPLOY_SCRIPT secret to the absolute path of an executable deployment script on the runner.'
             exit 1
           fi
           exec "$AGB_DEPLOY_SCRIPT" "git-${GITHUB_SHA::7}"
