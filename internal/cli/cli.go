@@ -189,6 +189,7 @@ const Usage = `사용법: agb <명령> [옵션]
 서버:
   serve             API 서버 실행 (AGB_* 환경변수로 설정)
   version           바이너리 버전 출력 (--version 도 같음)
+  migrate           SQLite 데이터를 PostgreSQL로 이관하고 검증
 
 설정:
   config            설정 파일 경로, 표시, 수정 (url, actor, session_id, client_host, 토큰)
@@ -197,6 +198,7 @@ const Usage = `사용법: agb <명령> [옵션]
   skill             내장 에이전트 스킬 출력, 설치, 점검 (~/.agents/skills/tool-agb)
   setup             에이전트 도구에 agb 연결: 플러그인과 스킬 설치 (setup claude)
   hook              에이전트 도구의 훅이 부르는 명령 (session-start, pre-commit)
+  mcp               MCP 서버를 표준입출력으로 실행
 
 상태:
   health            서버 상태 (인증 없음)
@@ -208,11 +210,14 @@ const Usage = `사용법: agb <명령> [옵션]
 프로젝트와 이슈:
   project           프로젝트 목록·단건·생성·수정·삭제·현황·활동
   topic             대주제·주제 목록·생성·수정·삭제
+  epic              에픽 목록·단건·생성·수정
   milestone         마일스톤 목록·단건·생성·수정·닫기·다시 열기·삭제
   template          이슈 종류별 본문 템플릿 목록·출력
   issue             이슈 목록·단건·생성·수정·삭제·검증·댓글·활동
   release           릴리즈 전 미검증 항목 점검 (release check)
   doc               기록 문서 작성·검사·등록·동기화·상태 수정·검색·조회
+  spec              스펙 등록·조회
+  record            불변 기록 추가
   msg               프로젝트별 짧게 사는 메시지 넣기·목록·조회·지우기
   init              저장소 최상위에 .agb.json 만들기 (agb 를 지식 저장소로 씀)
 
@@ -223,11 +228,14 @@ const Usage = `사용법: agb <명령> [옵션]
   watch             이벤트 스트림 구독 (첫 일치 이벤트에서 종료)
   board             상태별 보드
   queue             우선순위 큐
+  ready             선행 이슈가 끝났고 아직 아무도 맡지 않은 이슈 큐
   labels            라벨과 사용 개수
   search <검색어>   이슈 키워드 검색: 모든 단어 포함(AND), 접두 일치 (issue list -q 와 같음)
   find <검색어>     이슈·댓글·기록 문서 통합 검색: 키워드 + 의미 검색(서버가 켠 경우), 관련도 순
   graph <노드>      이슈·기록 문서에 연결된 이슈와 문서
   recall <질문>     find 와 같은 검색으로 관련 결정·사고·이슈를 찾고 그 연결을 붙임
+  context <질문>    관련 문서·이슈와 연결된 이웃을 한 번에 조회
+  edge              그래프 간선 후보 검토 및 확정된 간선 삭제
 
 주제 (agb help <주제>):
   repo-config       저장소 설정 .agb.json 의 키, 규칙, 예시

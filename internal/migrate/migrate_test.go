@@ -672,6 +672,57 @@ func TestRunVerifyAndSequenceSyncOnPG17(t *testing.T) {
 	}
 }
 
+func TestVerifyGraphEdgesAfterBackfillOnPG17(t *testing.T) {
+	st, dsn := createIsolatedPGDB(t, testPGDSN(t))
+	srcPath := buildFull24TableSQLiteFixture(t)
+	ctx := context.Background()
+	if _, err := migrate.Run(ctx, migrate.Options{SourcePath: srcPath, TargetDSN: dsn, Pool: st.Pool()}); err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+
+	// Backfill adds inferred edges and extracts explicit edges from frontmatter.
+	if _, err := st.Pool().Exec(ctx, `
+		INSERT INTO graph_edge (project_id, source_type, source_id, target_type, target_id,
+		                        unresolved_target_text, kind, origin, status, evidence)
+		VALUES (1, 'issue', 1, 'record', 1, NULL, 'related', 'inferred', 'confirmed', 'shared terms'),
+		       (1, 'record', 3, 'issue', 1, NULL, 'about', 'explicit', 'confirmed', 'frontmatter issue: DEMO-1'),
+		       (1, 'record', 3, NULL, NULL, 'unknown.md', 'related', 'explicit', 'confirmed', 'frontmatter related: unknown.md')`); err != nil {
+		t.Fatalf("insert backfill edges: %v", err)
+	}
+	verify := func() *migrate.VerifyReport {
+		t.Helper()
+		report, err := migrate.Verify(ctx, srcPath, st.Pool())
+		if err != nil {
+			t.Fatalf("migrate.Verify: %v", err)
+		}
+		return report
+	}
+	if report := verify(); !report.OK {
+		t.Fatalf("backfill broke migration verification: %v", report.Failures)
+	}
+
+	// Both targets were promoted to epics. Totals alone cannot detect this change.
+	if _, err := st.Pool().Exec(ctx, `
+		UPDATE graph_edge SET target_id = 2
+		WHERE source_type = 'issue' AND source_id = 3 AND target_type = 'issue' AND target_id = 1
+		  AND kind = 'depends_on' AND origin = 'explicit'`); err != nil {
+		t.Fatalf("rewire imported dependency: %v", err)
+	}
+	if report := verify(); report.OK || len(report.EpicFKViolations) == 0 ||
+		!strings.Contains(strings.Join(report.Failures, "\n"), "graph_edge(depends_on)") {
+		t.Fatalf("verify accepted a rewired imported dependency: %+v", report)
+	}
+
+	if _, err := st.Pool().Exec(ctx, `
+		DELETE FROM graph_edge WHERE source_type = 'record' AND source_id = 1
+		  AND target_type = 'issue' AND target_id = 1 AND kind = 'about' AND origin = 'explicit'`); err != nil {
+		t.Fatalf("remove imported relation: %v", err)
+	}
+	if report := verify(); !strings.Contains(strings.Join(report.Failures, "\n"), "graph_edge(document_relation)") {
+		t.Fatalf("verify accepted a missing imported document relation: %+v", report)
+	}
+}
+
 func TestRunNoBackfillAndDuplicateOpenClaimDefenseOnPG17(t *testing.T) {
 	baseDSN := testPGDSN(t)
 	dir := t.TempDir()
