@@ -243,7 +243,12 @@ func (m methods) serve() http.HandlerFunc {
 }
 
 func (h *handler) health(w http.ResponseWriter, _ *http.Request) {
-	body := map[string]any{"status": "ok", "version": h.opts.Version, "api_version": APIVersion}
+	body := map[string]any{
+		"status":                 "ok",
+		"version":                h.opts.Version,
+		"api_version":            APIVersion,
+		"milestone_target_dates": h.pgStore == nil,
+	}
 	if h.opts.Release != "" {
 		body["release"] = h.opts.Release
 	}

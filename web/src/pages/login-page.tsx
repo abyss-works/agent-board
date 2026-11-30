@@ -1,9 +1,7 @@
-import { useQuery } from '@tanstack/react-query'
 import { EyeIcon, EyeOffIcon, KeyRoundIcon, ServerIcon } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
-import type { Health } from '@/api/types'
 import { errorMessage, fetchUserActorIds, isUnauthorized } from '@/api/client'
-import { QUERY_ROOT } from '@/api/queries'
+import { useHealth } from '@/api/queries'
 import { BASE_URL, CLIENT_HOST, useAppState } from '@/app/state'
 import { ActorChoice } from '@/components/actor-choice'
 import { Button } from '@/components/ui/button'
@@ -11,20 +9,6 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { LEGACY_ACTOR, NO_USER_ACTOR_MESSAGE, resolveActor } from '@/lib/actors'
 import { cn } from '@/lib/utils'
-
-/** 인증 없이 부르는 /v1/health. 토큰을 넣기 전에 서버가 켜져 있는지 보여 준다. */
-function useHealth() {
-  return useQuery({
-    queryKey: [QUERY_ROOT, 'health'],
-    queryFn: async ({ signal }): Promise<Health> => {
-      const res = await fetch(`${BASE_URL}/v1/health`, { signal })
-      if (!res.ok || !(res.headers.get('content-type') ?? '').includes('application/json')) throw new Error(`HTTP ${res.status}`)
-      return (await res.json()) as Health
-    },
-    refetchInterval: 5000,
-    retry: false,
-  })
-}
 
 export function LoginPage() {
   const { actor, login, authNotice, sessionId } = useAppState()
@@ -34,7 +18,7 @@ export function LoginPage() {
   const [error, setError] = useState<string | null>(null)
   /** 사용자 행위자가 여럿일 때 고를 후보. 토큰을 고치면 비운다. */
   const [candidates, setCandidates] = useState<string[] | null>(null)
-  const health = useHealth()
+  const health = useHealth(true)
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
