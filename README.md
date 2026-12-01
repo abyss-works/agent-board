@@ -109,7 +109,8 @@ plugin/           Claude Code 플러그인. 훅 설정만 담고, 훅은 "agb ho
 .claude-plugin/   이 저장소를 Claude Code 마켓플레이스로 등록하게 하는 목록(marketplace.json)
 web/              React 19 + Vite + TanStack Query 웹 클라이언트
 e2e/              실행 중인 서버에 대고 도는 종단 테스트(빌드 태그 e2e)
-deploy/           전환기 폴백 compose 파일. 운영 매니페스트는 k8s/prod에 있다
+deploy/           운영 Docker Compose 구성과 배포 절차
+k8s/              Kubernetes와 Argo CD 매니페스트
 ```
 
 - CLI는 서버와 HTTP로만 통신합니다.
@@ -425,18 +426,17 @@ pnpm dev         # 개발 서버
 
 ## 배포
 
-`.github/workflows/deploy.yml`은 `main` 브랜치 푸시와 수동 실행에서 돕니다.
+운영 서버는 호스트의 Docker Compose에서 실행합니다. 호스트 설정에 따라 SQLite 또는 PostgreSQL 모드를 사용합니다.
 
-1. Go 형식·vet·테스트와 웹 typecheck·lint·test·build를 실행합니다.
-2. `linux/arm64` 이미지를 빌드해 GHCR에 `git-<커밋 7자>`와 `main` 태그로 올립니다. 커밋 제목이 `vX.Y.Z`이면 그 값을 `release`로 넣습니다.
-3. `k8s/prod/deployment.yaml`의 `image` 태그를 `git-<커밋 7자>`로 고쳐 `main`에 커밋하고 푸시합니다.
-4. Argo CD가 `main`의 `k8s/prod`를 sync해 새 이미지로 파드를 굴립니다.
-5. `/v1/health`의 `version`이 새 빌드인지 확인합니다.
+`main`에 푸시하거나 `main`에서 [배포 워크플로](.github/workflows/deploy.yml)를 수동 실행하면 다음 순서로 진행합니다.
 
-`k8s/prod/`는 k3s 클러스터의 Deployment, Service, Ingress, TLS 인증서, PVC와 Argo CD Application을 모은 매니페스트입니다. Argo CD가 `main`의 이 경로를 감시하므로 워크플로는 클러스터에 직접 적용하지 않습니다.
+1. Go 포맷 검사, `go vet`, `go test`를 실행합니다. 웹은 typecheck, lint, test, build를 실행합니다.
+2. `linux/amd64` 이미지를 GHCR에 발행합니다. SQLite용은 `git-<커밋 7자>`와 `main`, PostgreSQL용은 `git-<커밋 7자>-pg` 태그를 씁니다.
+3. 셀프 호스티드 러너가 설정된 배포 스크립트에 커밋 태그를 전달합니다. 스크립트는 호스트의 Compose 구성을 적용하고 `/v1/health`의 `version`을 확인합니다.
+
+Compose 설정, PostgreSQL 전환, 백업 복원은 [운영 배포 안내](deploy/README.md)를 따릅니다. Kubernetes와 Argo CD 매니페스트는 `k8s/`에 있습니다.
 
 ## 관련 문서
 
 - [CHANGELOG.md](CHANGELOG.md): 버전별 변경 사항
 - [web/README.md](web/README.md): 웹 클라이언트 개발 서버, 단축키, 검증 명령
-- [deploy/README.md](deploy/README.md): 운영 배포 구성과 백업 복원 절차
