@@ -100,7 +100,7 @@ jobs:
     # A manual run from another branch must not reach production.
     if: github.ref == 'refs/heads/main'
     needs: image
-    runs-on: [self-hosted, hs-agb]
+    runs-on: [self-hosted, agb-deploy]
     environment: production
     permissions:
       contents: read
