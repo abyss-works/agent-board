@@ -13,15 +13,31 @@ import (
 
 const tokenUseInterval = time.Minute
 
-// EnsureActors upserts declared actors while keeping previously persisted rows.
+const actorCols = `id, kind, active, updated_at, updated_by`
+
+func scanActor(row pgx.Row) (model.Actor, error) {
+	var a model.Actor
+	var kind string
+	var updatedAt time.Time
+	if err := row.Scan(&a.ID, &kind, &a.Active, &updatedAt, &a.UpdatedBy); err != nil {
+		return model.Actor{}, err
+	}
+	a.Kind = model.ActorKind(kind)
+	mt := model.NewTime(updatedAt)
+	a.UpdatedAt = &mt
+	return a, nil
+}
+
+// EnsureActors inserts declared actors if absent while keeping existing rows
+// (including active state) unchanged across restarts.
 func (s *Store) EnsureActors(ctx context.Context, actors []model.Actor) error {
 	return s.withTx(ctx, func(tx pgx.Tx, _ *[]model.Event) error {
 		now := s.now()
 		for _, a := range actors {
 			if _, err := tx.Exec(ctx,
-				`INSERT INTO actor (id, kind, created_at)
-				 VALUES ($1, $2, $3)
-				 ON CONFLICT (id) DO UPDATE SET kind = EXCLUDED.kind`,
+				`INSERT INTO actor (id, kind, active, created_at, updated_at)
+				 VALUES ($1, $2, TRUE, $3, $3)
+				 ON CONFLICT (id) DO NOTHING`,
 				a.ID, string(a.Kind), now,
 			); err != nil {
 				return err
@@ -48,9 +64,10 @@ func (s *Store) EnsureAgentActor(ctx context.Context, actorID string) (bool, err
 			created = false
 			return nil
 		case errors.Is(err, pgx.ErrNoRows):
+			now := s.now()
 			if _, err := tx.Exec(ctx,
-				`INSERT INTO actor (id, kind, created_at) VALUES ($1, 'agent', $2)`,
-				actorID, s.now(),
+				`INSERT INTO actor (id, kind, active, created_at, updated_at) VALUES ($1, 'agent', TRUE, $2, $2)`,
+				actorID, now,
 			); err != nil {
 				return err
 			}
@@ -63,26 +80,95 @@ func (s *Store) EnsureAgentActor(ctx context.Context, actorID string) (bool, err
 	return created, err
 }
 
-// ListActors returns all persisted actors, users first, then agents.
+// GetActor returns one persisted actor by ID.
+func (s *Store) GetActor(ctx context.Context, id string) (model.Actor, error) {
+	a, err := scanActor(s.pool.QueryRow(ctx, `SELECT `+actorCols+` FROM actor WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Actor{}, ErrNotFound
+	}
+	return a, err
+}
+
+// ListActors returns all persisted actors (including inactive ones), users first, then agents.
 func (s *Store) ListActors(ctx context.Context) ([]model.Actor, error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT id, kind FROM actor
-		 ORDER BY CASE WHEN kind = 'user' THEN 0 ELSE 1 END, created_at, id`)
+	return s.ListActorsFiltered(ctx, true)
+}
+
+// ListActorsFiltered returns persisted actors, optionally including inactive rows.
+func (s *Store) ListActorsFiltered(ctx context.Context, includeInactive bool) ([]model.Actor, error) {
+	query := `SELECT ` + actorCols + ` FROM actor`
+	if !includeInactive {
+		query += ` WHERE active = TRUE`
+	}
+	query += ` ORDER BY CASE WHEN kind = 'user' THEN 0 ELSE 1 END, created_at, id`
+	rows, err := s.pool.Query(ctx, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	items := []model.Actor{}
 	for rows.Next() {
-		var a model.Actor
-		var kind string
-		if err := rows.Scan(&a.ID, &kind); err != nil {
+		a, err := scanActor(rows)
+		if err != nil {
 			return nil, err
 		}
-		a.Kind = model.ActorKind(kind)
 		items = append(items, a)
 	}
 	return items, rows.Err()
+}
+
+// CreateActor registers a new active actor and returns ErrDuplicateKey if the ID already exists.
+func (s *Store) CreateActor(ctx context.Context, id string, kind model.ActorKind, by string) (model.Actor, error) {
+	if !model.ValidActorID(id) {
+		return model.Actor{}, violation("id", "invalid_value", "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다.")
+	}
+	if _, ok := model.ParseActorKind(string(kind)); !ok {
+		return model.Actor{}, violation("kind", "invalid_value", "행위자 종류는 user 또는 agent여야 합니다.")
+	}
+	var updatedBy *string
+	if by != "" {
+		updatedBy = &by
+	}
+	var actor model.Actor
+	err := s.withTx(ctx, func(tx pgx.Tx, _ *[]model.Event) error {
+		now := s.now()
+		var err error
+		actor, err = scanActor(tx.QueryRow(ctx,
+			`INSERT INTO actor (id, kind, active, created_at, updated_at, updated_by)
+			 VALUES ($1, $2, TRUE, $3, $3, $4)
+			 RETURNING `+actorCols,
+			id, string(kind), now, updatedBy,
+		))
+		if isUniqueViolation(err) {
+			return ErrDuplicateKey
+		}
+		return err
+	})
+	return actor, err
+}
+
+// SetActorActive updates an actor's active status and returns ErrNotFound if absent.
+func (s *Store) SetActorActive(ctx context.Context, id string, active bool, by string) (model.Actor, error) {
+	var updatedBy *string
+	if by != "" {
+		updatedBy = &by
+	}
+	var actor model.Actor
+	err := s.withTx(ctx, func(tx pgx.Tx, _ *[]model.Event) error {
+		var err error
+		actor, err = scanActor(tx.QueryRow(ctx,
+			`UPDATE actor
+			 SET active = $2, updated_at = $3, updated_by = $4
+			 WHERE id = $1
+			 RETURNING `+actorCols,
+			id, active, s.now(), updatedBy,
+		))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	})
+	return actor, err
 }
 
 func scanToken(row pgx.Row) (model.Token, error) {

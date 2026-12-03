@@ -28,25 +28,28 @@ const (
 // nil in lists, which leave the text out. Replies is non-nil only when a single
 // message is read.
 type Message struct {
-	ID             int64       `json:"id"`
-	Project        string      `json:"project"`
-	To             *string     `json:"to"`
-	ToSession      *SessionRef `json:"to_session"`
-	ToRole         *string     `json:"to_role"`
-	Issue          *string     `json:"issue"`
-	ReplyTo        *int64      `json:"reply_to"`
-	ReplyCount     int         `json:"reply_count"`
-	Title          string      `json:"title"`
-	Body           *string     `json:"body,omitempty"`
-	State          string      `json:"state"`
-	Age            string      `json:"age"`
-	CreatedAt      Time        `json:"created_at"`
-	CreatedBy      string      `json:"created_by"`
-	CreatedSession string      `json:"created_session"`
-	CreatedHost    string      `json:"created_host"`
-	ExpiresAt      Time        `json:"expires_at"`
-	DeletedAt      *Time       `json:"deleted_at"`
-	DeletedBy      *string     `json:"deleted_by"`
+	ID             int64           `json:"id"`
+	Project        string          `json:"project"`
+	To             *string         `json:"to"`
+	ToSession      *SessionRef     `json:"to_session"`
+	ToRole         *string         `json:"to_role"`
+	Issue          *string         `json:"issue"`
+	ReplyTo        *int64          `json:"reply_to"`
+	ReplyCount     int             `json:"reply_count"`
+	Title          string          `json:"title"`
+	Body           *string         `json:"body,omitempty"`
+	State          string          `json:"state"`
+	Age            string          `json:"age"`
+	CreatedAt      Time            `json:"created_at"`
+	CreatedBy      string          `json:"created_by"`
+	CreatedSession string          `json:"created_session"`
+	CreatedHost    string          `json:"created_host"`
+	UserID         *string         `json:"user_id,omitempty"`
+	ExpiresAt      Time            `json:"expires_at"`
+	DeletedAt      *Time           `json:"deleted_at"`
+	DeletedBy      *string         `json:"deleted_by"`
+	DeletedSession *SessionSummary `json:"deleted_session,omitempty"`
+	DeletedHost    *string         `json:"deleted_host,omitempty"`
 	// Reads is nil in lists, which leave the reads out.
 	Reads   []MessageRead `json:"reads,omitzero"`
 	Replies *[]Message    `json:"replies,omitempty"`
@@ -55,12 +58,13 @@ type Message struct {
 // MessageRead is the mark of one reader on one message: who acknowledged it
 // under that reader name, when, and from which session and host.
 type MessageRead struct {
-	MessageID   int64  `json:"message_id"`
-	Reader      string `json:"reader"`
-	ReadAt      Time   `json:"read_at"`
-	ReadBy      string `json:"read_by"`
-	ReadSession string `json:"read_session"`
-	ReadHost    string `json:"read_host"`
+	MessageID   int64   `json:"message_id"`
+	Reader      string  `json:"reader"`
+	ReadAt      Time    `json:"read_at"`
+	ReadBy      string  `json:"read_by"`
+	ReadSession string  `json:"read_session"`
+	ReadHost    string  `json:"read_host"`
+	UserID      *string `json:"user_id,omitempty"`
 }
 
 // MessageTTL reads a time to live: a whole number of days such as 3d, or a
