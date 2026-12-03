@@ -604,6 +604,118 @@ func TestRunVerifyAndSequenceSyncOnPG17(t *testing.T) {
 		t.Errorf("unexpected verification columns on DEMO-2: state=%q note=%v at=%v by=%v", vState, vNote, vAt, vBy)
 	}
 
+	// 4b. Verify post-migration session attribution backfill across history and state tables.
+	lookupSession := func(actorID, sessID string) (int64, string, sql.NullString) {
+		t.Helper()
+		var id int64
+		var host string
+		var userID sql.NullString
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT id, last_host, user_id FROM session WHERE actor_id = $1 AND session_id = $2`,
+			actorID, sessID,
+		).Scan(&id, &host, &userID); err != nil {
+			t.Fatalf("query session(%s, %s): %v", actorID, sessID, err)
+		}
+		return id, host, userID
+	}
+	sOwnerRoot, hostOwnerRoot, userOwnerRoot := lookupSession("owner", "sess-root")
+	if hostOwnerRoot != "devbox" || !userOwnerRoot.Valid || userOwnerRoot.String != "owner" {
+		t.Errorf("orphan session(owner, sess-root) = (host=%q user=%v), want (devbox, owner)", hostOwnerRoot, userOwnerRoot)
+	}
+	sWorkerChild, hostWorkerChild, userWorkerChild := lookupSession("worker", "sess-child")
+	if hostWorkerChild != "devbox" || userWorkerChild.Valid {
+		t.Errorf("orphan session(worker, sess-child) = (host=%q user=%v), want (devbox, NULL)", hostWorkerChild, userWorkerChild)
+	}
+	sWorkerRoot, _, userWorkerRoot := lookupSession("worker", "sess-root")
+	if userWorkerRoot.Valid {
+		t.Errorf("session(worker, sess-root) user_id = %v, want NULL", userWorkerRoot)
+	}
+	sReviewerGrand, _, _ := lookupSession("reviewer", "sess-grand")
+
+	var act1PK, act2PK, act4PK sql.NullInt64
+	var act1User sql.NullString
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk, user_id FROM activity WHERE id = 1`).Scan(&act1PK, &act1User); err != nil {
+		t.Fatalf("query activity 1 session_pk: %v", err)
+	}
+	if !act1PK.Valid || act1PK.Int64 != sOwnerRoot || !act1User.Valid || act1User.String != "owner" {
+		t.Errorf("activity 1 = (session_pk=%v user_id=%v), want (%d, owner)", act1PK, act1User, sOwnerRoot)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM activity WHERE id = 2`).Scan(&act2PK); err != nil {
+		t.Fatalf("query activity 2 session_pk: %v", err)
+	}
+	if !act2PK.Valid || act2PK.Int64 != sWorkerChild {
+		t.Errorf("activity 2 session_pk = %v, want %d", act2PK, sWorkerChild)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM activity WHERE id = 4`).Scan(&act4PK); err != nil {
+		t.Fatalf("query activity 4 session_pk: %v", err)
+	}
+	if !act4PK.Valid || act4PK.Int64 != sReviewerGrand {
+		t.Errorf("activity 4 session_pk = %v, want %d", act4PK, sReviewerGrand)
+	}
+
+	var docActPK, resActPK, msg1PK, msgReadPK, claim1PK sql.NullInt64
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM document_activity WHERE id = 1`).Scan(&docActPK); err != nil {
+		t.Fatalf("query document_activity 1: %v", err)
+	}
+	if !docActPK.Valid || docActPK.Int64 != sOwnerRoot {
+		t.Errorf("document_activity 1 session_pk = %v, want %d", docActPK, sOwnerRoot)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM resource_activity WHERE id = 1`).Scan(&resActPK); err != nil {
+		t.Fatalf("query resource_activity 1: %v", err)
+	}
+	if !resActPK.Valid || resActPK.Int64 != sOwnerRoot {
+		t.Errorf("resource_activity 1 session_pk = %v, want %d", resActPK, sOwnerRoot)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM message WHERE id = 1`).Scan(&msg1PK); err != nil {
+		t.Fatalf("query message 1: %v", err)
+	}
+	if !msg1PK.Valid || msg1PK.Int64 != sWorkerChild {
+		t.Errorf("message 1 session_pk = %v, want %d", msg1PK, sWorkerChild)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM message_read WHERE message_id = 2 AND reader = 'worker'`).Scan(&msgReadPK); err != nil {
+		t.Fatalf("query message_read: %v", err)
+	}
+	if !msgReadPK.Valid || msgReadPK.Int64 != sWorkerChild {
+		t.Errorf("message_read session_pk = %v, want %d", msgReadPK, sWorkerChild)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM issue_claim WHERE id = 1`).Scan(&claim1PK); err != nil {
+		t.Fatalf("query issue_claim 1: %v", err)
+	}
+	if !claim1PK.Valid || claim1PK.Int64 != sWorkerRoot {
+		t.Errorf("issue_claim 1 session_pk = %v, want %d", claim1PK, sWorkerRoot)
+	}
+
+	var projCreated, projUpdated, msCreated, msUpdated, recCreated, recUpdated sql.NullInt64
+	if err := st.Pool().QueryRow(ctx, `SELECT created_session_id, updated_session_id FROM project WHERE id = 1`).Scan(&projCreated, &projUpdated); err != nil {
+		t.Fatalf("query project 1 summary sessions: %v", err)
+	}
+	if projCreated.Int64 != sOwnerRoot || projUpdated.Int64 != sOwnerRoot {
+		t.Errorf("project 1 sessions = (%v, %v), want (%d, %d)", projCreated, projUpdated, sOwnerRoot, sOwnerRoot)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT created_session_id, updated_session_id FROM milestone WHERE id = 1`).Scan(&msCreated, &msUpdated); err != nil {
+		t.Fatalf("query milestone 1 summary sessions: %v", err)
+	}
+	if msCreated.Int64 != sOwnerRoot || msUpdated.Int64 != sOwnerRoot {
+		t.Errorf("milestone 1 sessions = (%v, %v), want (%d, %d)", msCreated, msUpdated, sOwnerRoot, sOwnerRoot)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT created_session_id, updated_session_id FROM record_document WHERE id = 3`).Scan(&recCreated, &recUpdated); err != nil {
+		t.Fatalf("query record_document 3 summary sessions: %v", err)
+	}
+	if recCreated.Int64 != sOwnerRoot || recUpdated.Int64 != sOwnerRoot {
+		t.Errorf("record_document 3 sessions = (%v, %v), want (%d, %d)", recCreated, recUpdated, sOwnerRoot, sOwnerRoot)
+	}
+
+	var iss1Created, iss1Updated, iss1LastWorked sql.NullInt64
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT created_session_id, updated_session_id, last_worked_session_id FROM issue WHERE id = 1`,
+	).Scan(&iss1Created, &iss1Updated, &iss1LastWorked); err != nil {
+		t.Fatalf("query issue 1 summary sessions: %v", err)
+	}
+	if iss1Created.Int64 != sOwnerRoot || iss1Updated.Int64 != sWorkerChild || iss1LastWorked.Int64 != sWorkerChild {
+		t.Errorf("issue 1 summary sessions = (%v, %v, %v), want (%d, %d, %d)",
+			iss1Created, iss1Updated, iss1LastWorked, sOwnerRoot, sWorkerChild, sWorkerChild)
+	}
+
 	// 5. Verify sequence synchronization: creating new objects via pg.Store must NOT collide!
 	tr := pg.Trace{Actor: "owner", SessionID: "sess-post-mig", ClientHost: "devbox"}
 	newProj, err := st.CreateProject(ctx, tr, pg.CreateProjectInput{Key: "NEWP", Name: "New Project"})
@@ -849,6 +961,269 @@ func TestRunNoBackfillAndDuplicateOpenClaimDefenseOnPG17(t *testing.T) {
 	if !outcome.Valid || outcome.String != "taken_over" {
 		t.Errorf("resolved claim outcome = %+v, want taken_over", outcome)
 	}
+
+	// Verify claim-only orphan sessions got last_host = 'unknown' and linked session_pk.
+	for _, tc := range []struct {
+		claimID int64
+		sessID  string
+	}{
+		{1, "s1"},
+		{2, "s2"},
+	} {
+		var sessPK int64
+		var lastHost string
+		var userID sql.NullString
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT id, last_host, user_id FROM session WHERE actor_id = 'owner' AND session_id = $1`, tc.sessID,
+		).Scan(&sessPK, &lastHost, &userID); err != nil {
+			t.Fatalf("query claim-only orphan session %s: %v", tc.sessID, err)
+		}
+		if lastHost != "unknown" || !userID.Valid || userID.String != "owner" {
+			t.Errorf("orphan session %s = (host=%q user=%v), want (unknown, owner)", tc.sessID, lastHost, userID)
+		}
+		var gotPK sql.NullInt64
+		var gotUser sql.NullString
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT session_pk, user_id FROM issue_claim WHERE id = $1`, tc.claimID,
+		).Scan(&gotPK, &gotUser); err != nil {
+			t.Fatalf("query issue_claim %d attribution: %v", tc.claimID, err)
+		}
+		if !gotPK.Valid || gotPK.Int64 != sessPK || !gotUser.Valid || gotUser.String != "owner" {
+			t.Errorf("issue_claim %d = (session_pk=%v user_id=%v), want (%d, owner)", tc.claimID, gotPK, gotUser, sessPK)
+		}
+	}
+}
+
+func TestRunSeededActorsAndSessionAttributionBackfillOnPG17(t *testing.T) {
+	baseDSN := testPGDSN(t)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "seeded_backfill.db")
+
+	sqlSt, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	db := sqlSt.DB()
+	ts1 := "2026-10-01T10:00:00.000Z"
+	ts2 := "2026-10-01T11:00:00.000Z"
+	ts3 := "2026-10-01T12:00:00.000Z"
+	ts4 := "2026-10-01T13:00:00.000Z"
+	tsExp := "2026-12-01T00:00:00.000Z"
+	docBody := "# Architecture Note\n\nSeeded actor migration test."
+
+	for _, q := range []string{
+		// Include 3 of the 4 built-in seeded actors (with custom timestamps and one 'user' kind)
+		// plus a non-seeded actor 'alice'. Leave 'codex' absent from SQLite.
+		`INSERT INTO actor(id, kind, created_at) VALUES
+		 ('system', 'agent', '` + ts1 + `'),
+		 ('claude', 'agent', '` + ts1 + `'),
+		 ('gemini', 'user', '` + ts1 + `'),
+		 ('alice', 'user', '` + ts1 + `')`,
+		`INSERT INTO project(id, key, name, status, next_number, created_at, updated_at, created_by, updated_by)
+		 VALUES (1, 'SEED', 'Seeded Test', 'active', 3, '` + ts1 + `', '` + ts2 + `', 'alice', 'claude')`,
+		`INSERT INTO milestone(id, project_id, name, description, status, created_at, updated_at, created_by, updated_by)
+		 VALUES (1, 1, 'v1.0.0', 'Release', 'open', '` + ts1 + `', '` + ts2 + `', 'alice', 'claude')`,
+		`INSERT INTO issue(
+			id, project_id, number, key, title, body, type, status, priority, milestone_id,
+			verification_state, verified_at, verified_by,
+			version, created_at, updated_at, closed_at, status_changed_at, status_changed_by, created_by, updated_by
+		 ) VALUES
+		 (1, 1, 1, 'SEED-1', 'Done and verified', 'Body', 'feature', 'done', 'P1', 1,
+		  'verified', '` + ts4 + `', 'alice',
+		  4, '` + ts1 + `', '` + ts4 + `', '` + ts3 + `', '` + ts3 + `', 'claude', 'alice', 'alice'),
+		 (2, 1, 2, 'SEED-2', 'Dependency target', 'Body', 'feature', 'backlog', 'P2', 1,
+		  'none', NULL, NULL,
+		  1, '` + ts1 + `', '` + ts1 + `', NULL, '` + ts1 + `', 'alice', 'alice', 'alice')`,
+		`INSERT INTO issue_dependency(issue_id, depends_on_id) VALUES (1, 2)`,
+		`INSERT INTO document(id, project_id, name, kind, title, tags, archived, imported, sha256, size, content, created_at, created_by, updated_at, updated_by)
+		 VALUES (1, 1, '2026-10-01-1000-decision-seed.md', 'decision', 'Seed Decision', '[]', 0, 0, '` + sha256Text(docBody) + `', ` + fmt.Sprintf("%d", len(docBody)) + `, '` + docBody + `', '` + ts1 + `', 'alice', '` + ts2 + `', 'claude')`,
+		`INSERT INTO activity(id, issue_id, kind, actor_id, session_id, client_host, at, changes) VALUES
+		 (1, 1, 'created', 'alice', 's-create', 'host-a', '` + ts1 + `', '{"status":{"to":"backlog"}}'),
+		 (2, 1, 'updated', 'claude', 's-work', 'host-b', '` + ts2 + `', '{"status":{"from":"backlog","to":"doing"}}'),
+		 (3, 1, 'updated', 'claude', 's-done', 'host-c', '` + ts3 + `', '{"status":{"from":"doing","to":"done"}}'),
+		 (4, 1, 'updated', 'alice', 's-verify', 'host-d', '` + ts4 + `', '{"verification_state":{"from":"pending","to":"verified"}}')`,
+		`INSERT INTO document_activity(id, document_id, actor_id, session_id, client_host, at, changes) VALUES
+		 (1, 1, 'alice', 's-doc-1', 'host-a', '` + ts1 + `', '{}'),
+		 (2, 1, 'claude', 's-doc-2', 'host-b', '` + ts2 + `', '{"title":{"from":"A","to":"Seed Decision"}}')`,
+		`INSERT INTO resource_activity(id, project_id, resource, resource_id, kind, actor_id, session_id, client_host, at, changes) VALUES
+		 (1, 1, 'project', 1, 'created', 'alice', 's-res-1', 'host-a', '` + ts1 + `', '{}'),
+		 (2, 1, 'project', 1, 'updated', 'claude', 's-res-2', 'host-b', '` + ts2 + `', '{}'),
+		 (3, 1, 'milestone', 1, 'created', 'alice', 's-res-1', 'host-a', '` + ts1 + `', '{}'),
+		 (4, 1, 'milestone', 1, 'updated', 'claude', 's-res-2', 'host-b', '` + ts2 + `', '{}')`,
+		`INSERT INTO message(id, project_id, title, body, created_at, created_by, created_session, created_host, expires_at)
+		 VALUES (1, 1, 'Hi', 'Body', '` + ts1 + `', 'claude', 's-msg', 'host-m', '` + tsExp + `')`,
+		`INSERT INTO message_read(message_id, reader, read_at, read_by, read_session, read_host)
+		 VALUES (1, 'gemini', '` + ts2 + `', 'gemini', 's-read', 'host-r')`,
+		`INSERT INTO issue_claim(id, issue_id, actor_id, session_id, claimed_at, released_at, outcome)
+		 VALUES (1, 1, 'claude', 's-claim-only', '` + ts2 + `', '` + ts3 + `', 'done')`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	_ = sqlSt.Close()
+
+	st, dsn := createIsolatedPGDB(t, baseDSN)
+	ctx := context.Background()
+
+	if _, err := migrate.Run(ctx, migrate.Options{
+		SourcePath:      dbPath,
+		TargetDSN:       dsn,
+		Pool:            st.Pool(),
+		EnqueueBackfill: migrate.Bool(false),
+	}); err != nil {
+		t.Fatalf("migrate.Run: %v", err)
+	}
+
+	ver, err := migrate.Verify(ctx, dbPath, st.Pool())
+	if err != nil {
+		t.Fatalf("migrate.Verify: %v", err)
+	}
+	if !ver.OK {
+		t.Fatalf("Verify failed: %v", ver.Failures)
+	}
+
+	// Verify SQLite kind and created_at (and updated_at) were preserved for seeded actors.
+	wantTS1, _ := time.Parse(time.RFC3339Nano, ts1)
+	for _, want := range []struct {
+		id, kind string
+	}{
+		{"system", "agent"},
+		{"claude", "agent"},
+		{"gemini", "user"},
+		{"alice", "user"},
+	} {
+		var kind string
+		var active bool
+		var createdAt, updatedAt time.Time
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT kind, active, created_at, updated_at FROM actor WHERE id = $1`, want.id,
+		).Scan(&kind, &active, &createdAt, &updatedAt); err != nil {
+			t.Fatalf("query actor %s: %v", want.id, err)
+		}
+		if kind != want.kind || !active || !createdAt.Equal(wantTS1) || !updatedAt.Equal(wantTS1) {
+			t.Errorf("actor %s = (kind=%q active=%v created=%v updated=%v), want (kind=%q active=true ts=%v)",
+				want.id, kind, active, createdAt, updatedAt, want.kind, wantTS1)
+		}
+	}
+	var codexKind string
+	var codexActive bool
+	if err := st.Pool().QueryRow(ctx, `SELECT kind, active FROM actor WHERE id = 'codex'`).Scan(&codexKind, &codexActive); err != nil {
+		t.Fatalf("query untouched seeded actor codex: %v", err)
+	}
+	if codexKind != "agent" || !codexActive {
+		t.Errorf("untouched seeded actor codex = (%q, %v), want (agent, true)", codexKind, codexActive)
+	}
+
+	getSessID := func(actorID, sessID string) int64 {
+		t.Helper()
+		var id int64
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT id FROM session WHERE actor_id = $1 AND session_id = $2`, actorID, sessID,
+		).Scan(&id); err != nil {
+			t.Fatalf("get session(%s, %s): %v", actorID, sessID, err)
+		}
+		return id
+	}
+	sCreate := getSessID("alice", "s-create")
+	sDone := getSessID("claude", "s-done")
+	sVerify := getSessID("alice", "s-verify")
+	sDoc1 := getSessID("alice", "s-doc-1")
+	sDoc2 := getSessID("claude", "s-doc-2")
+	sRes1 := getSessID("alice", "s-res-1")
+	sRes2 := getSessID("claude", "s-res-2")
+	sMsg := getSessID("claude", "s-msg")
+	sRead := getSessID("gemini", "s-read")
+
+	// Verify claim-only orphan session has last_host = 'unknown' and issue_claim.session_pk linked.
+	var claimSessID int64
+	var claimHost string
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT id, last_host FROM session WHERE actor_id = 'claude' AND session_id = 's-claim-only'`,
+	).Scan(&claimSessID, &claimHost); err != nil {
+		t.Fatalf("query claim-only session: %v", err)
+	}
+	if claimHost != "unknown" {
+		t.Errorf("claim-only session last_host = %q, want unknown", claimHost)
+	}
+	var gotClaimPK sql.NullInt64
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM issue_claim WHERE id = 1`).Scan(&gotClaimPK); err != nil {
+		t.Fatalf("query issue_claim 1: %v", err)
+	}
+	if !gotClaimPK.Valid || gotClaimPK.Int64 != claimSessID {
+		t.Errorf("issue_claim 1 session_pk = %v, want %d", gotClaimPK, claimSessID)
+	}
+
+	// Verify message & message_read (including gemini as 'user' kind -> user_id = 'gemini').
+	var gotMsgPK, gotReadPK sql.NullInt64
+	var gotReadUser sql.NullString
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk FROM message WHERE id = 1`).Scan(&gotMsgPK); err != nil {
+		t.Fatalf("query message 1: %v", err)
+	}
+	if !gotMsgPK.Valid || gotMsgPK.Int64 != sMsg {
+		t.Errorf("message 1 session_pk = %v, want %d", gotMsgPK, sMsg)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT session_pk, user_id FROM message_read WHERE message_id = 1 AND reader = 'gemini'`).Scan(&gotReadPK, &gotReadUser); err != nil {
+		t.Fatalf("query message_read: %v", err)
+	}
+	if !gotReadPK.Valid || gotReadPK.Int64 != sRead || !gotReadUser.Valid || gotReadUser.String != "gemini" {
+		t.Errorf("message_read = (pk=%v user=%v), want (%d, gemini)", gotReadPK, gotReadUser, sRead)
+	}
+
+	// Verify state tables summary session FKs.
+	for _, tc := range []struct {
+		table       string
+		id          int64
+		wantCreated int64
+		wantUpdated int64
+	}{
+		{"project", 1, sRes1, sRes2},
+		{"milestone", 1, sRes1, sRes2},
+		{"record_document", 1, sDoc1, sDoc2},
+	} {
+		var cID, uID sql.NullInt64
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT created_session_id, updated_session_id FROM `+tc.table+` WHERE id = $1`, tc.id,
+		).Scan(&cID, &uID); err != nil {
+			t.Fatalf("query %s(%d): %v", tc.table, tc.id, err)
+		}
+		if cID.Int64 != tc.wantCreated || uID.Int64 != tc.wantUpdated {
+			t.Errorf("%s(%d) sessions = (%v, %v), want (%d, %d)", tc.table, tc.id, cID, uID, tc.wantCreated, tc.wantUpdated)
+		}
+	}
+
+	var iCreated, iUpdated, iLastWorked, iCompleted, iStatusChanged, iVerified sql.NullInt64
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT created_session_id, updated_session_id, last_worked_session_id,
+		        completed_session_id, status_changed_session_id, verified_session_id
+		 FROM issue WHERE id = 1`,
+	).Scan(&iCreated, &iUpdated, &iLastWorked, &iCompleted, &iStatusChanged, &iVerified); err != nil {
+		t.Fatalf("query issue 1 summary sessions: %v", err)
+	}
+	if iCreated.Int64 != sCreate ||
+		iUpdated.Int64 != sVerify ||
+		iLastWorked.Int64 != sVerify ||
+		iCompleted.Int64 != sDone ||
+		iStatusChanged.Int64 != sDone ||
+		iVerified.Int64 != sVerify {
+		t.Errorf("issue 1 summary sessions = (%v, %v, %v, %v, %v, %v), want (%d, %d, %d, %d, %d, %d)",
+			iCreated, iUpdated, iLastWorked, iCompleted, iStatusChanged, iVerified,
+			sCreate, sVerify, sVerify, sDone, sDone, sVerify)
+	}
+
+	// Verify historical migrated graph_edge summary session columns remain NULL.
+	var edgeCreatedBy sql.NullString
+	var edgeCreatedSess, edgeDecidedSess sql.NullInt64
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT created_by, created_session_id, decided_session_id
+		 FROM graph_edge WHERE source_type = 'issue' AND source_id = 1 AND target_id = 2`,
+	).Scan(&edgeCreatedBy, &edgeCreatedSess, &edgeDecidedSess); err != nil {
+		t.Fatalf("query graph_edge: %v", err)
+	}
+	if edgeCreatedBy.Valid || edgeCreatedSess.Valid || edgeDecidedSess.Valid {
+		t.Errorf("historical graph_edge = (%v, %v, %v), want all NULL", edgeCreatedBy, edgeCreatedSess, edgeDecidedSess)
+	}
 }
 
 func TestRunRejectsNonEmptyActorAndSpecDocumentOnPG17(t *testing.T) {
@@ -856,9 +1231,9 @@ func TestRunRejectsNonEmptyActorAndSpecDocumentOnPG17(t *testing.T) {
 	srcPath := buildFull24TableSQLiteFixture(t)
 	ctx := context.Background()
 
-	// Case 1: Target database already has a non-system actor.
+	// Case 1: Target database already has a non-seeded actor.
 	stActor, _ := createIsolatedPGDB(t, baseDSN)
-	if _, err := stActor.Pool().Exec(ctx, `INSERT INTO actor (id, kind) VALUES ('preexisting-user', 'user')`); err != nil {
+	if _, err := stActor.Pool().Exec(ctx, `INSERT INTO actor (id, kind) VALUES ('alice', 'user')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := migrate.Run(ctx, migrate.Options{SourcePath: srcPath, Pool: stActor.Pool()}); !errors.Is(err, migrate.ErrTargetNotEmpty) {
