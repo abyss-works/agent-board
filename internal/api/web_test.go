@@ -199,8 +199,8 @@ func TestWebKeepsTheAPIBehindAuth(t *testing.T) {
 			t.Errorf("GET %s without token: status = %d, want 401", target, rec.Code)
 		}
 	}
-	if rec = e.do(t, "POST", "/v1/actors", "", nil); rec.Code != 405 {
-		t.Errorf("POST /v1/actors: status = %d, want 405", rec.Code)
+	if rec = e.do(t, "DELETE", "/v1/actors", "", nil); rec.Code != 405 {
+		t.Errorf("DELETE /v1/actors: status = %d, want 405", rec.Code)
 	}
 }
 

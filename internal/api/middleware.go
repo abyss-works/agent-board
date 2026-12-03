@@ -72,11 +72,13 @@ func setTokenID(r *http.Request, id int64) {
 }
 
 // credential is how a request authenticated: with the shared token, or with
-// the actor token tokenID, which belongs to actor.
+// the actor token tokenID, which belongs to actor and was issued/approved by
+// createdBy.
 type credential struct {
-	shared  bool
-	tokenID int64
-	actor   string
+	shared    bool
+	tokenID   int64
+	actor     string
+	createdBy string
 }
 
 func credentialFrom(ctx context.Context) credential {
@@ -207,7 +209,7 @@ func (h *handler) auth(next http.Handler) http.Handler {
 					return
 				}
 			}
-			cred = credential{tokenID: tok.ID, actor: tok.Actor}
+			cred = credential{tokenID: tok.ID, actor: tok.Actor, createdBy: tok.CreatedBy}
 			setTokenID(r, tok.ID)
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxCredential, cred)))
@@ -262,17 +264,37 @@ func (h *handler) userOnly(fn http.HandlerFunc) http.HandlerFunc {
 }
 
 // trace requires the three tracking headers, each exactly once and well
-// formed, and the actor to be declared. Any violation is a 400.
+// formed, and the actor to be registered and active. It also resolves
+// Trace.UserID from the authenticated credential.
 func (h *handler) trace(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t, ok := readTrace(w, r, true)
 		if !ok {
 			return
 		}
-		if _, ok := h.actor(t.Actor); !ok {
-			setReject(r, "unknown_actor")
-			writeError(w, badRequest("선언되지 않은 행위자입니다.", Detail{Field: headerActor, Reason: "unknown_actor", Message: "X-Actor 값이 서버에 선언된 행위자가 아닙니다."}))
+		a, ok := h.actor(t.Actor)
+		if !ok {
+			setReject(r, model.ReasonActorNotRegistered)
+			writeError(w, errActorNotRegistered)
 			return
+		}
+		if !a.Active {
+			setReject(r, model.ReasonActorInactive)
+			writeError(w, errActorInactive)
+			return
+		}
+		cred := credentialFrom(r.Context())
+		switch {
+		case !cred.shared:
+			if cred.createdBy != "" {
+				t.UserID = cred.createdBy
+			} else {
+				t.UserID = "system"
+			}
+		case a.Kind == model.ActorUser:
+			t.UserID = t.Actor
+		default:
+			t.UserID = "system"
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTrace, t)))
 	})

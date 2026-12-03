@@ -563,8 +563,10 @@ func TestDocumentRoutesFollowTheConventions(t *testing.T) {
 				t.Errorf("%s %s without %s: %d", c.method, c.target, hdr, rec.Code)
 			}
 		}
-		if rec := e.do(t, c.method, c.target, c.body, map[string]string{"X-Actor": "gemini"}); rec.Code != 400 {
+		if rec := e.do(t, c.method, c.target, c.body, map[string]string{"X-Actor": "gemini"}); rec.Code != 422 {
 			t.Errorf("%s %s as an undeclared actor: %d", c.method, c.target, rec.Code)
+		} else {
+			wantErr(t, rec, 422, "validation_failed", model.ReasonActorNotRegistered)
 		}
 	}
 	// A user and an agent both write documents, and the request log names them.
