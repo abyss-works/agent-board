@@ -126,6 +126,21 @@ func (b *eventBroker) DisconnectToken(tokenID int64) {
 	b.mu.Unlock()
 }
 
+// DisconnectActor immediately cancels and removes all active SSE subscribers
+// belonging to actor. An empty actor ID is ignored.
+func (b *eventBroker) DisconnectActor(actor string) {
+	if actor == "" {
+		return
+	}
+	b.mu.Lock()
+	for sub := range b.subs {
+		if sub.actor == actor {
+			b.removeLocked(sub)
+		}
+	}
+	b.mu.Unlock()
+}
+
 func (b *eventBroker) Notify(_ []model.Event) {
 	b.mu.Lock()
 	if b.closed {
@@ -268,6 +283,11 @@ func (h *handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unsub()
 
+	if a, ok := h.actor(actor); !ok || !a.Active {
+		writeError(w, errActorInactive)
+		return
+	}
+
 	if !hasCursor {
 		latest, err := h.store.LatestEventID(r.Context())
 		if err != nil {
@@ -292,7 +312,9 @@ func (h *handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case <-sub.closed:
-		if cred.tokenID > 0 {
+		if a, ok := h.actor(actor); !ok || !a.Active {
+			writeError(w, errActorInactive)
+		} else if cred.tokenID > 0 {
 			writeError(w, errUnauthorized)
 		} else {
 			writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "shutting_down", Message: "서버가 종료 중입니다."})

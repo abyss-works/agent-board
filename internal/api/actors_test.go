@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -643,5 +646,299 @@ func TestActorRegistryConcurrentCreate(t *testing.T) {
 	}
 	if created != 1 || conflicted != workers-1 {
 		t.Fatalf("created=%d conflicted=%d, want 1 and %d", created, conflicted, workers-1)
+	}
+}
+
+func TestActorRegistryConcurrentPatchMatchesDB(t *testing.T) {
+	backends := []struct {
+		name string
+		make func(*testing.T) *actorTestHarness
+	}{
+		{"SQLite", newSQLiteActorHarness},
+		{"PostgreSQL", newPGActorHarness},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			a := b.make(t)
+			ownerHdr := map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "owner"}
+			if rec := a.do(t, "POST", "/v1/actors", `{"id":"togglebot","kind":"agent"}`, ownerHdr); rec.Code != http.StatusCreated {
+				t.Fatalf("create togglebot: %d %s", rec.Code, rec.Body.String())
+			}
+
+			const rounds = 10
+			const writers = 12
+			const readers = 4
+
+			for round := range rounds {
+				start := make(chan struct{})
+				writeCodes := make([]int, writers)
+				readCodes := make([]int, readers)
+				var wg sync.WaitGroup
+
+				for i := range writers {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						<-start
+						body := `{"active":false}`
+						if (idx+round)%2 == 1 {
+							body = `{"active":true}`
+						}
+						req := httptest.NewRequest("PATCH", "/v1/actors/togglebot", strings.NewReader(body))
+						req.Header.Set("Content-Type", "application/json")
+						req.Header.Set("Authorization", "Bearer "+testToken)
+						req.Header.Set("X-Actor", "owner")
+						req.Header.Set("X-Session-Id", fmt.Sprintf("s-patch-%d-%d", round, idx))
+						req.Header.Set("X-Client-Host", "desk")
+						rec := httptest.NewRecorder()
+						a.h.ServeHTTP(rec, req)
+						writeCodes[idx] = rec.Code
+					}(i)
+				}
+				for i := range readers {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						<-start
+						req := httptest.NewRequest("GET", "/v1/actors?include_inactive=true", nil)
+						req.Header.Set("Authorization", "Bearer "+testToken)
+						req.Header.Set("X-Actor", "owner")
+						req.Header.Set("X-Session-Id", fmt.Sprintf("s-read-%d-%d", round, idx))
+						req.Header.Set("X-Client-Host", "desk")
+						rec := httptest.NewRecorder()
+						a.h.ServeHTTP(rec, req)
+						readCodes[idx] = rec.Code
+					}(i)
+				}
+
+				close(start)
+				wg.Wait()
+
+				for i, code := range writeCodes {
+					if code != http.StatusOK {
+						t.Fatalf("round %d writer %d status = %d, want 200", round, i, code)
+					}
+				}
+				for i, code := range readCodes {
+					if code != http.StatusOK {
+						t.Fatalf("round %d reader %d status = %d, want 200", round, i, code)
+					}
+				}
+
+				var list struct {
+					Items []model.Actor `json:"items"`
+				}
+				decodeJSON(t, a.do(t, "GET", "/v1/actors?include_inactive=true", "", ownerHdr), &list)
+				var cached model.Actor
+				found := false
+				for _, it := range list.Items {
+					if it.ID == "togglebot" {
+						cached = it
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("round %d: togglebot missing from cached list", round)
+				}
+
+				if a.pg != nil {
+					dbActor, err := a.pg.GetActor(context.Background(), "togglebot")
+					if err != nil {
+						t.Fatalf("round %d: pg.GetActor(togglebot): %v", round, err)
+					}
+					if cached.Active != dbActor.Active {
+						t.Fatalf("round %d: cached.Active=%v != db.Active=%v", round, cached.Active, dbActor.Active)
+					}
+					if (cached.UpdatedAt == nil) != (dbActor.UpdatedAt == nil) ||
+						(cached.UpdatedAt != nil && !cached.UpdatedAt.Time().Equal(dbActor.UpdatedAt.Time())) {
+						t.Fatalf("round %d: cached.UpdatedAt=%v != db.UpdatedAt=%v", round, cached.UpdatedAt, dbActor.UpdatedAt)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTokenExchangeBlockedAfterActorDeactivation(t *testing.T) {
+	backends := []struct {
+		name string
+		make func(*testing.T) *actorTestHarness
+	}{
+		{"SQLite", newSQLiteActorHarness},
+		{"PostgreSQL", newPGActorHarness},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			a := b.make(t)
+			ownerHdr := map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "owner"}
+
+			// 1. Create and approve a device authorization while claude is active.
+			rec := a.do(t, "POST", "/v1/device-authorizations", `{"actor":"claude","client_host":"laptop"}`, noCredentials)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("create device auth = %d %s", rec.Code, rec.Body.String())
+			}
+			var grant model.DeviceGrant
+			decodeJSON(t, rec, &grant)
+
+			rec = a.do(t, "PATCH", "/v1/device-authorizations/"+grant.UserCode, `{"status":"approved"}`, ownerHdr)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("approve device auth = %d %s", rec.Code, rec.Body.String())
+			}
+
+			// 2. Deactivate claude before POST /v1/tokens exchange.
+			rec = a.do(t, "PATCH", "/v1/actors/claude", `{"active":false}`, ownerHdr)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("deactivate claude = %d %s", rec.Code, rec.Body.String())
+			}
+
+			// 3. Exchange must fail with 403 forbidden (actor_inactive) and issue no token.
+			eb := wantErr(t, a.do(t, "POST", "/v1/tokens", fmt.Sprintf(`{"device_code":%q}`, grant.DeviceCode), noCredentials),
+				http.StatusForbidden, "forbidden", model.ReasonActorInactive)
+			if eb.Error.Details[0].Field != "actor" {
+				t.Errorf("inactive exchange details = %+v, want field actor", eb.Error.Details)
+			}
+
+			var tokList struct {
+				Items []model.Token `json:"items"`
+			}
+			decodeJSON(t, a.do(t, "GET", "/v1/tokens?status=all", "", ownerHdr), &tokList)
+			if len(tokList.Items) != 0 {
+				t.Fatalf("tokens issued for deactivated actor = %+v, want none", tokList.Items)
+			}
+
+			// 4. The blocked device code is consumed and cannot be redeemed even after reactivation.
+			if rec := a.do(t, "PATCH", "/v1/actors/claude", `{"active":true}`, ownerHdr); rec.Code != http.StatusOK {
+				t.Fatalf("reactivate claude = %d %s", rec.Code, rec.Body.String())
+			}
+			wantErr(t, a.do(t, "POST", "/v1/tokens", fmt.Sprintf(`{"device_code":%q}`, grant.DeviceCode), noCredentials),
+				http.StatusBadRequest, "expired_token", "")
+		})
+	}
+
+	t.Run("UnregisteredActor", func(t *testing.T) {
+		for _, isPG := range []bool{false, true} {
+			name := "SQLite"
+			if isPG {
+				name = "PostgreSQL"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := &handler{
+					opts:    Options{Token: testToken, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Now: time.Now, Rand: rand.Reader},
+					actors:  map[string]model.Actor{},
+					devices: newDeviceStore(time.Now, rand.Reader),
+				}
+				d, err := h.devices.create("ghost", "desk")
+				if err != nil {
+					t.Fatalf("devices.create: %v", err)
+				}
+				if _, err := h.devices.decide(d.userCode, model.DeviceApproved, model.Trace{Actor: "owner", SessionID: "s1", ClientHost: "desk"}); err != nil {
+					t.Fatalf("devices.decide: %v", err)
+				}
+
+				req := httptest.NewRequest("POST", "/v1/tokens", strings.NewReader(fmt.Sprintf(`{"device_code":%q}`, d.deviceCode)))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				if isPG {
+					h.pgExchangeToken(rec, req)
+				} else {
+					h.exchangeToken(rec, req)
+				}
+				eb := wantErr(t, rec, http.StatusUnprocessableEntity, "validation_failed", model.ReasonActorNotRegistered)
+				if eb.Error.Details[0].Field != "actor" {
+					t.Errorf("unregistered exchange details = %+v, want field actor", eb.Error.Details)
+				}
+			})
+		}
+	})
+}
+
+func TestEventStreamDisconnectedOnActorDeactivation(t *testing.T) {
+	backends := []struct {
+		name string
+		make func(*testing.T) *actorTestHarness
+	}{
+		{"SQLite", newSQLiteActorHarness},
+		{"PostgreSQL", newPGActorHarness},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			a := b.make(t)
+			srv := httptest.NewServer(a.h)
+			t.Cleanup(func() {
+				if c, ok := a.h.(io.Closer); ok {
+					_ = c.Close()
+				}
+				srv.Close()
+			})
+
+			ownerHdr := map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "owner"}
+			if rec := a.do(t, "POST", "/v1/projects", `{"key":"AAA","name":"App A"}`, ownerHdr); rec.Code != http.StatusCreated {
+				t.Fatalf("create project AAA = %d %s", rec.Code, rec.Body.String())
+			}
+
+			claudeTok := a.issueAgentToken(t, "claude", "desk", "owner")
+			codexTok := a.issueAgentToken(t, "codex", "desk", "owner")
+
+			// Open SSE streams for target actors (agent claude, user boss) and unrelated actors (agent codex, user owner).
+			claudeResp, claudeCancel := openStream(t, srv.URL, "/v1/events/stream", withToken(claudeTok.Secret, "claude"))
+			defer func() { claudeCancel(); claudeResp.Body.Close() }()
+			if claudeResp.StatusCode != http.StatusOK {
+				t.Fatalf("claude stream status = %d", claudeResp.StatusCode)
+			}
+
+			bossResp, bossCancel := openStream(t, srv.URL, "/v1/events/stream", map[string]string{"X-Actor": "boss"})
+			defer func() { bossCancel(); bossResp.Body.Close() }()
+			if bossResp.StatusCode != http.StatusOK {
+				t.Fatalf("boss stream status = %d", bossResp.StatusCode)
+			}
+
+			codexResp, codexCancel := openStream(t, srv.URL, "/v1/events/stream?project=AAA&kind=message.created", withToken(codexTok.Secret, "codex"))
+			defer func() { codexCancel(); codexResp.Body.Close() }()
+			if codexResp.StatusCode != http.StatusOK {
+				t.Fatalf("codex stream status = %d", codexResp.StatusCode)
+			}
+			codexRd := bufio.NewReader(codexResp.Body)
+
+			ownerResp, ownerCancel := openStream(t, srv.URL, "/v1/events/stream?project=AAA&kind=message.created", map[string]string{"X-Actor": "owner"})
+			defer func() { ownerCancel(); ownerResp.Body.Close() }()
+			if ownerResp.StatusCode != http.StatusOK {
+				t.Fatalf("owner stream status = %d", ownerResp.StatusCode)
+			}
+			ownerRd := bufio.NewReader(ownerResp.Body)
+
+			// Deactivating claude disconnects claude's open SSE stream immediately.
+			if rec := a.do(t, "PATCH", "/v1/actors/claude", `{"active":false}`, ownerHdr); rec.Code != http.StatusOK {
+				t.Fatalf("deactivate claude = %d %s", rec.Code, rec.Body.String())
+			}
+			waitStreamEOF(t, claudeResp.Body, 2*time.Second)
+
+			// Deactivating user actor boss disconnects boss's open shared-token SSE stream immediately.
+			if rec := a.do(t, "PATCH", "/v1/actors/boss", `{"active":false}`, ownerHdr); rec.Code != http.StatusOK {
+				t.Fatalf("deactivate boss = %d %s", rec.Code, rec.Body.String())
+			}
+			waitStreamEOF(t, bossResp.Body, 2*time.Second)
+
+			// Subsequent SSE open by deactivated actor is rejected with 403 actor_inactive.
+			wantErr(t, a.do(t, "GET", "/v1/events/stream", "", withToken(claudeTok.Secret, "claude")),
+				http.StatusForbidden, "forbidden", model.ReasonActorInactive)
+
+			// Unrelated streams (codex, owner) remain connected and receive live events.
+			if rec := a.do(t, "POST", "/v1/projects/AAA/messages", `{"title":"alive","body":"still connected"}`, ownerHdr); rec.Code != http.StatusCreated {
+				t.Fatalf("create message = %d %s", rec.Code, rec.Body.String())
+			}
+			for name, rd := range map[string]*bufio.Reader{
+				"codex": codexRd,
+				"owner": ownerRd,
+			} {
+				f := readSSEEvent(t, rd, 2*time.Second)
+				if f.Event != "message.created" {
+					t.Errorf("%s stream got event %q, want message.created", name, f.Event)
+				}
+			}
+		})
 	}
 }
