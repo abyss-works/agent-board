@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // renderPretty writes a response body as indented JSON, for the commands whose
@@ -423,9 +425,130 @@ var edgeRemoveCmd = &command{
 	},
 }
 
-// --- spec and record writes ---
+// singleProjectArg resolves a single project key from either --project/-p or
+// one positional argument.
+func singleProjectArg(flagProject string, pos []string) (string, error) {
+	if flagProject != "" {
+		if strings.Contains(flagProject, ",") {
+			return "", usageErrorf("프로젝트 하나만 받습니다: %s", flagProject)
+		}
+		if len(pos) > 1 {
+			return "", usageErrorf("인자가 너무 많습니다: %s", strings.Join(pos[1:], " "))
+		}
+		if len(pos) == 1 && pos[0] != flagProject {
+			return "", usageErrorf("프로젝트 키가 둘입니다: --project %s, 인자 %s. 하나만 주세요.", flagProject, pos[0])
+		}
+		return flagProject, nil
+	}
+	project, err := one(pos, "<PROJECT>")
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(project, ",") {
+		return "", usageErrorf("프로젝트 하나만 받습니다: %s", project)
+	}
+	return project, nil
+}
 
-var specCmd = &command{name: "spec", summary: "가변 스펙 문서 업서트·조회 (--wait 로 색인 완료까지 대기)", subs: []*command{specPutCmd, specGetCmd}}
+// --- spec and record ---
+
+var specCmd = &command{name: "spec", summary: "가변 스펙 문서 목록·업서트·조회 (--wait 로 색인 완료까지 대기)", subs: []*command{specListCmd, specPutCmd, specGetCmd}}
+
+func (a *App) renderSpecList(w io.Writer, resp *client.Response) error {
+	l, err := decode[listOf[model.SpecSummary]](resp)
+	if err != nil {
+		return err
+	}
+	if len(l.Items) == 0 {
+		fmt.Fprintln(w, "스펙 문서가 없습니다.")
+		return nil
+	}
+	tb := &table{header: []string{"SLUG", "KIND", "REV", "ARCHIVED", "CREATED_SESSION", "UPDATED_SESSION", "TITLE"}}
+	for _, s := range l.Items {
+		tb.add(
+			s.Slug,
+			s.Kind,
+			strconv.Itoa(s.CurrentRevisionNo),
+			yesNo(s.Archived),
+			formatSessionSummary(s.CreatedSession),
+			formatSessionSummary(s.UpdatedSession),
+			s.Title,
+		)
+	}
+	tb.write(w, a.TermWidth)
+	footer(w, len(l.Items), l.Total, l.Offset)
+	return nil
+}
+
+func (a *App) renderSpec(w io.Writer, resp *client.Response) error {
+	s, err := decode[model.SpecDocument](resp)
+	if err != nil {
+		return err
+	}
+	pairs := [][2]string{
+		{"project", s.Project},
+		{"slug", s.Slug},
+		{"kind", s.Kind},
+		{"title", s.Title},
+		{"tags", joinOr(s.Tags, "-")},
+		{"revision", strconv.Itoa(s.CurrentRevisionNo)},
+		{"archived", yesNo(s.Archived)},
+		{"sha256", s.SHA256},
+		{"size_bytes", strconv.Itoa(s.SizeBytes)},
+		{"created", formatTime(s.CreatedAt, a.Location) + " (" + s.CreatedBy + ")"},
+		{"updated", formatTime(s.UpdatedAt, a.Location) + " (" + s.UpdatedBy + ")"},
+	}
+	pairs = appendSessionField(pairs, "created_session", s.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", s.UpdatedSession)
+	fields(w, pairs)
+	if s.Content != nil && strings.TrimSpace(*s.Content) != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, strings.TrimRight(*s.Content, "\n"))
+	}
+	return nil
+}
+
+var specListCmd = &command{
+	name: "list", summary: "스펙 문서 목록",
+	usage: `사용법: agb spec list <PROJECT> [옵션]
+        agb spec list -p <PROJECT> [옵션]
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --kind <K>              종류 필터. 쉼표 OR
+  --include-archived      아카이브된 스펙도 포함
+  --limit <N>             최대 200. 기본 50
+  --offset <N>
+`,
+	run: func(a *App, ctx context.Context, g *globals, args []string) error {
+		fs := leafFlags("spec list", g)
+		var project string
+		var f client.SpecFilter
+		fs.StringVar(&project, "project", "", "")
+		fs.StringVar(&project, "p", "", "")
+		fs.StringVar(&f.Kind, "kind", "", "")
+		fs.BoolVar(&f.IncludeArchived, "include-archived", false, "")
+		fs.IntVar(&f.Limit, "limit", 0, "")
+		fs.IntVar(&f.Offset, "offset", 0, "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		project, err = singleProjectArg(project, pos)
+		if err != nil {
+			return err
+		}
+		c, err := a.client(g, true)
+		if err != nil {
+			return err
+		}
+		resp, err := c.ListSpecs(ctx, project, f)
+		if err != nil {
+			return err
+		}
+		return a.emit(g, resp, a.renderSpecList)
+	},
+}
 
 var specPutCmd = &command{
 	name: "put", summary: "스펙 문서를 만들거나 새 개정으로 갱신",
@@ -480,29 +603,200 @@ var specPutCmd = &command{
 }
 
 var specGetCmd = &command{
-	name: "get", summary: "스펙 문서 조회",
-	usage: "사용법: agb spec get <PROJECT> <slug>\n",
+	name: "get", summary: "스펙 문서 조회 (--content 는 원문만)",
+	usage: `사용법: agb spec get <PROJECT> <slug> [--content]
+        agb spec get -p <PROJECT> <slug> [--content]
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --content               원문만 그대로 출력합니다
+`,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
-		pos, err := parseArgs(leafFlags("spec get", g), args)
+		fs := leafFlags("spec get", g)
+		var content bool
+		var projects stringList
+		fs.BoolVar(&content, "content", false, "")
+		fs.Var(&projects, "project", "")
+		fs.Var(&projects, "p", "")
+		pos, err := parseArgs(fs, args)
 		if err != nil {
 			return err
 		}
-		if len(pos) != 2 {
-			return usageErrorf("<PROJECT>와 <slug> 인자가 필요합니다.")
+		project, slug, err := docGetTarget(projects, pos)
+		if err != nil {
+			return err
 		}
 		c, err := a.client(g, true)
 		if err != nil {
 			return err
 		}
-		resp, err := c.GetSpec(ctx, pos[0], pos[1])
+		resp, err := c.GetSpec(ctx, project, slug)
 		if err != nil {
 			return err
 		}
-		return a.emit(g, resp, renderPretty)
+		if !content {
+			return a.emit(g, resp, a.renderSpec)
+		}
+		s, err := decode[model.SpecDocument](resp)
+		if err != nil {
+			return err
+		}
+		if s.Content == nil {
+			return errors.New("응답에 원문이 없습니다.")
+		}
+		_, err = io.WriteString(a.Stdout, *s.Content)
+		return err
 	},
 }
 
-var recordCmd = &command{name: "record", summary: "불변 기록 문서 추가 (--wait 로 색인 완료까지 대기)", subs: []*command{recordAddCmd}}
+var recordCmd = &command{name: "record", summary: "불변 기록 문서 목록·조회·추가 (--wait 로 색인 완료까지 대기)", subs: []*command{recordListCmd, recordGetCmd, recordAddCmd}}
+
+func (a *App) renderRecordList(w io.Writer, resp *client.Response) error {
+	l, err := decode[listOf[model.RecordSummary]](resp)
+	if err != nil {
+		return err
+	}
+	if len(l.Items) == 0 {
+		fmt.Fprintln(w, "기록 문서가 없습니다.")
+		return nil
+	}
+	tb := &table{header: []string{"NAME", "KIND", "ARCHIVED", "CREATED_SESSION", "UPDATED_SESSION", "TITLE"}}
+	for _, r := range l.Items {
+		tb.add(
+			r.Name,
+			r.Kind,
+			yesNo(r.Archived),
+			formatSessionSummary(r.CreatedSession),
+			formatSessionSummary(r.UpdatedSession),
+			r.Title,
+		)
+	}
+	tb.write(w, a.TermWidth)
+	footer(w, len(l.Items), l.Total, l.Offset)
+	return nil
+}
+
+func (a *App) renderRecord(w io.Writer, resp *client.Response) error {
+	r, err := decode[model.RecordDocument](resp)
+	if err != nil {
+		return err
+	}
+	pairs := [][2]string{
+		{"project", r.Project},
+		{"name", r.Name},
+		{"kind", r.Kind},
+		{"title", r.Title},
+		{"tags", joinOr(r.Tags, "-")},
+		{"archived", yesNo(r.Archived)},
+		{"imported", yesNo(r.Imported)},
+		{"source_path", deref(r.SourcePath, "-")},
+		{"sha256", r.SHA256},
+		{"size_bytes", strconv.Itoa(r.SizeBytes)},
+		{"created", formatTime(r.CreatedAt, a.Location) + " (" + r.CreatedBy + ")"},
+		{"updated", formatTime(r.UpdatedAt, a.Location) + " (" + r.UpdatedBy + ")"},
+	}
+	pairs = appendSessionField(pairs, "created_session", r.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", r.UpdatedSession)
+	fields(w, pairs)
+	if r.Content != nil && strings.TrimSpace(*r.Content) != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, strings.TrimRight(*r.Content, "\n"))
+	}
+	return nil
+}
+
+var recordListCmd = &command{
+	name: "list", summary: "기록 문서 목록 (--session 으로 세션별 조회)",
+	usage: `사용법: agb record list <PROJECT> [옵션]
+        agb record list -p <PROJECT> [옵션]
+
+GET /v1/projects/{key}/records. 프로젝트의 불변 기록 문서를 조회합니다.
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --kind <K>              종류 필터. 쉼표 OR
+  --session <세션>        세션 필터 (<세션 ID> 또는 <행위자>/<세션 ID>)
+  --include-archived      아카이브된 기록도 포함
+  --limit <N>             최대 200. 기본 50
+  --offset <N>
+`,
+	run: func(a *App, ctx context.Context, g *globals, args []string) error {
+		fs := leafFlags("record list", g)
+		var project string
+		var f client.RecordFilter
+		fs.StringVar(&project, "project", "", "")
+		fs.StringVar(&project, "p", "", "")
+		fs.StringVar(&f.Kind, "kind", "", "")
+		fs.StringVar(&f.Session, "session", "", "")
+		fs.BoolVar(&f.IncludeArchived, "include-archived", false, "")
+		fs.IntVar(&f.Limit, "limit", 0, "")
+		fs.IntVar(&f.Offset, "offset", 0, "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		project, err = singleProjectArg(project, pos)
+		if err != nil {
+			return err
+		}
+		c, err := a.client(g, true)
+		if err != nil {
+			return err
+		}
+		resp, err := c.ListRecords(ctx, project, f)
+		if err != nil {
+			return err
+		}
+		return a.emit(g, resp, a.renderRecordList)
+	},
+}
+
+var recordGetCmd = &command{
+	name: "get", summary: "기록 문서 단건 (--content 는 원문만)",
+	usage: `사용법: agb record get <PROJECT> <이름> [--content]
+        agb record get -p <PROJECT> <이름> [--content]
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --content               원문만 그대로 출력합니다
+`,
+	run: func(a *App, ctx context.Context, g *globals, args []string) error {
+		fs := leafFlags("record get", g)
+		var content bool
+		var projects stringList
+		fs.BoolVar(&content, "content", false, "")
+		fs.Var(&projects, "project", "")
+		fs.Var(&projects, "p", "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		project, name, err := docGetTarget(projects, pos)
+		if err != nil {
+			return err
+		}
+		c, err := a.client(g, true)
+		if err != nil {
+			return err
+		}
+		resp, err := c.GetRecord(ctx, project, name)
+		if err != nil {
+			return err
+		}
+		if !content {
+			return a.emit(g, resp, a.renderRecord)
+		}
+		r, err := decode[model.RecordDocument](resp)
+		if err != nil {
+			return err
+		}
+		if r.Content == nil {
+			return errors.New("응답에 원문이 없습니다.")
+		}
+		_, err = io.WriteString(a.Stdout, *r.Content)
+		return err
+	},
+}
 
 var recordAddCmd = &command{
 	name: "add", summary: "기록 문서 추가",
@@ -622,6 +916,31 @@ var epicListCmd = &command{
 	},
 }
 
+func (a *App) renderEpic(w io.Writer, resp *client.Response) error {
+	e, err := decode[model.Epic](resp)
+	if err != nil {
+		return err
+	}
+	pairs := [][2]string{
+		{"key", e.Key},
+		{"project", e.Project},
+		{"title", e.Title},
+		{"status", string(e.Status)},
+		{"source_issue", deref(e.SourceIssueKey, "-")},
+		{"closed", formatTimePtr(e.ClosedAt, a.Location)},
+		{"created", formatTime(e.CreatedAt, a.Location) + " (" + e.CreatedBy + ")"},
+		{"updated", formatTime(e.UpdatedAt, a.Location) + " (" + e.UpdatedBy + ")"},
+	}
+	pairs = appendSessionField(pairs, "created_session", e.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", e.UpdatedSession)
+	fields(w, pairs)
+	if strings.TrimSpace(e.Description) != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, strings.TrimRight(e.Description, "\n"))
+	}
+	return nil
+}
+
 var epicGetCmd = &command{
 	name: "get", summary: "에픽 조회",
 	usage: "사용법: agb epic get <KEY>\n",
@@ -642,7 +961,7 @@ var epicGetCmd = &command{
 		if err != nil {
 			return err
 		}
-		return a.emit(g, resp, renderPretty)
+		return a.emit(g, resp, a.renderEpic)
 	},
 }
 

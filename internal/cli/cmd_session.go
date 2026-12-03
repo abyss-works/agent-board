@@ -96,10 +96,10 @@ func (a *App) renderSessionList(w io.Writer, resp *client.Response) error {
 		fmt.Fprintln(w, "세션이 없습니다.")
 		return nil
 	}
-	tb := &table{header: []string{"ACTOR", "SESSION", "ROLE", "STATE", "PARENT", "ISSUE", "HOST", "PROJECT", "LAST_SEEN", "STALE", "CONFLICTS"}}
+	tb := &table{header: []string{"ACTOR", "SESSION", "ROLE", "STATE", "PARENT", "ISSUE", "HOST", "USER", "PROJECT", "LAST_SEEN", "STALE", "CONFLICTS"}}
 	for _, s := range l.Items {
 		tb.add(s.Actor, s.SessionID, deref(s.Role, "-"), deref(s.State, "-"), sessionRefText(s.Parent), deref(s.Issue, "-"), s.LastHost,
-			deref(s.LastProject, "-"), formatTime(s.LastSeenAt, a.Location), staleText(s.Stale), conflictCountText(s.LocationConflicts))
+			deref(s.UserID, "-"), deref(s.LastProject, "-"), formatTime(s.LastSeenAt, a.Location), staleText(s.Stale), conflictCountText(s.LocationConflicts))
 	}
 	tb.write(w, a.TermWidth)
 	footer(w, len(l.Items), l.Total, l.Offset)
@@ -114,6 +114,7 @@ func (a *App) renderSession(w io.Writer, resp *client.Response) error {
 	pairs := [][2]string{
 		{"actor", s.Actor},
 		{"session", s.SessionID},
+		{"user_id", deref(s.UserID, "-")},
 		{"named", strconv.FormatBool(s.Named)},
 		{"role", deref(s.Role, "-")},
 		{"parent", sessionRefText(s.Parent)},
@@ -152,9 +153,26 @@ func (a *App) renderSession(w io.Writer, resp *client.Response) error {
 		fmt.Fprintln(w, "자식 세션이 없습니다.")
 		return nil
 	}
-	tb := &table{header: []string{"ACTOR", "SESSION", "ROLE", "STATE", "ISSUE", "HOST", "LAST_SEEN", "STALE", "CONFLICTS"}}
+	hasChildUser := false
 	for _, c := range *s.Children {
-		tb.add(c.Actor, c.SessionID, deref(c.Role, "-"), deref(c.State, "-"), deref(c.Issue, "-"), c.LastHost, formatTime(c.LastSeenAt, a.Location), staleText(c.Stale), conflictCountText(c.LocationConflicts))
+		if c.UserID != nil && *c.UserID != "" {
+			hasChildUser = true
+			break
+		}
+	}
+	header := []string{"ACTOR", "SESSION", "ROLE", "STATE", "ISSUE", "HOST"}
+	if hasChildUser {
+		header = append(header, "USER")
+	}
+	header = append(header, "LAST_SEEN", "STALE", "CONFLICTS")
+	tb := &table{header: header}
+	for _, c := range *s.Children {
+		row := []string{c.Actor, c.SessionID, deref(c.Role, "-"), deref(c.State, "-"), deref(c.Issue, "-"), c.LastHost}
+		if hasChildUser {
+			row = append(row, deref(c.UserID, "-"))
+		}
+		row = append(row, formatTime(c.LastSeenAt, a.Location), staleText(c.Stale), conflictCountText(c.LocationConflicts))
+		tb.add(row...)
 	}
 	tb.write(w, a.TermWidth)
 	return nil
