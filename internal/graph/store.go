@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,7 +27,9 @@ var ErrCycle = errors.New("cycle")
 
 // Store persists and queries graph_edge records on PostgreSQL.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	clockMu sync.RWMutex
+	nowFn   func() time.Time
 }
 
 // Compile-time check that Store implements pg.GraphStore.
@@ -35,6 +38,23 @@ var _ pg.GraphStore = (*Store)(nil)
 // NewStore returns a graph store backed by pool.
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
+}
+
+// SetClock overrides the clock used for timestamps and claim/session liveness checks.
+func (s *Store) SetClock(fn func() time.Time) {
+	s.clockMu.Lock()
+	defer s.clockMu.Unlock()
+	s.nowFn = fn
+}
+
+func (s *Store) now() time.Time {
+	s.clockMu.RLock()
+	fn := s.nowFn
+	s.clockMu.RUnlock()
+	if fn != nil {
+		return fn().UTC().Truncate(time.Millisecond)
+	}
+	return time.Now().UTC().Truncate(time.Millisecond)
 }
 
 // UpsertExplicitEdge idempotently records a confirmed explicit edge
@@ -82,7 +102,17 @@ func (s *Store) upsertExplicitEdgeOnce(ctx context.Context, in pg.UpsertEdgeInpu
 		}
 	}
 
-	edge, err := upsertExplicitEdgeTx(ctx, tx, in)
+	now := s.now()
+	createdBy, createdSessionID, err := ensureEdgeTraceTx(ctx, tx, in.Trace, now)
+	if err != nil {
+		return model.Edge{}, err
+	}
+
+	er, err := upsertExplicitEdgeTx(ctx, tx, in, createdBy, createdSessionID)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	edge, err := s.hydrateEdgeRow(ctx, tx, er, now)
 	if err != nil {
 		return model.Edge{}, err
 	}
@@ -146,6 +176,12 @@ func (s *Store) upsertInferredEdgeOnce(ctx context.Context, in pg.UpsertEdgeInpu
 		}
 	}
 
+	now := s.now()
+	createdBy, createdSessionID, err := ensureEdgeTraceTx(ctx, tx, in.Trace, now)
+	if err != nil {
+		return model.Edge{}, err
+	}
+
 	// Check for an existing edge on the same pair, prioritizing confirmed/rejected
 	// decisions so prior human or explicit decisions are never overwritten.
 	existing, found, err := findExistingEdgeTx(ctx, tx, in)
@@ -153,26 +189,38 @@ func (s *Store) upsertInferredEdgeOnce(ctx context.Context, in pg.UpsertEdgeInpu
 		return model.Edge{}, err
 	}
 	if found {
-		switch existing.Status {
+		switch existing.edge.Status {
 		case model.EdgeStatusConfirmed, model.EdgeStatusRejected:
-			if err := tx.Commit(ctx); err != nil {
-				return model.Edge{}, err
-			}
-			return existing, nil
-		case model.EdgeStatusCandidate:
-			// Refresh confidence/evidence on an existing candidate edge.
-			updated, err := updateCandidateMetadataTx(ctx, tx, existing.ID, in.Confidence, in.Evidence)
+			edge, err := s.hydrateEdgeRow(ctx, tx, existing, now)
 			if err != nil {
 				return model.Edge{}, err
 			}
 			if err := tx.Commit(ctx); err != nil {
 				return model.Edge{}, err
 			}
-			return updated, nil
+			return edge, nil
+		case model.EdgeStatusCandidate:
+			// Refresh confidence/evidence on an existing candidate edge.
+			updated, err := updateCandidateMetadataTx(ctx, tx, existing.edge.ID, in.Confidence, in.Evidence)
+			if err != nil {
+				return model.Edge{}, err
+			}
+			edge, err := s.hydrateEdgeRow(ctx, tx, updated, now)
+			if err != nil {
+				return model.Edge{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return model.Edge{}, err
+			}
+			return edge, nil
 		}
 	}
 
-	edge, err := insertEdgeTx(ctx, tx, in, model.EdgeOriginInferred, targetStatus)
+	er, err := insertEdgeTx(ctx, tx, in, model.EdgeOriginInferred, targetStatus, createdBy, createdSessionID)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	edge, err := s.hydrateEdgeRow(ctx, tx, er, now)
 	if err != nil {
 		return model.Edge{}, err
 	}
@@ -236,7 +284,8 @@ func (s *Store) ListEdgesForSource(ctx context.Context, sourceType model.GraphNo
 		SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 		       e.target_type, e.target_id, e.unresolved_target_text,
 		       e.kind, e.origin, e.status, e.confidence, e.evidence,
-		       e.decided_by, e.decided_at, e.created_at
+		       e.created_by, e.created_session_id,
+		       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 		FROM graph_edge e
 		JOIN project p ON p.id = e.project_id
 		WHERE e.source_type = $1 AND e.source_id = $2
@@ -248,15 +297,18 @@ func (s *Store) ListEdgesForSource(ctx context.Context, sourceType model.GraphNo
 	}
 	defer rows.Close()
 
-	var out []model.Edge
+	var raw []edgeRow
 	for rows.Next() {
-		edge, err := scanEdge(rows)
+		er, err := scanEdgeRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, edge)
+		raw = append(raw, er)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return s.hydrateEdgeRows(ctx, s.pool, raw, s.now())
 }
 
 // ListCandidates lists candidate edges matching filter in reverse chronological order.
@@ -315,7 +367,8 @@ func (s *Store) ListCandidatesPaged(ctx context.Context, filter pg.CandidateFilt
 		SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 		       e.target_type, e.target_id, e.unresolved_target_text,
 		       e.kind, e.origin, e.status, e.confidence, e.evidence,
-		       e.decided_by, e.decided_at, e.created_at,
+		       e.created_by, e.created_session_id,
+		       e.decided_by, e.decided_at, e.decided_session_id, e.created_at,
 		       COALESCE(
 		           CASE e.source_type
 		               WHEN 'issue'  THEN si.key
@@ -356,10 +409,16 @@ func (s *Store) ListCandidatesPaged(ctx context.Context, filter pg.CandidateFilt
 	}
 	defer rows.Close()
 
-	out := make([]pg.EdgeCandidate, 0)
+	type candidateRow struct {
+		ec               pg.EdgeCandidate
+		createdSessionID *int64
+		decidedSessionID *int64
+	}
+	raw := make([]candidateRow, 0)
+	var sessionIDs []int64
 	for rows.Next() {
 		var (
-			ec         pg.EdgeCandidate
+			cr         candidateRow
 			sourceType string
 			targetType *string
 			kind, orig string
@@ -368,51 +427,88 @@ func (s *Store) ListCandidatesPaged(ctx context.Context, filter pg.CandidateFilt
 			createdAt  time.Time
 		)
 		if err := rows.Scan(
-			&ec.ID, &ec.ProjectID, &ec.Project, &sourceType, &ec.SourceID,
-			&targetType, &ec.TargetID, &ec.UnresolvedTargetText,
-			&kind, &orig, &status, &ec.Confidence, &ec.Evidence,
-			&ec.DecidedBy, &decidedAt, &createdAt,
-			&ec.SourceKeyOrName, &ec.TargetKeyOrName,
+			&cr.ec.ID, &cr.ec.ProjectID, &cr.ec.Project, &sourceType, &cr.ec.SourceID,
+			&targetType, &cr.ec.TargetID, &cr.ec.UnresolvedTargetText,
+			&kind, &orig, &status, &cr.ec.Confidence, &cr.ec.Evidence,
+			&cr.ec.CreatedBy, &cr.createdSessionID,
+			&cr.ec.DecidedBy, &decidedAt, &cr.decidedSessionID, &createdAt,
+			&cr.ec.SourceKeyOrName, &cr.ec.TargetKeyOrName,
 		); err != nil {
 			return nil, 0, err
 		}
-		ec.SourceType = model.GraphNodeType(sourceType)
+		cr.ec.SourceType = model.GraphNodeType(sourceType)
 		if targetType != nil {
 			tt := model.GraphNodeType(*targetType)
-			ec.TargetType = &tt
+			cr.ec.TargetType = &tt
 		}
-		ec.Kind = model.EdgeKind(kind)
-		ec.Origin = model.EdgeOrigin(orig)
-		ec.Status = model.EdgeStatus(status)
-		ec.DecidedAt = toModelTimePtr(decidedAt)
-		ec.CreatedAt = model.NewTime(createdAt)
-		out = append(out, ec)
+		cr.ec.Kind = model.EdgeKind(kind)
+		cr.ec.Origin = model.EdgeOrigin(orig)
+		cr.ec.Status = model.EdgeStatus(status)
+		cr.ec.DecidedAt = toModelTimePtr(decidedAt)
+		cr.ec.CreatedAt = model.NewTime(createdAt)
+		if cr.createdSessionID != nil && *cr.createdSessionID > 0 {
+			sessionIDs = append(sessionIDs, *cr.createdSessionID)
+		}
+		if cr.decidedSessionID != nil && *cr.decidedSessionID > 0 {
+			sessionIDs = append(sessionIDs, *cr.decidedSessionID)
+		}
+		raw = append(raw, cr)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	summaries, err := pg.LoadSessionSummaries(ctx, s.pool, sessionIDs, s.now())
+	if err != nil {
+		return nil, 0, err
+	}
+	out := make([]pg.EdgeCandidate, len(raw))
+	for i, cr := range raw {
+		cr.ec.CreatedSession = pg.CloneSessionSummary(summaries, cr.createdSessionID)
+		cr.ec.DecidedSession = pg.CloneSessionSummary(summaries, cr.decidedSessionID)
+		out[i] = cr.ec
+	}
+	return out, total, nil
 }
 
 // RemoveEdge transitions an existing edge to status='removed'. Removing an
 // already-removed edge is idempotent and returns the current row.
 func (s *Store) RemoveEdge(ctx context.Context, actorID string, edgeID int64) (model.Edge, error) {
+	return s.removeEdge(ctx, actorID, nil, edgeID)
+}
+
+// RemoveEdgeWithTrace removes an edge while recording session attribution from tr.
+func (s *Store) RemoveEdgeWithTrace(ctx context.Context, tr pg.Trace, edgeID int64) (model.Edge, error) {
+	return s.removeEdge(ctx, tr.Actor, &tr, edgeID)
+}
+
+func (s *Store) removeEdge(ctx context.Context, actorID string, tr *pg.Trace, edgeID int64) (model.Edge, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.Edge{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	now := s.now()
 	cur, err := getEdgeForUpdateTx(ctx, tx, edgeID)
 	if err != nil {
 		return model.Edge{}, err
 	}
-	if cur.Status == model.EdgeStatusRemoved {
+	if cur.edge.Status == model.EdgeStatusRemoved {
+		edge, err := s.hydrateEdgeRow(ctx, tx, cur, now)
+		if err != nil {
+			return model.Edge{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return model.Edge{}, err
 		}
-		return cur, nil
+		return edge, nil
 	}
 
-	var decidedBy *string
-	if strings.TrimSpace(actorID) != "" {
+	decidedBy, decidedSessionID, err := ensureEdgeTraceTx(ctx, tx, tr, now)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	if decidedBy == nil && strings.TrimSpace(actorID) != "" {
 		a := strings.TrimSpace(actorID)
 		decidedBy = &a
 	}
@@ -420,38 +516,54 @@ func (s *Store) RemoveEdge(ctx context.Context, actorID string, edgeID int64) (m
 		UPDATE graph_edge e
 		SET status = 'removed',
 		    decided_by = $2,
-		    decided_at = now()
+		    decided_at = $3,
+		    decided_session_id = $4
 		FROM project p
 		WHERE e.id = $1 AND p.id = e.project_id
 		RETURNING e.id, e.project_id, p.key, e.source_type, e.source_id,
 		          e.target_type, e.target_id, e.unresolved_target_text,
 		          e.kind, e.origin, e.status, e.confidence, e.evidence,
-		          e.decided_by, e.decided_at, e.created_at`,
-		edgeID, decidedBy,
+		          e.created_by, e.created_session_id,
+		          e.decided_by, e.decided_at, e.decided_session_id, e.created_at`,
+		edgeID, decidedBy, now, decidedSessionID,
 	)
-	updated, err := scanEdge(row)
+	updated, err := scanEdgeRow(row)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	edge, err := s.hydrateEdgeRow(ctx, tx, updated, now)
 	if err != nil {
 		return model.Edge{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return model.Edge{}, err
 	}
-	return updated, nil
+	return edge, nil
 }
 
 // ConfirmEdge transitions a candidate edge to confirmed, returning
 // pg.EdgeAlreadyDecidedError if the edge is no longer in candidate state.
 func (s *Store) ConfirmEdge(ctx context.Context, actorID string, edgeID int64) (model.Edge, error) {
-	return s.decideEdge(ctx, actorID, edgeID, model.EdgeStatusConfirmed)
+	return s.decideEdge(ctx, actorID, nil, edgeID, model.EdgeStatusConfirmed)
+}
+
+// ConfirmEdgeWithTrace confirms a candidate edge while recording session attribution from tr.
+func (s *Store) ConfirmEdgeWithTrace(ctx context.Context, tr pg.Trace, edgeID int64) (model.Edge, error) {
+	return s.decideEdge(ctx, tr.Actor, &tr, edgeID, model.EdgeStatusConfirmed)
 }
 
 // RejectEdge transitions a candidate edge to rejected, returning
 // pg.EdgeAlreadyDecidedError if the edge is no longer in candidate state.
 func (s *Store) RejectEdge(ctx context.Context, actorID string, edgeID int64) (model.Edge, error) {
-	return s.decideEdge(ctx, actorID, edgeID, model.EdgeStatusRejected)
+	return s.decideEdge(ctx, actorID, nil, edgeID, model.EdgeStatusRejected)
 }
 
-func (s *Store) decideEdge(ctx context.Context, actorID string, edgeID int64, targetStatus model.EdgeStatus) (model.Edge, error) {
+// RejectEdgeWithTrace rejects a candidate edge while recording session attribution from tr.
+func (s *Store) RejectEdgeWithTrace(ctx context.Context, tr pg.Trace, edgeID int64) (model.Edge, error) {
+	return s.decideEdge(ctx, tr.Actor, &tr, edgeID, model.EdgeStatusRejected)
+}
+
+func (s *Store) decideEdge(ctx context.Context, actorID string, tr *pg.Trace, edgeID int64, targetStatus model.EdgeStatus) (model.Edge, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return model.Edge{}, err
@@ -475,18 +587,19 @@ func (s *Store) decideEdge(ctx context.Context, actorID string, edgeID int64, ta
 		}
 	}
 
+	now := s.now()
 	cur, err := getEdgeForUpdateTx(ctx, tx, edgeID)
 	if err != nil {
 		return model.Edge{}, err
 	}
-	if cur.Status != model.EdgeStatusCandidate {
-		return model.Edge{}, &pg.EdgeAlreadyDecidedError{EdgeID: edgeID, Status: cur.Status}
+	if cur.edge.Status != model.EdgeStatusCandidate {
+		return model.Edge{}, &pg.EdgeAlreadyDecidedError{EdgeID: edgeID, Status: cur.edge.Status}
 	}
-	if targetStatus == model.EdgeStatusConfirmed && requiresCycleCheck(cur.Kind) && cur.TargetType != nil && cur.TargetID != nil {
+	if targetStatus == model.EdgeStatusConfirmed && requiresCycleCheck(cur.edge.Kind) && cur.edge.TargetType != nil && cur.edge.TargetID != nil {
 		cyclic, err := wouldCreateCycleTx(ctx, tx,
-			pg.NodeRef{Type: cur.SourceType, ID: cur.SourceID},
-			pg.NodeRef{Type: *cur.TargetType, ID: *cur.TargetID},
-			cur.Kind,
+			pg.NodeRef{Type: cur.edge.SourceType, ID: cur.edge.SourceID},
+			pg.NodeRef{Type: *cur.edge.TargetType, ID: *cur.edge.TargetID},
+			cur.edge.Kind,
 		)
 		if err != nil {
 			return model.Edge{}, err
@@ -496,8 +609,11 @@ func (s *Store) decideEdge(ctx context.Context, actorID string, edgeID int64, ta
 		}
 	}
 
-	var decidedBy *string
-	if strings.TrimSpace(actorID) != "" {
+	decidedBy, decidedSessionID, err := ensureEdgeTraceTx(ctx, tx, tr, now)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	if decidedBy == nil && strings.TrimSpace(actorID) != "" {
 		a := strings.TrimSpace(actorID)
 		decidedBy = &a
 	}
@@ -505,23 +621,29 @@ func (s *Store) decideEdge(ctx context.Context, actorID string, edgeID int64, ta
 		UPDATE graph_edge e
 		SET status = $2,
 		    decided_by = $3,
-		    decided_at = now()
+		    decided_at = $4,
+		    decided_session_id = $5
 		FROM project p
 		WHERE e.id = $1 AND p.id = e.project_id
 		RETURNING e.id, e.project_id, p.key, e.source_type, e.source_id,
 		          e.target_type, e.target_id, e.unresolved_target_text,
 		          e.kind, e.origin, e.status, e.confidence, e.evidence,
-		          e.decided_by, e.decided_at, e.created_at`,
-		edgeID, string(targetStatus), decidedBy,
+		          e.created_by, e.created_session_id,
+		          e.decided_by, e.decided_at, e.decided_session_id, e.created_at`,
+		edgeID, string(targetStatus), decidedBy, now, decidedSessionID,
 	)
-	updated, err := scanEdge(row)
+	updated, err := scanEdgeRow(row)
+	if err != nil {
+		return model.Edge{}, err
+	}
+	edge, err := s.hydrateEdgeRow(ctx, tx, updated, now)
 	if err != nil {
 		return model.Edge{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return model.Edge{}, err
 	}
-	return updated, nil
+	return edge, nil
 }
 
 func validateEdgeInput(in pg.UpsertEdgeInput) error {
@@ -594,14 +716,15 @@ func wouldCreateCycleTx(ctx context.Context, tx pgx.Tx, source, target pg.NodeRe
 	return reachable, err
 }
 
-func findExistingEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (model.Edge, bool, error) {
+func findExistingEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (edgeRow, bool, error) {
 	var row pgx.Row
 	if in.Target != nil {
 		row = tx.QueryRow(ctx, `
 			SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 			       e.target_type, e.target_id, e.unresolved_target_text,
 			       e.kind, e.origin, e.status, e.confidence, e.evidence,
-			       e.decided_by, e.decided_at, e.created_at
+			       e.created_by, e.created_session_id,
+			       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 			FROM graph_edge e
 			JOIN project p ON p.id = e.project_id
 			WHERE e.source_type = $1
@@ -627,7 +750,8 @@ func findExistingEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (
 			SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 			       e.target_type, e.target_id, e.unresolved_target_text,
 			       e.kind, e.origin, e.status, e.confidence, e.evidence,
-			       e.decided_by, e.decided_at, e.created_at
+			       e.created_by, e.created_session_id,
+			       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 			FROM graph_edge e
 			JOIN project p ON p.id = e.project_id
 			WHERE e.source_type = $1
@@ -647,22 +771,22 @@ func findExistingEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (
 			string(in.Source.Type), in.Source.ID, unresolved, string(in.Kind),
 		)
 	}
-	edge, err := scanEdge(row)
+	edge, err := scanEdgeRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Edge{}, false, nil
+		return edgeRow{}, false, nil
 	}
 	if err != nil {
-		return model.Edge{}, false, err
+		return edgeRow{}, false, err
 	}
 	return edge, true, nil
 }
 
-func upsertExplicitEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (model.Edge, error) {
+func upsertExplicitEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput, createdBy *string, createdSessionID *int64) (edgeRow, error) {
 	// Look for an existing live (confirmed/candidate) row first so explicit writes
 	// promote any candidate row to explicit+confirmed idempotently.
 	existing, found, err := findLiveEdgeTx(ctx, tx, in)
 	if err != nil {
-		return model.Edge{}, err
+		return edgeRow{}, err
 	}
 	if found {
 		row := tx.QueryRow(ctx, `
@@ -670,28 +794,32 @@ func upsertExplicitEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput)
 			SET origin = 'explicit',
 			    status = 'confirmed',
 			    confidence = COALESCE($2, e.confidence),
-			    evidence = COALESCE($3, e.evidence)
+			    evidence = COALESCE($3, e.evidence),
+			    created_by = COALESCE(e.created_by, $4),
+			    created_session_id = COALESCE(e.created_session_id, $5)
 			FROM project p
 			WHERE e.id = $1 AND p.id = e.project_id
 			RETURNING e.id, e.project_id, p.key, e.source_type, e.source_id,
 			          e.target_type, e.target_id, e.unresolved_target_text,
 			          e.kind, e.origin, e.status, e.confidence, e.evidence,
-			          e.decided_by, e.decided_at, e.created_at`,
-			existing.ID, in.Confidence, in.Evidence,
+			          e.created_by, e.created_session_id,
+			          e.decided_by, e.decided_at, e.decided_session_id, e.created_at`,
+			existing.edge.ID, in.Confidence, in.Evidence, createdBy, createdSessionID,
 		)
-		return scanEdge(row)
+		return scanEdgeRow(row)
 	}
-	return insertEdgeTx(ctx, tx, in, model.EdgeOriginExplicit, model.EdgeStatusConfirmed)
+	return insertEdgeTx(ctx, tx, in, model.EdgeOriginExplicit, model.EdgeStatusConfirmed, createdBy, createdSessionID)
 }
 
-func findLiveEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (model.Edge, bool, error) {
+func findLiveEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (edgeRow, bool, error) {
 	var row pgx.Row
 	if in.Target != nil {
 		row = tx.QueryRow(ctx, `
 			SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 			       e.target_type, e.target_id, e.unresolved_target_text,
 			       e.kind, e.origin, e.status, e.confidence, e.evidence,
-			       e.decided_by, e.decided_at, e.created_at
+			       e.created_by, e.created_session_id,
+			       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 			FROM graph_edge e
 			JOIN project p ON p.id = e.project_id
 			WHERE e.source_type = $1
@@ -710,7 +838,8 @@ func findLiveEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (mode
 			SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 			       e.target_type, e.target_id, e.unresolved_target_text,
 			       e.kind, e.origin, e.status, e.confidence, e.evidence,
-			       e.decided_by, e.decided_at, e.created_at
+			       e.created_by, e.created_session_id,
+			       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 			FROM graph_edge e
 			JOIN project p ON p.id = e.project_id
 			WHERE e.source_type = $1
@@ -723,17 +852,17 @@ func findLiveEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput) (mode
 			string(in.Source.Type), in.Source.ID, unresolved, string(in.Kind),
 		)
 	}
-	edge, err := scanEdge(row)
+	edge, err := scanEdgeRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Edge{}, false, nil
+		return edgeRow{}, false, nil
 	}
 	if err != nil {
-		return model.Edge{}, false, err
+		return edgeRow{}, false, err
 	}
 	return edge, true, nil
 }
 
-func updateCandidateMetadataTx(ctx context.Context, tx pgx.Tx, edgeID int64, confidence *float64, evidence *string) (model.Edge, error) {
+func updateCandidateMetadataTx(ctx context.Context, tx pgx.Tx, edgeID int64, confidence *float64, evidence *string) (edgeRow, error) {
 	row := tx.QueryRow(ctx, `
 		UPDATE graph_edge e
 		SET confidence = COALESCE($2, e.confidence),
@@ -743,13 +872,14 @@ func updateCandidateMetadataTx(ctx context.Context, tx pgx.Tx, edgeID int64, con
 		RETURNING e.id, e.project_id, p.key, e.source_type, e.source_id,
 		          e.target_type, e.target_id, e.unresolved_target_text,
 		          e.kind, e.origin, e.status, e.confidence, e.evidence,
-		          e.decided_by, e.decided_at, e.created_at`,
+		          e.created_by, e.created_session_id,
+		          e.decided_by, e.decided_at, e.decided_session_id, e.created_at`,
 		edgeID, confidence, evidence,
 	)
-	return scanEdge(row)
+	return scanEdgeRow(row)
 }
 
-func insertEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput, origin model.EdgeOrigin, status model.EdgeStatus) (model.Edge, error) {
+func insertEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput, origin model.EdgeOrigin, status model.EdgeStatus, createdBy *string, createdSessionID *int64) (edgeRow, error) {
 	var targetType *string
 	var targetID *int64
 	var unresolved *string
@@ -767,53 +897,116 @@ func insertEdgeTx(ctx context.Context, tx pgx.Tx, in pg.UpsertEdgeInput, origin 
 		WITH ins AS (
 			INSERT INTO graph_edge (
 				project_id, source_type, source_id, target_type, target_id,
-				unresolved_target_text, kind, origin, status, confidence, evidence
+				unresolved_target_text, kind, origin, status, confidence, evidence,
+				created_by, created_session_id
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 			RETURNING id, project_id, source_type, source_id, target_type, target_id,
 			          unresolved_target_text, kind, origin, status, confidence, evidence,
-			          decided_by, decided_at, created_at
+			          created_by, created_session_id,
+			          decided_by, decided_at, decided_session_id, created_at
 		)
 		SELECT ins.id, ins.project_id, p.key, ins.source_type, ins.source_id,
 		       ins.target_type, ins.target_id, ins.unresolved_target_text,
 		       ins.kind, ins.origin, ins.status, ins.confidence, ins.evidence,
-		       ins.decided_by, ins.decided_at, ins.created_at
+		       ins.created_by, ins.created_session_id,
+		       ins.decided_by, ins.decided_at, ins.decided_session_id, ins.created_at
 		FROM ins
 		JOIN project p ON p.id = ins.project_id`,
 		in.ProjectID, string(in.Source.Type), in.Source.ID,
 		targetType, targetID, unresolved,
 		string(in.Kind), string(origin), string(status),
-		in.Confidence, in.Evidence,
+		in.Confidence, in.Evidence, createdBy, createdSessionID,
 	)
-	return scanEdge(row)
+	return scanEdgeRow(row)
 }
 
-func getEdgeForUpdateTx(ctx context.Context, tx pgx.Tx, edgeID int64) (model.Edge, error) {
+func getEdgeForUpdateTx(ctx context.Context, tx pgx.Tx, edgeID int64) (edgeRow, error) {
 	row := tx.QueryRow(ctx, `
 		SELECT e.id, e.project_id, p.key, e.source_type, e.source_id,
 		       e.target_type, e.target_id, e.unresolved_target_text,
 		       e.kind, e.origin, e.status, e.confidence, e.evidence,
-		       e.decided_by, e.decided_at, e.created_at
+		       e.created_by, e.created_session_id,
+		       e.decided_by, e.decided_at, e.decided_session_id, e.created_at
 		FROM graph_edge e
 		JOIN project p ON p.id = e.project_id
 		WHERE e.id = $1
 		FOR UPDATE OF e`,
 		edgeID,
 	)
-	edge, err := scanEdge(row)
+	edge, err := scanEdgeRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Edge{}, pg.ErrNotFound
+		return edgeRow{}, pg.ErrNotFound
 	}
 	return edge, err
+}
+
+func ensureEdgeTraceTx(ctx context.Context, tx pgx.Tx, tr *pg.Trace, at time.Time) (*string, *int64, error) {
+	if tr == nil {
+		return nil, nil, nil
+	}
+	actor := strings.TrimSpace(tr.Actor)
+	sessionID := strings.TrimSpace(tr.SessionID)
+	if actor != "" && sessionID != "" {
+		sid, _, err := pg.EnsureSessionAt(ctx, tx, *tr, at)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &actor, &sid, nil
+	}
+	if actor != "" {
+		return &actor, nil, nil
+	}
+	return nil, nil, nil
+}
+
+type edgeRow struct {
+	edge             model.Edge
+	createdSessionID *int64
+	decidedSessionID *int64
+}
+
+func (s *Store) hydrateEdgeRow(ctx context.Context, q pg.Querier, er edgeRow, now time.Time) (model.Edge, error) {
+	out, err := s.hydrateEdgeRows(ctx, q, []edgeRow{er}, now)
+	if err != nil || len(out) == 0 {
+		return model.Edge{}, err
+	}
+	return out[0], nil
+}
+
+func (s *Store) hydrateEdgeRows(ctx context.Context, q pg.Querier, rows []edgeRow, now time.Time) ([]model.Edge, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	var ids []int64
+	for _, r := range rows {
+		if r.createdSessionID != nil && *r.createdSessionID > 0 {
+			ids = append(ids, *r.createdSessionID)
+		}
+		if r.decidedSessionID != nil && *r.decidedSessionID > 0 {
+			ids = append(ids, *r.decidedSessionID)
+		}
+	}
+	summaries, err := pg.LoadSessionSummaries(ctx, q, ids, now)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]model.Edge, len(rows))
+	for i, r := range rows {
+		r.edge.CreatedSession = pg.CloneSessionSummary(summaries, r.createdSessionID)
+		r.edge.DecidedSession = pg.CloneSessionSummary(summaries, r.decidedSessionID)
+		out[i] = r.edge
+	}
+	return out, nil
 }
 
 type edgeScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanEdge(row edgeScanner) (model.Edge, error) {
+func scanEdgeRow(row edgeScanner) (edgeRow, error) {
 	var (
-		e          model.Edge
+		er         edgeRow
 		sourceType string
 		targetType *string
 		kind       string
@@ -823,24 +1016,25 @@ func scanEdge(row edgeScanner) (model.Edge, error) {
 		createdAt  time.Time
 	)
 	if err := row.Scan(
-		&e.ID, &e.ProjectID, &e.Project, &sourceType, &e.SourceID,
-		&targetType, &e.TargetID, &e.UnresolvedTargetText,
-		&kind, &origin, &status, &e.Confidence, &e.Evidence,
-		&e.DecidedBy, &decidedAt, &createdAt,
+		&er.edge.ID, &er.edge.ProjectID, &er.edge.Project, &sourceType, &er.edge.SourceID,
+		&targetType, &er.edge.TargetID, &er.edge.UnresolvedTargetText,
+		&kind, &origin, &status, &er.edge.Confidence, &er.edge.Evidence,
+		&er.edge.CreatedBy, &er.createdSessionID,
+		&er.edge.DecidedBy, &decidedAt, &er.decidedSessionID, &createdAt,
 	); err != nil {
-		return model.Edge{}, err
+		return edgeRow{}, err
 	}
-	e.SourceType = model.GraphNodeType(sourceType)
+	er.edge.SourceType = model.GraphNodeType(sourceType)
 	if targetType != nil {
 		tt := model.GraphNodeType(*targetType)
-		e.TargetType = &tt
+		er.edge.TargetType = &tt
 	}
-	e.Kind = model.EdgeKind(kind)
-	e.Origin = model.EdgeOrigin(origin)
-	e.Status = model.EdgeStatus(status)
-	e.DecidedAt = toModelTimePtr(decidedAt)
-	e.CreatedAt = model.NewTime(createdAt)
-	return e, nil
+	er.edge.Kind = model.EdgeKind(kind)
+	er.edge.Origin = model.EdgeOrigin(origin)
+	er.edge.Status = model.EdgeStatus(status)
+	er.edge.DecidedAt = toModelTimePtr(decidedAt)
+	er.edge.CreatedAt = model.NewTime(createdAt)
+	return er, nil
 }
 
 func toModelTimePtr(t *time.Time) *model.Time {

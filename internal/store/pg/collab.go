@@ -14,18 +14,45 @@ import (
 	"github.com/wsk0715/agent-board/internal/model"
 )
 
-// TouchSession upserts the last_seen_at and last_host of a session.
+func resolveTraceUserIDTx(ctx context.Context, tx pgx.Tx, tr Trace) (*string, error) {
+	if u := strings.TrimSpace(tr.UserID); u != "" {
+		return &u, nil
+	}
+	var kind string
+	err := tx.QueryRow(ctx, `SELECT kind FROM actor WHERE id = $1`, tr.Actor).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if kind == string(model.ActorUser) {
+		u := tr.Actor
+		return &u, nil
+	}
+	return nil, nil
+}
+
+// TouchSession upserts the last_seen_at, last_host, and user_id of a session.
 func (s *Store) TouchSession(ctx context.Context, tr Trace, at time.Time) error {
 	if at.IsZero() {
 		at = s.now()
 	}
 	at = at.UTC().Truncate(time.Millisecond)
+	host := strings.TrimSpace(tr.ClientHost)
+	if host == "" {
+		host = "unknown"
+	}
 	return s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
+		userID, err := resolveTraceUserIDTx(ctx, tx, tr)
+		if err != nil {
+			return err
+		}
 		tag, err := tx.Exec(ctx,
-			`INSERT INTO session (actor_id, session_id, first_seen_at, last_seen_at, last_host, updated_at)
-			 VALUES ($1, $2, $3, $3, $4, $3)
+			`INSERT INTO session (actor_id, session_id, first_seen_at, last_seen_at, last_host, user_id, updated_at)
+			 VALUES ($1, $2, $3, $3, $4, $5, $3)
 			 ON CONFLICT (actor_id, session_id) DO NOTHING`,
-			tr.Actor, tr.SessionID, at, tr.ClientHost,
+			tr.Actor, tr.SessionID, at, host, userID,
 		)
 		if err != nil {
 			return err
@@ -34,9 +61,12 @@ func (s *Store) TouchSession(ctx context.Context, tr Trace, at time.Time) error 
 			return emitEventTx(ctx, tx, events, at, nil, nil, model.EventSessionCreated, tr.Actor+"/"+tr.SessionID, tr.Actor, tr.SessionID, nil)
 		}
 		_, err = tx.Exec(ctx,
-			`UPDATE session SET last_seen_at = GREATEST(last_seen_at, $1), last_host = $2
-			 WHERE actor_id = $3 AND session_id = $4`,
-			at, tr.ClientHost, tr.Actor, tr.SessionID,
+			`UPDATE session
+			 SET last_seen_at = GREATEST(last_seen_at, $1),
+			     last_host = $2,
+			     user_id = COALESCE($3, user_id)
+			 WHERE actor_id = $4 AND session_id = $5`,
+			at, host, userID, tr.Actor, tr.SessionID,
 		)
 		return err
 	})
@@ -68,9 +98,56 @@ func (s *Store) ClearSessionWaiting(ctx context.Context, actor, sessionID string
 	return model.NewTime(now), cleared, nil
 }
 
-const sessionSelectCols = `s.actor_id, s.session_id, s.first_seen_at, s.last_seen_at, s.last_host,
-	s.parent_actor_id, s.parent_session_id, s.role, i.key, s.location,
-	s.state, s.state_reason, s.state_at, s.updated_at`
+// sessionLastProjectSQL resolves the project key of the most recent recorded
+// activity or claim left by the session.
+const sessionLastProjectSQL = `(SELECT lp.key FROM (
+	SELECT p.key AS key, a.at AS at
+	FROM activity a JOIN issue ai ON ai.id = a.issue_id JOIN project p ON p.id = ai.project_id
+	WHERE a.actor_id = s.actor_id AND a.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, r.at
+	FROM resource_activity r JOIN project p ON p.id = r.project_id
+	WHERE r.actor_id = s.actor_id AND r.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, d.at
+	FROM document_activity d JOIN record_document rd ON d.target_type = 'record' AND rd.id = d.target_id JOIN project p ON p.id = rd.project_id
+	WHERE d.actor_id = s.actor_id AND d.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, d.at
+	FROM document_activity d JOIN spec_document sd ON d.target_type = 'spec' AND sd.id = d.target_id JOIN project p ON p.id = sd.project_id
+	WHERE d.actor_id = s.actor_id AND d.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, sr.created_at
+	FROM spec_revision sr JOIN spec_document sd ON sd.id = sr.spec_document_id JOIN project p ON p.id = sd.project_id
+	WHERE sr.created_by = s.actor_id AND sr.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, ic.claimed_at
+	FROM issue_claim ic JOIN issue ci ON ci.id = ic.issue_id JOIN project p ON p.id = ci.project_id
+	WHERE ic.actor_id = s.actor_id AND ic.session_id = s.session_id
+	UNION ALL
+	SELECT p.key, m.created_at
+	FROM message m JOIN project p ON p.id = m.project_id
+	WHERE m.created_by = s.actor_id AND m.created_session = s.session_id
+) lp ORDER BY lp.at DESC LIMIT 1)`
+
+// sessionEffectiveIssueSQL resolves a session's effective issue_id: the most
+// recently claimed issue among its valid open claims (using $1=staleCutoff and
+// $2=waitCutoff), falling back to session.issue_id.
+const sessionEffectiveIssueSQL = `COALESCE(
+	CASE WHEN s.last_seen_at >= $1 OR (s.state IS NOT NULL AND s.state_at IS NOT NULL AND s.state_at >= $2)
+		THEN (SELECT ic.issue_id FROM issue_claim ic
+			WHERE (ic.session_pk = s.id OR (ic.session_pk IS NULL AND ic.actor_id = s.actor_id AND ic.session_id = s.session_id))
+			  AND ic.released_at IS NULL
+			ORDER BY ic.claimed_at DESC, ic.id DESC LIMIT 1)
+	END,
+	s.issue_id
+)`
+
+const sessionSelectSQL = `SELECT s.id, s.actor_id, s.session_id, s.user_id, s.first_seen_at, s.last_seen_at, s.last_host,
+	s.parent_actor_id, s.parent_session_id, s.role, i.key AS issue_key, s.location,
+	s.state, s.state_reason, s.state_at, s.updated_at, ` + sessionLastProjectSQL + ` AS last_project
+	FROM (SELECT s.*, ` + sessionEffectiveIssueSQL + ` AS effective_issue_id FROM session s) s
+	LEFT JOIN issue i ON i.id = s.effective_issue_id`
 
 func scanSession(row pgx.Row, nowStamp model.Time) (model.Session, error) {
 	var sess model.Session
@@ -79,9 +156,9 @@ func scanSession(row pgx.Row, nowStamp model.Time) (model.Session, error) {
 	var locRaw []byte
 	var stateAt *time.Time
 	if err := row.Scan(
-		&sess.Actor, &sess.SessionID, &firstSeen, &lastSeen, &sess.LastHost,
+		&sess.ID, &sess.Actor, &sess.SessionID, &sess.UserID, &firstSeen, &lastSeen, &sess.LastHost,
 		&parentActor, &parentSession, &sess.Role, &sess.Issue, &locRaw,
-		&sess.State, &sess.StateReason, &stateAt, &updatedAt,
+		&sess.State, &sess.StateReason, &stateAt, &updatedAt, &sess.LastProject,
 	); err != nil {
 		return model.Session{}, err
 	}
@@ -104,15 +181,100 @@ func scanSession(row pgx.Row, nowStamp model.Time) (model.Session, error) {
 	return sess, nil
 }
 
+// attachLocationConflicts populates LocationConflicts on each session using
+// all active (non-stale or WaitingValid within SessionWaitingHold) sessions.
+func (s *Store) attachLocationConflicts(ctx context.Context, now time.Time, sessions ...*model.Session) error {
+	needLookup := false
+	for _, sess := range sessions {
+		if sess == nil {
+			continue
+		}
+		sess.LocationConflicts = []model.SessionRef{}
+		if sess.Stale && !sess.WaitingValid(now) {
+			continue
+		}
+		if _, ok := model.SessionLocationKey(sess.LastHost, sess.Location); ok {
+			needLookup = true
+		}
+	}
+	if !needLookup {
+		return nil
+	}
+	staleCutoff := now.Add(-model.SessionStaleAfter)
+	waitCutoff := now.Add(-model.SessionWaitingHold)
+	rows, err := s.pool.Query(ctx,
+		`SELECT actor_id, session_id, last_host, location
+		 FROM session
+		 WHERE location IS NOT NULL
+		   AND (last_seen_at >= $1 OR (state IS NOT NULL AND state_at IS NOT NULL AND state_at >= $2))`,
+		staleCutoff, waitCutoff,
+	)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	bucket := map[string][]model.SessionRef{}
+	for rows.Next() {
+		var actor, sessionID, lastHost string
+		var locRaw []byte
+		if err := rows.Scan(&actor, &sessionID, &lastHost, &locRaw); err != nil {
+			return err
+		}
+		var loc model.SessionLocation
+		if err := json.Unmarshal(locRaw, &loc); err != nil {
+			continue
+		}
+		key, ok := model.SessionLocationKey(lastHost, &loc)
+		if !ok {
+			continue
+		}
+		bucket[key] = append(bucket[key], model.SessionRef{Actor: actor, SessionID: sessionID})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for k, refs := range bucket {
+		sort.Slice(refs, func(i, j int) bool {
+			if refs[i].Actor != refs[j].Actor {
+				return refs[i].Actor < refs[j].Actor
+			}
+			return refs[i].SessionID < refs[j].SessionID
+		})
+		bucket[k] = refs
+	}
+	for _, sess := range sessions {
+		if sess == nil || (sess.Stale && !sess.WaitingValid(now)) {
+			continue
+		}
+		key, ok := model.SessionLocationKey(sess.LastHost, sess.Location)
+		if !ok {
+			continue
+		}
+		refs := bucket[key]
+		if len(refs) == 0 {
+			continue
+		}
+		conflicts := make([]model.SessionRef, 0, len(refs))
+		for _, ref := range refs {
+			if ref.Actor == sess.Actor && ref.SessionID == sess.SessionID {
+				continue
+			}
+			conflicts = append(conflicts, ref)
+		}
+		sess.LocationConflicts = conflicts
+	}
+	return nil
+}
+
 // GetSession returns a session by actor and session ID along with its direct children.
 func (s *Store) GetSession(ctx context.Context, actor, sessionID string) (model.Session, error) {
-	nowStamp := s.stamp()
+	now := s.now()
+	nowStamp := model.NewTime(now)
+	staleCutoff := now.Add(-model.SessionStaleAfter)
+	waitCutoff := now.Add(-model.SessionWaitingHold)
 	sess, err := scanSession(s.pool.QueryRow(ctx,
-		`SELECT `+sessionSelectCols+`
-		 FROM session s
-		 LEFT JOIN issue i ON i.id = s.issue_id
-		 WHERE s.actor_id = $1 AND s.session_id = $2`,
-		actor, sessionID,
+		sessionSelectSQL+` WHERE s.actor_id = $3 AND s.session_id = $4`,
+		staleCutoff, waitCutoff, actor, sessionID,
 	), nowStamp)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Session{}, ErrNotFound
@@ -121,26 +283,32 @@ func (s *Store) GetSession(ctx context.Context, actor, sessionID string) (model.
 		return model.Session{}, err
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT `+sessionSelectCols+`
-		 FROM session s
-		 LEFT JOIN issue i ON i.id = s.issue_id
-		 WHERE s.parent_actor_id = $1 AND s.parent_session_id = $2
+		sessionSelectSQL+` WHERE s.parent_actor_id = $3 AND s.parent_session_id = $4
 		 ORDER BY s.first_seen_at ASC, s.actor_id ASC, s.session_id ASC`,
-		actor, sessionID,
+		staleCutoff, waitCutoff, actor, sessionID,
 	)
 	if err != nil {
 		return model.Session{}, err
 	}
-	defer rows.Close()
 	children := []model.Session{}
 	for rows.Next() {
 		c, err := scanSession(rows, nowStamp)
 		if err != nil {
+			rows.Close()
 			return model.Session{}, err
 		}
 		children = append(children, c)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
+		return model.Session{}, err
+	}
+	ptrs := make([]*model.Session, 1+len(children))
+	ptrs[0] = &sess
+	for i := range children {
+		ptrs[i+1] = &children[i]
+	}
+	if err := s.attachLocationConflicts(ctx, now, ptrs...); err != nil {
 		return model.Session{}, err
 	}
 	sess.Children = &children
@@ -149,61 +317,67 @@ func (s *Store) GetSession(ctx context.Context, actor, sessionID string) (model.
 
 // ListSessions returns sessions matching filter ordered by last_seen_at descending.
 func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]model.Session, int, error) {
+	if filter.Project != "" {
+		if _, err := s.GetProject(ctx, filter.Project); err != nil {
+			return nil, 0, err
+		}
+	}
 	now := s.now()
 	nowStamp := model.NewTime(now)
 	staleCutoff := now.Add(-model.SessionStaleAfter)
+	waitCutoff := now.Add(-model.SessionWaitingHold)
 
+	args := []any{staleCutoff, waitCutoff}
 	var conds []string
-	var args []any
 	addArg := func(v any) string {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
 	if filter.Actor != "" {
-		conds = append(conds, "s.actor_id = "+addArg(filter.Actor))
+		conds = append(conds, "x.actor_id = "+addArg(filter.Actor))
 	}
 	if filter.Parent != nil {
-		conds = append(conds, "s.parent_actor_id = "+addArg(filter.Parent.Actor)+" AND s.parent_session_id = "+addArg(filter.Parent.SessionID))
+		conds = append(conds, "x.parent_actor_id = "+addArg(filter.Parent.Actor)+" AND x.parent_session_id = "+addArg(filter.Parent.SessionID))
 	}
 	if filter.Active != nil {
 		if *filter.Active {
-			conds = append(conds, "s.last_seen_at >= "+addArg(staleCutoff))
+			conds = append(conds, "x.last_seen_at >= $1")
 		} else {
-			conds = append(conds, "s.last_seen_at < "+addArg(staleCutoff))
+			conds = append(conds, "x.last_seen_at < $1")
 		}
 	}
 	if filter.Named != nil {
 		if *filter.Named {
-			conds = append(conds, "s.session_id !~ '^cli-[0-9]{8}$'")
+			conds = append(conds, "x.session_id !~ '^cli-[0-9]{8}$'")
 		} else {
-			conds = append(conds, "s.session_id ~ '^cli-[0-9]{8}$'")
+			conds = append(conds, "x.session_id ~ '^cli-[0-9]{8}$'")
 		}
 	}
 	if filter.Waiting != nil {
 		if *filter.Waiting {
-			conds = append(conds, "s.state IS NOT NULL")
+			conds = append(conds, "x.state IS NOT NULL")
 		} else {
-			conds = append(conds, "s.state IS NULL")
+			conds = append(conds, "x.state IS NULL")
 		}
 	}
 	if filter.Project != "" {
 		pk := model.NormalizeProjectKey(filter.Project)
-		conds = append(conds, `EXISTS (
-			SELECT 1 FROM activity a JOIN issue ai ON ai.id = a.issue_id JOIN project p ON p.id = ai.project_id
-			WHERE a.actor_id = s.actor_id AND a.session_id = s.session_id AND p.key = `+addArg(pk)+`
-		)`)
+		conds = append(conds, "x.last_project = "+addArg(pk))
 	}
 
 	whereClause := ""
 	if len(conds) > 0 {
 		whereClause = " WHERE " + strings.Join(conds, " AND ")
 	}
+	baseFrom := ` FROM (` + sessionSelectSQL + `) x` + whereClause
 	var total int
-	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM session s`+whereClause, args...).Scan(&total); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*)`+baseFrom, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	q := `SELECT ` + sessionSelectCols + ` FROM session s LEFT JOIN issue i ON i.id = s.issue_id` +
-		whereClause + ` ORDER BY s.last_seen_at DESC, s.actor_id ASC, s.session_id ASC`
+	q := `SELECT x.id, x.actor_id, x.session_id, x.user_id, x.first_seen_at, x.last_seen_at, x.last_host,
+	             x.parent_actor_id, x.parent_session_id, x.role, x.issue_key, x.location,
+	             x.state, x.state_reason, x.state_at, x.updated_at, x.last_project` +
+		baseFrom + ` ORDER BY x.last_seen_at DESC, x.actor_id ASC, x.session_id ASC`
 	if filter.Limit > 0 {
 		q += ` LIMIT ` + addArg(filter.Limit)
 	}
@@ -214,16 +388,27 @@ func (s *Store) ListSessions(ctx context.Context, filter SessionFilter) ([]model
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
 	items := []model.Session{}
 	for rows.Next() {
 		sess, err := scanSession(rows, nowStamp)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
 		items = append(items, sess)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	ptrs := make([]*model.Session, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	if err := s.attachLocationConflicts(ctx, now, ptrs...); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
 }
 
 func checkPGSessionParentTx(ctx context.Context, tx pgx.Tx, self, ref model.SessionRef, verr *model.ValidationError) (bool, error) {
@@ -531,11 +716,19 @@ func (s *Store) CreateChildSession(ctx context.Context, tr Trace, in ChildSessio
 			return ErrSessionExists
 		}
 		now := s.now()
+		userID, err := resolveTraceUserIDTx(ctx, tx, tr)
+		if err != nil {
+			return err
+		}
+		host := strings.TrimSpace(tr.ClientHost)
+		if host == "" {
+			host = "unknown"
+		}
 		parentTag, err := tx.Exec(ctx,
-			`INSERT INTO session (actor_id, session_id, first_seen_at, last_seen_at, last_host, updated_at)
-			 VALUES ($1, $2, $3, $3, $4, $3)
+			`INSERT INTO session (actor_id, session_id, first_seen_at, last_seen_at, last_host, user_id, updated_at)
+			 VALUES ($1, $2, $3, $3, $4, $5, $3)
 			 ON CONFLICT (actor_id, session_id) DO NOTHING`,
-			tr.Actor, tr.SessionID, now, tr.ClientHost,
+			tr.Actor, tr.SessionID, now, host, userID,
 		)
 		if err != nil {
 			return err
@@ -544,13 +737,20 @@ func (s *Store) CreateChildSession(ctx context.Context, tr Trace, in ChildSessio
 			if err := emitEventTx(ctx, tx, events, now, nil, nil, model.EventSessionCreated, tr.Actor+"/"+tr.SessionID, tr.Actor, tr.SessionID, nil); err != nil {
 				return err
 			}
+		} else if userID != nil {
+			if _, err := tx.Exec(ctx,
+				`UPDATE session SET user_id = COALESCE(user_id, $1) WHERE actor_id = $2 AND session_id = $3`,
+				userID, tr.Actor, tr.SessionID,
+			); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO session (
-				actor_id, session_id, first_seen_at, last_seen_at, last_host,
+				actor_id, session_id, first_seen_at, last_seen_at, last_host, user_id,
 				parent_actor_id, parent_session_id, role, issue_id, updated_at
-			) VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $3)`,
-			tr.Actor, in.SessionID, now, tr.ClientHost, tr.Actor, tr.SessionID, role, issueID,
+			) VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $3)`,
+			tr.Actor, in.SessionID, now, host, userID, tr.Actor, tr.SessionID, role, issueID,
 		); err != nil {
 			if isUniqueViolation(err) {
 				return ErrSessionExists
@@ -583,11 +783,141 @@ func (s *Store) CreateChildSession(ctx context.Context, tr Trace, in ChildSessio
 	return s.GetSession(ctx, tr.Actor, in.SessionID)
 }
 
-func claimSessionValid(lastSeen time.Time, state *string, stateAt *time.Time, now time.Time) bool {
-	if now.Sub(lastSeen) <= model.SessionStaleAfter {
-		return true
+type pgOpenClaim struct {
+	id         int64
+	actor      string
+	sessionID  string
+	clientHost *string
+	userID     *string
+	claimedAt  time.Time
+	reason     *string
+	lastSeen   *time.Time
+	state      *string
+	stateAt    *time.Time
+}
+
+func (c *pgOpenClaim) validAt(now time.Time) bool {
+	if c == nil || c.lastSeen == nil {
+		return false
 	}
-	return state != nil && stateAt != nil && now.Sub(*stateAt) <= model.SessionWaitingHold
+	return SessionAlive(*c.lastSeen, c.state, c.stateAt, now)
+}
+
+func getOpenClaimTx(ctx context.Context, tx pgx.Tx, issueID int64) (*pgOpenClaim, error) {
+	var c pgOpenClaim
+	err := tx.QueryRow(ctx,
+		`SELECT ic.id, ic.actor_id, ic.session_id, ic.client_host, ic.user_id, ic.claimed_at, ic.reason,
+		        s.last_seen_at, s.state, s.state_at
+		 FROM issue_claim ic
+		 LEFT JOIN session s ON (s.id = ic.session_pk OR (ic.session_pk IS NULL AND s.actor_id = ic.actor_id AND s.session_id = ic.session_id))
+		 WHERE ic.issue_id = $1 AND ic.released_at IS NULL
+		 FOR UPDATE OF ic`, issueID,
+	).Scan(&c.id, &c.actor, &c.sessionID, &c.clientHost, &c.userID, &c.claimedAt, &c.reason, &c.lastSeen, &c.state, &c.stateAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func insertIssueClaimTx(
+	ctx context.Context, tx pgx.Tx, events *[]model.Event,
+	projectID int64, projectKey string, issueID int64, issueKey string,
+	tr Trace, sessionPK int64, userID *string, reason *string, now time.Time,
+) (int64, error) {
+	host := strings.TrimSpace(tr.ClientHost)
+	var hostPtr *string
+	if host != "" {
+		hostPtr = &host
+	}
+	var newID int64
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO issue_claim (issue_id, actor_id, session_id, session_pk, user_id, client_host, claimed_at, reason)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		 RETURNING id`,
+		issueID, tr.Actor, tr.SessionID, sessionPK, userID, hostPtr, now, reason,
+	).Scan(&newID); err != nil {
+		return 0, err
+	}
+	pk := projectKey
+	if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimAcquired, issueKey, tr.Actor, tr.SessionID, map[string]any{
+		"claim_id": newID,
+	}); err != nil {
+		return 0, err
+	}
+	return newID, nil
+}
+
+func releaseIssueClaimTx(
+	ctx context.Context, tx pgx.Tx, events *[]model.Event,
+	projectID int64, projectKey string, issueKey string, claimID int64,
+	tr Trace, now time.Time, outcome string, reason *string,
+) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE issue_claim SET released_at = $1, outcome = $2, reason = $3 WHERE id = $4`,
+		now, outcome, reason, claimID,
+	); err != nil {
+		return err
+	}
+	pk := projectKey
+	return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimReleased, issueKey, tr.Actor, tr.SessionID, map[string]any{
+		"claim_id": claimID,
+		"outcome":  outcome,
+	})
+}
+
+func syncClaimOnStatusChangeTx(
+	ctx context.Context, tx pgx.Tx, events *[]model.Event,
+	projectID int64, projectKey string, issueID int64, issueKey string,
+	tr Trace, kind model.ActorKind, sessionPK int64, userID *string,
+	nextStatus model.IssueStatus, statusReason *string,
+	open *pgOpenClaim, valid bool, now time.Time,
+) error {
+	if open == nil {
+		if nextStatus == model.StatusDoing {
+			_, err := insertIssueClaimTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, tr, sessionPK, userID, nil, now)
+			return err
+		}
+		return nil
+	}
+	sameSession := open.actor == tr.Actor && open.sessionID == tr.SessionID
+	if sameSession {
+		switch nextStatus {
+		case model.StatusDone, model.StatusReview:
+			return releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeDone, nil)
+		case model.StatusBacklog, model.StatusCancelled, model.StatusDeleted:
+			return releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeAbandoned, nil)
+		case model.StatusDoing:
+			if valid {
+				return nil
+			}
+			if err := releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeExpired, nil); err != nil {
+				return err
+			}
+			_, err := insertIssueClaimTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, tr, sessionPK, userID, nil, now)
+			return err
+		}
+		return nil
+	}
+	if valid {
+		if kind != model.ActorUser {
+			return &ErrIssueClaimed{Actor: open.actor, SessionID: open.sessionID}
+		}
+		if err := releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeTakenOver, statusReason); err != nil {
+			return err
+		}
+	} else {
+		if err := releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeExpired, nil); err != nil {
+			return err
+		}
+	}
+	if nextStatus == model.StatusDoing {
+		_, err := insertIssueClaimTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, tr, sessionPK, userID, nil, now)
+		return err
+	}
+	return nil
 }
 
 // ClaimIssue atomically acquires an active claim on an issue for the calling session.
@@ -620,82 +950,59 @@ func (s *Store) ClaimIssue(ctx context.Context, tr Trace, issueKey string, reaso
 			return ErrProjectNotActive
 		}
 		now := s.now()
-		var openID int64
-		var openActor, openSession string
-		var claimedAt time.Time
-		var openReason *string
-		var lastSeen, stateAt *time.Time
-		var state *string
-		err = tx.QueryRow(ctx,
-			`SELECT ic.id, ic.actor_id, ic.session_id, ic.claimed_at, ic.reason,
-			        s.last_seen_at, s.state, s.state_at
-			 FROM issue_claim ic
-			 LEFT JOIN session s ON s.actor_id = ic.actor_id AND s.session_id = ic.session_id
-			 WHERE ic.issue_id = $1 AND ic.released_at IS NULL
-			 FOR UPDATE OF ic`, issueID,
-		).Scan(&openID, &openActor, &openSession, &claimedAt, &openReason, &lastSeen, &state, &stateAt)
-		if err == nil {
-			valid := lastSeen != nil && claimSessionValid(*lastSeen, state, stateAt, now)
-			if valid {
-				if openActor == tr.Actor && openSession == tr.SessionID {
+		open, err := getOpenClaimTx(ctx, tx, issueID)
+		if err != nil {
+			return err
+		}
+		if open != nil {
+			if open.validAt(now) {
+				if open.actor == tr.Actor && open.sessionID == tr.SessionID {
+					if _, _, err := EnsureSessionAt(ctx, tx, tr, now); err != nil {
+						return err
+					}
 					out = model.IssueClaim{
-						ID:        openID,
-						Issue:     issueKey,
-						Actor:     openActor,
-						SessionID: openSession,
-						ClaimedAt: model.NewTime(claimedAt),
-						Reason:    openReason,
-						Active:    true,
+						ID:         open.id,
+						Issue:      issueKey,
+						Actor:      open.actor,
+						SessionID:  open.sessionID,
+						ClientHost: open.clientHost,
+						UserID:     open.userID,
+						ClaimedAt:  model.NewTime(open.claimedAt),
+						Reason:     open.reason,
+						Active:     true,
 					}
 					created = false
 					return nil
 				}
-				return &ErrIssueClaimed{Actor: openActor, SessionID: openSession}
+				return &ErrIssueClaimed{Actor: open.actor, SessionID: open.sessionID}
 			}
-			if _, err := tx.Exec(ctx,
-				`UPDATE issue_claim SET released_at = $1, outcome = 'expired' WHERE id = $2`,
-				now, openID,
-			); err != nil {
+			if err := releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, open.id, tr, now, model.ClaimOutcomeExpired, nil); err != nil {
 				return err
 			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return err
 		}
 
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO session (actor_id, session_id, first_seen_at, last_seen_at, last_host, updated_at)
-			 VALUES ($1, $2, $3, $3, $4, $3)
-			 ON CONFLICT (actor_id, session_id) DO UPDATE
-			 SET last_seen_at = GREATEST(session.last_seen_at, EXCLUDED.last_seen_at),
-			     last_host = EXCLUDED.last_host`,
-			tr.Actor, tr.SessionID, now, tr.ClientHost,
-		); err != nil {
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
 			return err
 		}
-
-		var newID int64
-		if err := tx.QueryRow(ctx,
-			`INSERT INTO issue_claim (issue_id, actor_id, session_id, claimed_at, reason)
-			 VALUES ($1, $2, $3, $4, $5)
-			 RETURNING id`,
-			issueID, tr.Actor, tr.SessionID, now, reasonPtr,
-		).Scan(&newID); err != nil {
+		newID, err := insertIssueClaimTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, tr, sessionPK, userID, reasonPtr, now)
+		if err != nil {
 			return err
 		}
-		pk := projectKey
-		if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimAcquired, issueKey, tr.Actor, tr.SessionID, map[string]any{
-			"claim_id": newID,
-		}); err != nil {
-			return err
+		var hostPtr *string
+		if h := strings.TrimSpace(tr.ClientHost); h != "" {
+			hostPtr = &h
 		}
 		out = model.IssueClaim{
-			ID:        newID,
-			Issue:     issueKey,
-			Actor:     tr.Actor,
-			SessionID: tr.SessionID,
-			ClaimedAt: model.NewTime(now),
-			Reason:    reasonPtr,
-			Active:    true,
+			ID:         newID,
+			Issue:      issueKey,
+			Actor:      tr.Actor,
+			SessionID:  tr.SessionID,
+			ClientHost: hostPtr,
+			UserID:     userID,
+			ClaimedAt:  model.NewTime(now),
+			Reason:     reasonPtr,
+			Active:     true,
 		}
 		created = true
 		return nil
@@ -743,13 +1050,14 @@ func (s *Store) ReleaseIssueClaim(ctx context.Context, tr Trace, issueKey string
 		}
 		var claimID int64
 		var holderActor, holderSession string
+		var clientHost, userID *string
 		var claimedAt time.Time
 		err = tx.QueryRow(ctx,
-			`SELECT id, actor_id, session_id, claimed_at
+			`SELECT id, actor_id, session_id, client_host, user_id, claimed_at
 			 FROM issue_claim
 			 WHERE issue_id = $1 AND released_at IS NULL
 			 FOR UPDATE`, issueID,
-		).Scan(&claimID, &holderActor, &holderSession, &claimedAt)
+		).Scan(&claimID, &holderActor, &holderSession, &clientHost, &userID, &claimedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -760,17 +1068,10 @@ func (s *Store) ReleaseIssueClaim(ctx context.Context, tr Trace, issueKey string
 			return ErrClaimForbidden
 		}
 		now := s.now()
-		if _, err := tx.Exec(ctx,
-			`UPDATE issue_claim SET released_at = $1, outcome = $2, reason = $3 WHERE id = $4`,
-			now, outcome, cleanedReason, claimID,
-		); err != nil {
+		if _, _, err := EnsureSessionAt(ctx, tx, tr, now); err != nil {
 			return err
 		}
-		pk := projectKey
-		if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimReleased, issueKey, tr.Actor, tr.SessionID, map[string]any{
-			"claim_id": claimID,
-			"outcome":  outcome,
-		}); err != nil {
+		if err := releaseIssueClaimTx(ctx, tx, events, projectID, projectKey, issueKey, claimID, tr, now, outcome, cleanedReason); err != nil {
 			return err
 		}
 		rel := model.NewTime(now)
@@ -780,6 +1081,8 @@ func (s *Store) ReleaseIssueClaim(ctx context.Context, tr Trace, issueKey string
 			Issue:      issueKey,
 			Actor:      holderActor,
 			SessionID:  holderSession,
+			ClientHost: clientHost,
+			UserID:     userID,
 			ClaimedAt:  model.NewTime(claimedAt),
 			ReleasedAt: &rel,
 			Outcome:    &oc,
@@ -810,44 +1113,67 @@ func messageAge(created, now time.Time) string {
 const messageCols = `m.id, p.key, m.to_label, m.to_actor, m.to_session_id, m.to_role,
 	i.key, m.reply_to_id,
 	(SELECT COUNT(*) FROM message r WHERE r.reply_to_id = m.id),
-	m.title, m.body, m.created_at, m.created_by, m.created_session, m.created_host,
-	m.expires_at, m.deleted_at, m.deleted_by`
+	m.title, m.body, m.created_at, m.created_by, m.created_session, m.created_host, m.user_id,
+	m.expires_at, m.deleted_at, m.deleted_by, m.deleted_session_pk, m.deleted_host`
 
 const messageFrom = ` FROM message m JOIN project p ON p.id = m.project_id LEFT JOIN issue i ON i.id = m.issue_id`
 
-func scanMessage(row pgx.Row, now time.Time, withBody bool) (model.Message, error) {
-	var m model.Message
+type messageRow struct {
+	msg              model.Message
+	deletedSessionPK *int64
+}
+
+func scanMessageRow(row pgx.Row, now time.Time, withBody bool) (messageRow, error) {
+	var r messageRow
 	var toActor, toSession *string
 	var body string
 	var createdAt, expiresAt time.Time
 	var deletedAt *time.Time
 	if err := row.Scan(
-		&m.ID, &m.Project, &m.To, &toActor, &toSession, &m.ToRole,
-		&m.Issue, &m.ReplyTo, &m.ReplyCount,
-		&m.Title, &body, &createdAt, &m.CreatedBy, &m.CreatedSession, &m.CreatedHost,
-		&expiresAt, &deletedAt, &m.DeletedBy,
+		&r.msg.ID, &r.msg.Project, &r.msg.To, &toActor, &toSession, &r.msg.ToRole,
+		&r.msg.Issue, &r.msg.ReplyTo, &r.msg.ReplyCount,
+		&r.msg.Title, &body, &createdAt, &r.msg.CreatedBy, &r.msg.CreatedSession, &r.msg.CreatedHost, &r.msg.UserID,
+		&expiresAt, &deletedAt, &r.msg.DeletedBy, &r.deletedSessionPK, &r.msg.DeletedHost,
 	); err != nil {
-		return model.Message{}, err
+		return messageRow{}, err
 	}
 	if toActor != nil && toSession != nil {
-		m.ToSession = &model.SessionRef{Actor: *toActor, SessionID: *toSession}
+		r.msg.ToSession = &model.SessionRef{Actor: *toActor, SessionID: *toSession}
 	}
 	if withBody {
-		m.Body = &body
+		r.msg.Body = &body
 	}
-	m.CreatedAt = model.NewTime(createdAt)
-	m.ExpiresAt = model.NewTime(expiresAt)
-	m.DeletedAt = toModelTimePtr(deletedAt)
-	m.Age = messageAge(createdAt, now)
+	r.msg.CreatedAt = model.NewTime(createdAt)
+	r.msg.ExpiresAt = model.NewTime(expiresAt)
+	r.msg.DeletedAt = toModelTimePtr(deletedAt)
+	r.msg.Age = messageAge(createdAt, now)
 	switch {
 	case deletedAt != nil:
-		m.State = model.MessageDeleted
+		r.msg.State = model.MessageDeleted
 	case !expiresAt.After(now):
-		m.State = model.MessageExpired
+		r.msg.State = model.MessageExpired
 	default:
-		m.State = model.MessageActive
+		r.msg.State = model.MessageActive
 	}
-	return m, nil
+	return r, nil
+}
+
+func hydrateMessageSessions(ctx context.Context, q Querier, rows []messageRow, now time.Time) ([]model.Message, error) {
+	ids := make([]int64, 0, len(rows))
+	for i := range rows {
+		ids = appendSessionID(ids, rows[i].deletedSessionPK)
+	}
+	summaries, err := LoadSessionSummaries(ctx, q, ids, now)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.Message, len(rows))
+	for i := range rows {
+		m := rows[i].msg
+		m.DeletedSession = CloneSessionSummary(summaries, rows[i].deletedSessionPK)
+		items[i] = m
+	}
+	return items, nil
 }
 
 // CreateMessage inserts a message in an active project with full routing validation.
@@ -955,18 +1281,22 @@ func (s *Store) CreateMessage(ctx context.Context, tr Trace, projectKey string, 
 		}
 
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		expiresAt := now.Add(ttl)
 		var id int64
 		if err := tx.QueryRow(ctx,
 			`INSERT INTO message (
 				project_id, to_label, to_actor, to_session_id, to_role,
 				issue_id, reply_to_id, title, body,
-				created_at, created_by, created_session, created_host, expires_at
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+				created_at, created_by, created_session, created_host, session_pk, user_id, expires_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 			RETURNING id`,
 			proj.ID, toLabel, toActor, toSessionID, toRole,
 			issueID, in.ReplyTo, in.Title, in.Body,
-			now, tr.Actor, tr.SessionID, tr.ClientHost, expiresAt,
+			now, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, expiresAt,
 		).Scan(&id); err != nil {
 			return err
 		}
@@ -991,6 +1321,7 @@ func (s *Store) CreateMessage(ctx context.Context, tr Trace, projectKey string, 
 			CreatedBy:      tr.Actor,
 			CreatedSession: tr.SessionID,
 			CreatedHost:    tr.ClientHost,
+			UserID:         userID,
 			ExpiresAt:      model.NewTime(expiresAt),
 		}
 		return nil
@@ -1001,7 +1332,7 @@ func (s *Store) CreateMessage(ctx context.Context, tr Trace, projectKey string, 
 // GetMessage returns a message by ID together with its reads and direct replies.
 func (s *Store) GetMessage(ctx context.Context, messageID int64) (model.Message, error) {
 	now := s.now()
-	m, err := scanMessage(s.pool.QueryRow(ctx, `SELECT `+messageCols+messageFrom+` WHERE m.id = $1`, messageID), now, true)
+	mr, err := scanMessageRow(s.pool.QueryRow(ctx, `SELECT `+messageCols+messageFrom+` WHERE m.id = $1`, messageID), now, true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Message{}, ErrNotFound
 	}
@@ -1009,21 +1340,21 @@ func (s *Store) GetMessage(ctx context.Context, messageID int64) (model.Message,
 		return model.Message{}, err
 	}
 	readRows, err := s.pool.Query(ctx,
-		`SELECT message_id, reader, read_at, read_by, read_session, read_host
+		`SELECT message_id, reader, read_at, read_by, read_session, read_host, user_id
 		 FROM message_read WHERE message_id = $1 ORDER BY read_at ASC, reader ASC`, messageID)
 	if err != nil {
 		return model.Message{}, err
 	}
-	m.Reads = []model.MessageRead{}
+	reads := []model.MessageRead{}
 	for readRows.Next() {
 		var r model.MessageRead
 		var readAt time.Time
-		if err := readRows.Scan(&r.MessageID, &r.Reader, &readAt, &r.ReadBy, &r.ReadSession, &r.ReadHost); err != nil {
+		if err := readRows.Scan(&r.MessageID, &r.Reader, &readAt, &r.ReadBy, &r.ReadSession, &r.ReadHost, &r.UserID); err != nil {
 			readRows.Close()
 			return model.Message{}, err
 		}
 		r.ReadAt = model.NewTime(readAt)
-		m.Reads = append(m.Reads, r)
+		reads = append(reads, r)
 	}
 	readRows.Close()
 	if err := readRows.Err(); err != nil {
@@ -1035,17 +1366,31 @@ func (s *Store) GetMessage(ctx context.Context, messageID int64) (model.Message,
 	if err != nil {
 		return model.Message{}, err
 	}
-	defer replyRows.Close()
-	replies := []model.Message{}
+	var scannedReplies []messageRow
 	for replyRows.Next() {
-		rep, err := scanMessage(replyRows, now, true)
+		rep, err := scanMessageRow(replyRows, now, true)
 		if err != nil {
+			replyRows.Close()
 			return model.Message{}, err
 		}
-		replies = append(replies, rep)
+		scannedReplies = append(scannedReplies, rep)
 	}
+	replyRows.Close()
 	if err := replyRows.Err(); err != nil {
 		return model.Message{}, err
+	}
+	allRows := make([]messageRow, 0, 1+len(scannedReplies))
+	allRows = append(allRows, mr)
+	allRows = append(allRows, scannedReplies...)
+	hydrated, err := hydrateMessageSessions(ctx, s.pool, allRows, now)
+	if err != nil {
+		return model.Message{}, err
+	}
+	m := hydrated[0]
+	m.Reads = reads
+	replies := hydrated[1:]
+	if replies == nil {
+		replies = []model.Message{}
 	}
 	m.Replies = &replies
 	return m, nil
@@ -1104,15 +1449,21 @@ func (s *Store) ListMessages(ctx context.Context, projectKey string, filter Mess
 		return nil, 0, err
 	}
 	defer rows.Close()
-	items := []model.Message{}
+	var scanned []messageRow
 	for rows.Next() {
-		m, err := scanMessage(rows, now, false)
+		mr, err := scanMessageRow(rows, now, false)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		items = append(items, m)
+		scanned = append(scanned, mr)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	items, err := hydrateMessageSessions(ctx, s.pool, scanned, now)
+	return items, total, err
 }
 
 // MarkMessageRead records that reader acknowledged messageID. Duplicate acks
@@ -1135,22 +1486,27 @@ func (s *Store) MarkMessageRead(ctx context.Context, tr Trace, messageID int64, 
 			return err
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var readAt time.Time
 		var readBy, readSess, readHost string
+		var readUserID *string
 		err = tx.QueryRow(ctx,
-			`INSERT INTO message_read (message_id, reader, read_at, read_by, read_session, read_host)
-			 VALUES ($1, $2, $3, $4, $5, $6)
+			`INSERT INTO message_read (message_id, reader, read_at, read_by, read_session, read_host, session_pk, user_id)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 			 ON CONFLICT (message_id, reader) DO NOTHING
-			 RETURNING read_at, read_by, read_session, read_host`,
-			messageID, reader, now, tr.Actor, tr.SessionID, tr.ClientHost,
-		).Scan(&readAt, &readBy, &readSess, &readHost)
+			 RETURNING read_at, read_by, read_session, read_host, user_id`,
+			messageID, reader, now, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID,
+		).Scan(&readAt, &readBy, &readSess, &readHost, &readUserID)
 		inserted := err == nil
 		if errors.Is(err, pgx.ErrNoRows) {
 			if err := tx.QueryRow(ctx,
-				`SELECT read_at, read_by, read_session, read_host
+				`SELECT read_at, read_by, read_session, read_host, user_id
 				 FROM message_read WHERE message_id = $1 AND reader = $2`,
 				messageID, reader,
-			).Scan(&readAt, &readBy, &readSess, &readHost); err != nil {
+			).Scan(&readAt, &readBy, &readSess, &readHost, &readUserID); err != nil {
 				return err
 			}
 		} else if err != nil {
@@ -1171,6 +1527,7 @@ func (s *Store) MarkMessageRead(ctx context.Context, tr Trace, messageID int64, 
 			ReadBy:      readBy,
 			ReadSession: readSess,
 			ReadHost:    readHost,
+			UserID:      readUserID,
 		}
 		return nil
 	})
@@ -1184,17 +1541,21 @@ func (s *Store) DeleteMessage(ctx context.Context, tr Trace, messageID int64) (m
 		var projectID int64
 		var projectKey string
 		var title, body, createdBy, createdSession, createdHost string
+		var msgUserID *string
 		var createdAt, expiresAt time.Time
 		var deletedAt *time.Time
-		var deletedBy *string
+		var deletedBy, deletedHost *string
+		var deletedSessionPK *int64
 		err := tx.QueryRow(ctx,
 			`SELECT m.project_id, p.key, m.title, m.body, m.created_at, m.created_by,
-			        m.created_session, m.created_host, m.expires_at, m.deleted_at, m.deleted_by
+			        m.created_session, m.created_host, m.user_id, m.expires_at,
+			        m.deleted_at, m.deleted_by, m.deleted_session_pk, m.deleted_host
 			 FROM message m JOIN project p ON p.id = m.project_id
 			 WHERE m.id = $1 FOR UPDATE OF m`, messageID,
 		).Scan(
 			&projectID, &projectKey, &title, &body, &createdAt, &createdBy,
-			&createdSession, &createdHost, &expiresAt, &deletedAt, &deletedBy,
+			&createdSession, &createdHost, &msgUserID, &expiresAt,
+			&deletedAt, &deletedBy, &deletedSessionPK, &deletedHost,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -1204,16 +1565,34 @@ func (s *Store) DeleteMessage(ctx context.Context, tr Trace, messageID int64) (m
 		}
 		now := s.now()
 		if deletedAt == nil {
-			if _, err := tx.Exec(ctx, `UPDATE message SET deleted_at = $1, deleted_by = $2 WHERE id = $3`, now, tr.Actor, messageID); err != nil {
+			sessionPK, _, err := EnsureSessionAt(ctx, tx, tr, now)
+			if err != nil {
+				return err
+			}
+			var delHost *string
+			if h := strings.TrimSpace(tr.ClientHost); h != "" {
+				delHost = &h
+			}
+			if _, err := tx.Exec(ctx,
+				`UPDATE message SET deleted_at = $1, deleted_by = $2, deleted_session_pk = $3, deleted_host = $4 WHERE id = $5`,
+				now, tr.Actor, sessionPK, delHost, messageID,
+			); err != nil {
 				return err
 			}
 			deletedAt = &now
 			a := tr.Actor
 			deletedBy = &a
+			spk := sessionPK
+			deletedSessionPK = &spk
+			deletedHost = delHost
 			pk := projectKey
 			if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventMessageDeleted, fmt.Sprintf("%d", messageID), tr.Actor, tr.SessionID, nil); err != nil {
 				return err
 			}
+		}
+		summaries, err := LoadSessionSummaries(ctx, tx, appendSessionID(nil, deletedSessionPK), now)
+		if err != nil {
+			return err
 		}
 		out = model.Message{
 			ID:             messageID,
@@ -1226,9 +1605,12 @@ func (s *Store) DeleteMessage(ctx context.Context, tr Trace, messageID int64) (m
 			CreatedBy:      createdBy,
 			CreatedSession: createdSession,
 			CreatedHost:    createdHost,
+			UserID:         msgUserID,
 			ExpiresAt:      model.NewTime(expiresAt),
 			DeletedAt:      toModelTimePtr(deletedAt),
 			DeletedBy:      deletedBy,
+			DeletedSession: CloneSessionSummary(summaries, deletedSessionPK),
+			DeletedHost:    deletedHost,
 		}
 		return nil
 	})

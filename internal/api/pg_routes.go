@@ -1268,7 +1268,7 @@ func (h *handler) pgUpsertSpec(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 		w.Header().Set("Location", "/v1/projects/"+res.Spec.Project+"/specs/"+res.Spec.Slug)
 	}
-	writeJSON(w, status, map[string]any{
+	resp := map[string]any{
 		"id":                    res.Spec.ID,
 		"project":               res.Spec.Project,
 		"slug":                  res.Spec.Slug,
@@ -1283,7 +1283,14 @@ func (h *handler) pgUpsertSpec(w http.ResponseWriter, r *http.Request) {
 		"ingest_status":         ingestStatus,
 		"supersedes_candidates": supersedesCandidates,
 		"updated_at":            res.Spec.UpdatedAt,
-	})
+	}
+	if res.Spec.CreatedSession != nil {
+		resp["created_session"] = res.Spec.CreatedSession
+	}
+	if res.Spec.UpdatedSession != nil {
+		resp["updated_session"] = res.Spec.UpdatedSession
+	}
+	writeJSON(w, status, resp)
 }
 
 func (h *handler) pgGetSpec(w http.ResponseWriter, r *http.Request) {
@@ -1434,7 +1441,7 @@ func (h *handler) pgCreateRecord(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusCreated
 		w.Header().Set("Location", "/v1/projects/"+res.Record.Project+"/records/"+res.Record.Name)
 	}
-	writeJSON(w, status, map[string]any{
+	resp := map[string]any{
 		"id":                    res.Record.ID,
 		"project":               res.Record.Project,
 		"name":                  res.Record.Name,
@@ -1448,7 +1455,14 @@ func (h *handler) pgCreateRecord(w http.ResponseWriter, r *http.Request) {
 		"ingest_status":         ingestStatus,
 		"supersedes_candidates": supersedesCandidates,
 		"created_at":            res.Record.CreatedAt,
-	})
+	}
+	if res.Record.CreatedSession != nil {
+		resp["created_session"] = res.Record.CreatedSession
+	}
+	if res.Record.UpdatedSession != nil {
+		resp["updated_session"] = res.Record.UpdatedSession
+	}
+	writeJSON(w, status, resp)
 }
 
 func (h *handler) waitIngestJob(ctx context.Context, jobID int64, timeout time.Duration) (ingest.WaitResult, error) {
@@ -1475,6 +1489,20 @@ func (h *handler) pgListRecords(w http.ResponseWriter, r *http.Request) {
 		Kinds:  q.csv("kind"),
 		Limit:  q.limit(50, 200),
 		Offset: q.offset(),
+	}
+	if v := q.one("session"); v != "" {
+		if strings.Contains(v, "/") {
+			if ref, ok := parseSessionRef(v); ok {
+				f.SessionActor = ref.Actor
+				f.SessionID = ref.SessionID
+			} else {
+				q.add("session", "세션 ID 또는 <행위자>/<세션 ID> 형식이어야 합니다.")
+			}
+		} else if model.ValidSessionID(v) {
+			f.SessionID = v
+		} else {
+			q.add("session", "세션 ID 또는 <행위자>/<세션 ID> 형식이어야 합니다.")
+		}
 	}
 	if inc := parseBool(q, "include_archived"); inc != nil {
 		f.IncludeArchived = *inc
@@ -2494,6 +2522,7 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		projectID = pid
 	}
 
+	tr := TraceFrom(r.Context())
 	edge, err := h.graphStore.UpsertExplicitEdge(r.Context(), pgstore.UpsertEdgeInput{
 		ProjectID:            projectID,
 		Source:               pgstore.NodeRef{Type: srcType, ID: sourceID},
@@ -2502,6 +2531,7 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		Kind:                 kind,
 		Confidence:           confidence,
 		Evidence:             evidence,
+		Trace:                &tr,
 	})
 	if err != nil {
 		writeError(w, h.pgStoreError(r, err))
@@ -2528,7 +2558,7 @@ func (h *handler) pgRemoveEdge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, aerr)
 		return
 	}
-	edge, err := h.graphStore.RemoveEdge(r.Context(), TraceFrom(r.Context()).Actor, id)
+	edge, err := h.graphStore.RemoveEdgeWithTrace(r.Context(), TraceFrom(r.Context()), id)
 	if err != nil {
 		writeError(w, h.pgStoreError(r, err))
 		return
@@ -2545,7 +2575,7 @@ func (h *handler) pgConfirmEdge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, aerr)
 		return
 	}
-	edge, err := h.graphStore.ConfirmEdge(r.Context(), TraceFrom(r.Context()).Actor, id)
+	edge, err := h.graphStore.ConfirmEdgeWithTrace(r.Context(), TraceFrom(r.Context()), id)
 	if err != nil {
 		writeError(w, h.pgStoreError(r, err))
 		return
@@ -2562,7 +2592,7 @@ func (h *handler) pgRejectEdge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, aerr)
 		return
 	}
-	edge, err := h.graphStore.RejectEdge(r.Context(), TraceFrom(r.Context()).Actor, id)
+	edge, err := h.graphStore.RejectEdgeWithTrace(r.Context(), TraceFrom(r.Context()), id)
 	if err != nil {
 		writeError(w, h.pgStoreError(r, err))
 		return
