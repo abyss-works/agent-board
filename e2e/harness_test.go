@@ -396,41 +396,53 @@ type project struct {
 // issue covers the full issue, the summary (Body nil), search items
 // (Snippet), queue items (Ready, BlockedBy) and decision items (WaitingSessions).
 type issue struct {
-	Key               string    `json:"key"`
-	Project           string    `json:"project"`
-	Number            int64     `json:"number"`
-	Title             string    `json:"title"`
-	Body              *string   `json:"body"`
-	Type              string    `json:"type"`
-	Status            string    `json:"status"`
-	Priority          string    `json:"priority"`
-	Labels            []string  `json:"labels"`
-	Parent            *string   `json:"parent"`
-	DependsOn         []string  `json:"depends_on"`
-	Refs              []string  `json:"refs"`
-	RecheckCondition  *string   `json:"recheck_condition"`
-	DecisionNeeded    *string   `json:"decision_needed"`
-	Version           int64     `json:"version"`
-	CreatedAt         string    `json:"created_at"`
-	UpdatedAt         string    `json:"updated_at"`
-	ClosedAt          *string   `json:"closed_at"`
-	Topic             *int64    `json:"topic"`
-	TopicPath         *string   `json:"topic_path"`
-	Milestone         *int64    `json:"milestone"`
-	MilestoneName     *string   `json:"milestone_name"`
-	StatusReason      *string   `json:"status_reason"`
-	VerificationState string    `json:"verification_state"`
-	VerificationNote  *string   `json:"verification_note"`
-	VerifiedAt        *string   `json:"verified_at"`
-	VerifiedBy        *string   `json:"verified_by"`
-	StatusChangedAt   string    `json:"status_changed_at"`
-	StatusChangedBy   string    `json:"status_changed_by"`
-	CreatedBy         string    `json:"created_by"`
-	UpdatedBy         string    `json:"updated_by"`
-	Snippet           *string   `json:"snippet"`
-	Ready             *bool     `json:"ready"`
-	BlockedBy         []string  `json:"blocked_by"`
-	WaitingSessions   []session `json:"waiting_sessions"`
+	Key               string          `json:"key"`
+	Project           string          `json:"project"`
+	Number            int64           `json:"number"`
+	Title             string          `json:"title"`
+	Body              *string         `json:"body"`
+	Type              string          `json:"type"`
+	Status            string          `json:"status"`
+	Priority          string          `json:"priority"`
+	Labels            []string        `json:"labels"`
+	Parent            *string         `json:"parent"`
+	DependsOn         []string        `json:"depends_on"`
+	Refs              []string        `json:"refs"`
+	RecheckCondition  *string         `json:"recheck_condition"`
+	DecisionNeeded    *string         `json:"decision_needed"`
+	Version           int64           `json:"version"`
+	CreatedAt         string          `json:"created_at"`
+	UpdatedAt         string          `json:"updated_at"`
+	ClosedAt          *string         `json:"closed_at"`
+	Topic             *int64          `json:"topic"`
+	TopicPath         *string         `json:"topic_path"`
+	Milestone         *int64          `json:"milestone"`
+	MilestoneName     *string         `json:"milestone_name"`
+	StatusReason      *string         `json:"status_reason"`
+	VerificationState string          `json:"verification_state"`
+	VerificationNote  *string         `json:"verification_note"`
+	VerifiedAt        *string         `json:"verified_at"`
+	VerifiedBy        *string         `json:"verified_by"`
+	StatusChangedAt   string          `json:"status_changed_at"`
+	StatusChangedBy   string          `json:"status_changed_by"`
+	CreatedBy         string          `json:"created_by"`
+	UpdatedBy         string          `json:"updated_by"`
+	CreatedSession    *sessionSummary `json:"created_session"`
+	UpdatedSession    *sessionSummary `json:"updated_session"`
+	Snippet           *string         `json:"snippet"`
+	Ready             *bool           `json:"ready"`
+	BlockedBy         []string        `json:"blocked_by"`
+	WaitingSessions   []session       `json:"waiting_sessions"`
+}
+
+type sessionSummary struct {
+	ID        int64   `json:"id"`
+	Actor     string  `json:"actor"`
+	SessionID string  `json:"session_id"`
+	Host      string  `json:"host"`
+	UserID    *string `json:"user_id"`
+	Role      *string `json:"role"`
+	Stale     bool    `json:"stale"`
 }
 
 type sessionRef struct {
@@ -471,8 +483,9 @@ type activity struct {
 }
 
 type actor struct {
-	ID   string `json:"id"`
-	Kind string `json:"kind"`
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Active bool   `json:"active"`
 }
 
 type deviceGrant struct {
