@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,8 +25,14 @@ func seeded(t *testing.T) (*Store, context.Context) {
 		t.Fatal(err)
 	}
 	base := time.Date(2026, 10, 17, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
 	n := 0
-	s.SetClock(func() time.Time { n++; return base.Add(time.Duration(n) * time.Second) })
+	s.SetClock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		return base.Add(time.Duration(n) * time.Second)
+	})
 	return s, ctx
 }
 
