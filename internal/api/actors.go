@@ -122,6 +122,9 @@ func (h *handler) createActor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caller := TraceFrom(r.Context()).Actor
+	h.actorWriteMu.Lock()
+	defer h.actorWriteMu.Unlock()
+
 	if h.pgStore != nil {
 		created, err := h.pgStore.CreateActor(r.Context(), id, kind, caller)
 		if err != nil {
@@ -142,8 +145,6 @@ func (h *handler) createActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.actorWriteMu.Lock()
-	defer h.actorWriteMu.Unlock()
 	if _, exists := h.actor(id); exists {
 		writeError(w, &apiError{
 			Status:  http.StatusConflict,
@@ -193,45 +194,56 @@ func (h *handler) patchActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cur, exists := h.actor(id)
-	if !exists {
-		writeError(w, notFound("대상이 없습니다."))
-		return
-	}
 	caller := TraceFrom(r.Context()).Actor
-	if !active && (id == "system" || id == caller) {
-		writeError(w, errActorProtected)
-		return
-	}
+	var (
+		updated model.Actor
+		errResp *apiError
+	)
+	func() {
+		h.actorWriteMu.Lock()
+		defer h.actorWriteMu.Unlock()
 
-	if h.pgStore != nil {
-		updated, err := h.pgStore.SetActorActive(r.Context(), id, active, caller)
-		if err != nil {
-			if errors.Is(err, pgstore.ErrNotFound) {
-				writeError(w, notFound("대상이 없습니다."))
-				return
-			}
-			writeError(w, h.pgStoreError(r, err))
+		cur, exists := h.actor(id)
+		if !exists {
+			errResp = notFound("대상이 없습니다.")
 			return
 		}
-		h.upsertCachedActor(updated)
-		writeJSON(w, http.StatusOK, updated)
-		return
-	}
+		if !active && (id == "system" || id == caller) {
+			errResp = errActorProtected
+			return
+		}
 
-	h.actorWriteMu.Lock()
-	defer h.actorWriteMu.Unlock()
-	cur, exists = h.actor(id)
-	if !exists {
-		writeError(w, notFound("대상이 없습니다."))
+		if h.pgStore != nil {
+			res, err := h.pgStore.SetActorActive(r.Context(), id, active, caller)
+			if err != nil {
+				if errors.Is(err, pgstore.ErrNotFound) {
+					errResp = notFound("대상이 없습니다.")
+					return
+				}
+				errResp = h.pgStoreError(r, err)
+				return
+			}
+			h.upsertCachedActor(res)
+			updated = res
+			return
+		}
+
+		now := model.NewTime(h.opts.Now())
+		cur.Active = active
+		cur.UpdatedAt = &now
+		cur.UpdatedBy = &caller
+		h.upsertCachedActor(cur)
+		updated = cur
+	}()
+
+	if errResp != nil {
+		writeError(w, errResp)
 		return
 	}
-	now := model.NewTime(h.opts.Now())
-	cur.Active = active
-	cur.UpdatedAt = &now
-	cur.UpdatedBy = &caller
-	h.upsertCachedActor(cur)
-	writeJSON(w, http.StatusOK, cur)
+	if !active && h.broker != nil {
+		h.broker.DisconnectActor(id)
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (h *handler) me(w http.ResponseWriter, r *http.Request) {

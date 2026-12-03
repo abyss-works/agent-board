@@ -2013,6 +2013,11 @@ func (h *handler) pgStreamEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unsub()
 
+	if a, ok := h.actor(actor); !ok || !a.Active {
+		writeError(w, errActorInactive)
+		return
+	}
+
 	if !hasCursor {
 		latest, err := h.pgStore.LatestEventID(r.Context())
 		if err != nil {
@@ -2035,7 +2040,9 @@ func (h *handler) pgStreamEvents(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case <-sub.closed:
-		if cred.tokenID > 0 {
+		if a, ok := h.actor(actor); !ok || !a.Active {
+			writeError(w, errActorInactive)
+		} else if cred.tokenID > 0 {
 			writeError(w, errUnauthorized)
 		} else {
 			writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "shutting_down", Message: "서버가 종료 중입니다."})
@@ -2175,6 +2182,15 @@ func (h *handler) pgExchangeToken(w http.ResponseWriter, r *http.Request) {
 		return
 	case err != nil:
 		writeError(w, h.deviceError(r, err))
+		return
+	}
+	a, ok := h.actor(d.actor)
+	if !ok {
+		writeError(w, errActorNotRegistered)
+		return
+	}
+	if !a.Active {
+		writeError(w, errActorInactive)
 		return
 	}
 	secret, err := h.newTokenSecret()
