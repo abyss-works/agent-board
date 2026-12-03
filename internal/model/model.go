@@ -157,6 +157,13 @@ const (
 	ActorAgent ActorKind = "agent"
 )
 
+// Standard error detail reason values for actor registry and protection checks.
+const (
+	ReasonActorNotRegistered = "actor_not_registered"
+	ReasonActorInactive      = "actor_inactive"
+	ReasonProtected          = "protected"
+)
+
 // ActivityKind is the kind of an activity record.
 type ActivityKind string
 

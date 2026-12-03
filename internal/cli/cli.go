@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // App holds everything a command needs from its environment so tests can
@@ -203,7 +204,8 @@ const Usage = `사용법: agb <명령> [옵션]
 상태:
   health            서버 상태 (인증 없음)
   whoami            현재 행위자
-  actors            선언된 행위자 목록
+  actor             행위자 레지스트리 목록·등록·활성화·비활성화
+  actors            선언된 행위자 목록 (actor list 와 같음)
   stats             서버 성능 지표
   session           에이전트 세션 목록·단건·수정·자식 세션 시작 (마지막 호출 30분 뒤 멈춤)
 
@@ -216,8 +218,8 @@ const Usage = `사용법: agb <명령> [옵션]
   issue             이슈 목록·단건·생성·수정·삭제·검증·댓글·활동
   release           릴리즈 전 미검증 항목 점검 (release check)
   doc               기록 문서 작성·검사·등록·동기화·상태 수정·검색·조회
-  spec              스펙 등록·조회
-  record            불변 기록 추가
+  spec              스펙 목록·등록·조회
+  record            불변 기록 목록·조회·추가
   msg               프로젝트별 짧게 사는 메시지 넣기·목록·조회·지우기
   init              저장소 최상위에 .agb.json 만들기 (agb 를 지식 저장소로 씀)
 
@@ -300,7 +302,7 @@ SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이
 `
 
 var root = &command{name: "agb", subs: []*command{
-	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, releaseCmd, docCmd, msgCmd, initCmd,
+	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, releaseCmd, docCmd, msgCmd, initCmd,
 	agendaCmd, digestCmd, activityCmd, watchCmd, boardCmd, queueCmd, labelsCmd, searchCmd, findCmd, graphCmd, recallCmd, contextCmd, readyCmd, edgeCmd, specCmd, recordCmd, epicCmd, mcpCmd,
 }}
 
@@ -495,6 +497,10 @@ func (a *App) printAPIError(g *globals, e *client.Error) {
 		fmt.Fprintf(a.Stderr, "  `agb login --actor %s`로 다시 로그인하세요.\n", orPlaceholder(a.requestActor(g)))
 	case e.Status == http.StatusForbidden && hasReason(e.Details, "actor_mismatch"):
 		fmt.Fprintf(a.Stderr, "  이 행위자의 토큰이 없거나 다른 행위자의 토큰입니다. `agb login --actor %s`를 실행하세요.\n", orPlaceholder(a.requestActor(g)))
+	case e.Status == http.StatusUnprocessableEntity && hasReason(e.Details, model.ReasonActorNotRegistered):
+		fmt.Fprintf(a.Stderr, "  등록되지 않은 행위자입니다. 사용자 권한으로 `agb actor create %s --kind agent`를 실행해 먼저 등록하세요.\n", orPlaceholder(a.requestActor(g)))
+	case e.Status == http.StatusForbidden && hasReason(e.Details, model.ReasonActorInactive):
+		fmt.Fprintf(a.Stderr, "  비활성화된 행위자입니다. 사용자 권한으로 `agb actor enable %s`를 실행해 다시 활성화하세요.\n", orPlaceholder(a.requestActor(g)))
 	}
 	a.printMetadataDiffersHint(e)
 }

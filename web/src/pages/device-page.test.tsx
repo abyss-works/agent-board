@@ -54,25 +54,24 @@ function authFixture(partial: Partial<DeviceAuthorization> = {}): DeviceAuthoriz
 }
 
 describe('기기 승인 화면', () => {
-  it('기존 에이전트 요청은 신규 에이전트 배지와 안내 문구를 표시하지 않는다', () => {
+  it('사전 등록된 에이전트 요청을 표시하고 자동 등록 안내는 노출하지 않는다', () => {
     const html = renderDevice(authFixture({ actor: 'codex', new_actor: false }))
     expect(html).toContain('codex')
     expect(html).not.toContain('신규 에이전트')
     expect(html).not.toContain('승인하면 새 agent 행위자로 자동 등록됩니다.')
   })
 
-  it('미선언 에이전트의 대기 요청은 신규 에이전트 배지와 자동 등록 안내를 표시한다', () => {
-    const html = renderDevice(authFixture({ actor: 'devin', status: 'pending', new_actor: true }))
-    expect(html).toContain('devin')
-    expect(html).toContain('신규 에이전트')
-    expect(html).toContain('승인하면 새 agent 행위자로 자동 등록됩니다.')
+  it('응답에 new_actor 필드가 포함되어도 자동 등록 배지와 안내를 표시하지 않는다', () => {
+    const html = renderDevice(authFixture({ actor: 'claude', status: 'pending', new_actor: true }))
+    expect(html).toContain('claude')
+    expect(html).not.toContain('신규 에이전트')
+    expect(html).not.toContain('승인하면 새 agent 행위자로 자동 등록됩니다.')
   })
 
-  it('신규 에이전트로 승인된 요청은 신규 에이전트 배지를 유지하고 대기 안내만 숨긴다', () => {
-    const html = renderDevice(authFixture({ actor: 'devin', status: 'approved', new_actor: true }))
-    expect(html).toContain('devin')
-    expect(html).toContain('신규 에이전트')
+  it('승인된 요청은 로그인 완료 안내만 표시한다', () => {
+    const html = renderDevice(authFixture({ actor: 'claude', status: 'approved', new_actor: false }))
+    expect(html).toContain('claude')
     expect(html).toContain('CLI로 돌아가면 로그인이 끝납니다.')
-    expect(html).not.toContain('승인하면 새 agent 행위자로 자동 등록됩니다.')
+    expect(html).not.toContain('신규 에이전트')
   })
 })

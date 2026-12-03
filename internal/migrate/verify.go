@@ -348,11 +348,57 @@ func VerifyWithOptions(ctx context.Context, sqlitePath string, pgPool *pgxpool.P
 	}
 	addCount("message_read", int64(len(msgReads)), pgMsgReads)
 
+	// session expected deduplicated union (SQLite session rows + orphan sessions
+	// synthesized from migrated history/collaboration tables during backfill).
+	knownActors := make(map[string]bool, len(actors)+len(defaultSeededActors)+len(claims))
+	for _, id := range defaultSeededActors {
+		knownActors[id] = true
+	}
+	for _, a := range actors {
+		knownActors[a.ID] = true
+	}
+	for _, c := range claims {
+		knownActors[c.ActorID] = true
+	}
+	type sessionPair struct {
+		actorID   string
+		sessionID string
+	}
+	expectedSessions := make(map[sessionPair]bool, len(sessions))
+	for _, s := range sessions {
+		expectedSessions[sessionPair{s.ActorID, s.SessionID}] = true
+	}
+	addOrphanSession := func(actorID, sessionID string) {
+		if actorID != "" && sessionID != "" && knownActors[actorID] {
+			expectedSessions[sessionPair{actorID, sessionID}] = true
+		}
+	}
+	for _, a := range activities {
+		addOrphanSession(a.ActorID, a.SessionID)
+	}
+	for _, da := range docActs {
+		addOrphanSession(da.ActorID, da.SessionID)
+	}
+	for _, ra := range resActs {
+		if ra.Resource == "project" || ra.Resource == "milestone" {
+			addOrphanSession(ra.ActorID, ra.SessionID)
+		}
+	}
+	for _, m := range messages {
+		addOrphanSession(m.CreatedBy, m.CreatedSession)
+	}
+	for _, mr := range msgReads {
+		addOrphanSession(mr.ReadBy, mr.ReadSession)
+	}
+	for _, c := range claims {
+		addOrphanSession(c.ActorID, c.SessionID)
+	}
+
 	pgSessions, err := pgCount(`SELECT COUNT(*) FROM session`)
 	if err != nil {
 		return nil, err
 	}
-	addCount("session", int64(len(sessions)), pgSessions)
+	addCount("session", int64(len(expectedSessions)), pgSessions)
 
 	pgClaims, err := pgCount(`SELECT COUNT(*) FROM issue_claim`)
 	if err != nil {

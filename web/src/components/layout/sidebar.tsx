@@ -1,4 +1,4 @@
-import { ActivityIcon, BookOpenIcon, FileTextIcon, GitPullRequestIcon, LayersIcon, SearchIcon, ChevronsUpDownIcon, FolderIcon, FolderTreeIcon, KanbanIcon, KeyRoundIcon, LayoutDashboardIcon, ListIcon, LogOutIcon, MilestoneIcon, PlusIcon, SettingsIcon, TerminalIcon, Trash2Icon } from 'lucide-react'
+import { ActivityIcon, BookOpenIcon, FileTextIcon, GitPullRequestIcon, LayersIcon, SearchIcon, ChevronsUpDownIcon, FolderIcon, FolderTreeIcon, KanbanIcon, KeyRoundIcon, LayoutDashboardIcon, ListIcon, LogOutIcon, MilestoneIcon, PlusIcon, SettingsIcon, TerminalIcon, Trash2Icon, UsersIcon } from 'lucide-react'
 import { useState, type ComponentType, type SVGProps } from 'react'
 import { NavLink } from 'react-router'
 import { useActors, useProjects } from '@/api/queries'
@@ -254,6 +254,10 @@ export function Sidebar() {
         <NavLink to="/review" className={menuLinkClass}>
           <GitPullRequestIcon className="size-4" />
           <span className="flex-1">연결 검토</span>
+        </NavLink>
+        <NavLink to="/actors" className={menuLinkClass}>
+          <UsersIcon className="size-4" />
+          <span className="flex-1">행위자</span>
         </NavLink>
         <NavLink to="/tokens" className={menuLinkClass}>
           <KeyRoundIcon className="size-4" />

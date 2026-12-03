@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // Detail locates one problem inside an error response.
@@ -70,6 +72,27 @@ var (
 		Detail{Reason: "user_only", Message: "행위자 토큰으로는 호출할 수 없는 경로입니다."})
 	errSharedToken = forbidden("공용 토큰으로는 자기 토큰을 폐기할 수 없습니다.",
 		Detail{Reason: "shared_token", Message: "행위자 토큰으로 호출하거나 DELETE /v1/tokens/{id}를 쓰세요."})
+
+	errActorNotRegistered = validationFailed([]Detail{{
+		Field:   "actor",
+		Reason:  model.ReasonActorNotRegistered,
+		Message: "사전 등록되지 않은 행위자입니다.",
+	}})
+	errActorInactive = forbidden("비활성화된 행위자입니다.", Detail{
+		Field:   "actor",
+		Reason:  model.ReasonActorInactive,
+		Message: "비활성 상태인 행위자는 요청할 수 없습니다.",
+	})
+	errActorProtected = &apiError{
+		Status:  http.StatusConflict,
+		Code:    "conflict",
+		Message: "보호된 행위자는 비활성화할 수 없습니다.",
+		Details: []Detail{{
+			Field:   "actor",
+			Reason:  model.ReasonProtected,
+			Message: "호출자 본인과 system 행위자는 비활성화할 수 없습니다.",
+		}},
+	}
 
 	// The three answers of a token exchange that has no token to give.
 	errAuthorizationPending = &apiError{Status: 400, Code: "authorization_pending", Message: "아직 승인되지 않았습니다. 승인을 기다려 주세요."}

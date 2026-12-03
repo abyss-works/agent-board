@@ -195,7 +195,26 @@ describe('queryKeysForEvent', () => {
     expect(queryKeysForEvent(eventFixture({ kind: 'document.updated', subject: '2026-10-17-note.md' }))).toEqual([
       ['agb', 'documents'],
       ['agb', 'document'],
+      ['agb', 'records'],
       ['agb', 'overview'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+    ])
+  })
+
+  it('record.*와 spec.* 이벤트의 무효화 키 목록을 돌려준다', () => {
+    expect(queryKeysForEvent(eventFixture({ kind: 'record.created', subject: 'DEMO/note.md' }))).toEqual([
+      ['agb', 'records'],
+      ['agb', 'documents'],
+      ['agb', 'document'],
+      ['agb', 'overview'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+    ])
+    expect(queryKeysForEvent(eventFixture({ kind: 'spec.updated', subject: 'DEMO/api' }))).toEqual([
+      ['agb', 'specs'],
+      ['agb', 'spec'],
+      ['agb', 'spec-revisions'],
       ['agb', 'sessions'],
       ['agb', 'session'],
     ])

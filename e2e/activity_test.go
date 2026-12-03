@@ -13,9 +13,12 @@ func TestComments(t *testing.T) {
 	iss := newIssue(t, p.Key, "with comments", nil)
 	writer := caller{actor: "gemini", session: sessionID + "-cm", host: "laptop-win11"}
 
+	var firstComment activity
 	t.Run("201 with a commented activity", func(t *testing.T) {
+		tick()
 		r := writer.do(t, "POST", "/v1/issues/"+iss.Key+"/comments", map[string]any{"body": "선행 이슈가 끝나 **착수**한다."})
 		a := decodeAs[activity](t, r, 201)
+		firstComment = a
 		if a.ID == 0 || a.Issue != iss.Key || a.Project != p.Key || a.Kind != "commented" {
 			t.Errorf("activity = %+v", a)
 		}
@@ -30,9 +33,21 @@ func TestComments(t *testing.T) {
 		}
 		wantTime(t, "at", a.At)
 	})
-	t.Run("a comment does not touch the issue", func(t *testing.T) {
+	t.Run("a comment keeps version and updates attribution", func(t *testing.T) {
 		got := getIssue(t, iss.Key)
-		if got.Version != 1 || got.UpdatedBy != "owner" {
+		if got.Version != 1 {
+			t.Errorf("version = %d, want 1", got.Version)
+		}
+		if pgMode {
+			if got.UpdatedBy != "gemini" || got.UpdatedAt != firstComment.At || got.UpdatedAt <= iss.UpdatedAt {
+				t.Errorf("issue = updated_by %q updated_at %q (created %q, comment %q)", got.UpdatedBy, got.UpdatedAt, iss.UpdatedAt, firstComment.At)
+			}
+			if got.UpdatedSession == nil || got.UpdatedSession.ID <= 0 || got.UpdatedSession.Actor != "gemini" ||
+				got.UpdatedSession.SessionID != sessionID+"-cm" || got.UpdatedSession.Host != "laptop-win11" ||
+				got.UpdatedSession.UserID == nil || *got.UpdatedSession.UserID != "owner" || got.UpdatedSession.Stale {
+				t.Errorf("updated_session = %+v", got.UpdatedSession)
+			}
+		} else if got.UpdatedBy != "owner" {
 			t.Errorf("issue = version %d updated_by %s", got.Version, got.UpdatedBy)
 		}
 	})

@@ -10,10 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // ProtocolVersion is the protocol revision the server answers with.
@@ -27,6 +30,7 @@ const maxMessageBytes = 8 << 20
 type Server struct {
 	Client  *client.Client
 	Version string
+	Now     func() time.Time
 	tools   []tool
 	byName  map[string]tool
 }
@@ -52,8 +56,8 @@ type response struct {
 
 // New builds a server whose tools call c.
 func New(c *client.Client, version string) *Server {
-	s := &Server{Client: c, Version: version, byName: map[string]tool{}}
-	s.tools = buildTools(c)
+	s := &Server{Client: c, Version: version, Now: time.Now, byName: map[string]tool{}}
+	s.tools = buildTools()
 	for _, t := range s.tools {
 		s.byName[t.Name] = t
 	}
@@ -123,6 +127,7 @@ func (s *Server) handle(ctx context.Context, req request) (any, *rpcError) {
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      json.RawMessage `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{Code: -32602, Message: "invalid params"}
@@ -137,7 +142,11 @@ func (s *Server) handle(ctx context.Context, req request) (any, *rpcError) {
 				return toolError("arguments must be a JSON object"), nil
 			}
 		}
-		body, err := t.Run(ctx, args)
+		sessionID, err := s.resolveCallSession(args, p.Meta)
+		if err != nil {
+			return toolError(describe(err)), nil
+		}
+		body, err := t.Run(ctx, s.Client.WithSession(sessionID), args)
 		if err != nil {
 			return toolError(describe(err)), nil
 		}
@@ -147,6 +156,57 @@ func (s *Server) handle(ctx context.Context, req request) (any, *rpcError) {
 		return nil, nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
+}
+
+// resolveCallSession picks the session ID for one tool call in 3-tier order:
+//  1. tool argument session_id
+//  2. MCP request params._meta.session_id
+//  3. process default session (Client.SessionID from AGB_SESSION_ID or cli-YYYYMMDD)
+//
+// Any resolved or explicit value that fails model.ValidSessionID is rejected
+// before the HTTP API is called.
+func (s *Server) resolveCallSession(args map[string]any, rawMeta json.RawMessage) (string, error) {
+	if v, ok := args["session_id"]; ok && v != nil {
+		sid, ok := v.(string)
+		if !ok {
+			return "", fmt.Errorf("%w: session_id must be a string", errBadArgument)
+		}
+		if !model.ValidSessionID(sid) {
+			return "", fmt.Errorf("%w: session_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", errBadArgument)
+		}
+		return sid, nil
+	}
+	if len(rawMeta) > 0 && string(rawMeta) != "null" {
+		var meta map[string]any
+		if err := json.Unmarshal(rawMeta, &meta); err != nil {
+			return "", fmt.Errorf("%w: _meta must be a JSON object", errBadArgument)
+		}
+		if v, ok := meta["session_id"]; ok && v != nil {
+			sid, ok := v.(string)
+			if !ok {
+				return "", fmt.Errorf("%w: _meta.session_id must be a string", errBadArgument)
+			}
+			if !model.ValidSessionID(sid) {
+				return "", fmt.Errorf("%w: _meta.session_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", errBadArgument)
+			}
+			return sid, nil
+		}
+	}
+	sid := ""
+	if s.Client != nil {
+		sid = s.Client.SessionID
+	}
+	if sid == "" {
+		now := time.Now
+		if s.Now != nil {
+			now = s.Now
+		}
+		sid = "cli-" + now().Format("20060102")
+	}
+	if !model.ValidSessionID(sid) {
+		return "", fmt.Errorf("%w: default session_id must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", errBadArgument)
+	}
+	return sid, nil
 }
 
 func toolError(msg string) map[string]any {
@@ -159,8 +219,22 @@ func describe(err error) string {
 	var ae *client.Error
 	if errors.As(err, &ae) {
 		msg := fmt.Sprintf("%d %s: %s", ae.Status, ae.Code, ae.Message)
+		hasNotRegistered := false
+		hasInactive := false
 		for _, d := range ae.Details {
 			msg += fmt.Sprintf("\n- %s %s %s", d.Field, d.Reason, d.Message)
+			if d.Reason == model.ReasonActorNotRegistered {
+				hasNotRegistered = true
+			}
+			if d.Reason == model.ReasonActorInactive {
+				hasInactive = true
+			}
+		}
+		switch {
+		case ae.Status == http.StatusUnprocessableEntity && hasNotRegistered:
+			msg += "\n- hint: register the actor first with `agb actor create <id> --kind agent`"
+		case ae.Status == http.StatusForbidden && hasInactive:
+			msg += "\n- hint: re-enable the actor with `agb actor enable <id>`"
 		}
 		return msg
 	}

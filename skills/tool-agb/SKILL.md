@@ -14,18 +14,19 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 | 할 일 | 명령 |
 |---|---|
 | 현황, 다음 할 일 | `agb agenda -p <KEY>`, `agb project overview <KEY>` (1절) |
-| 이슈 등록 | `agb issue create -p <KEY> -t "<제목>" --type <종류> --body-file -` (observation은 `--recheck` 필수, 2절) |
-| 상태 변경, 점유 | `agb issue update <ISSUE> --status doing`, `agb issue claim\|unclaim\|claims <ISSUE>` (1, 3절) |
-| 댓글 쓰기, 완료 | `agb issue comment <ISSUE> --summary "<요약>" --body "<내용>"`, `--status done` (4, 5절) |
-| 사용자 검증, 릴리즈 점검 | `agb issue verify <ISSUE>...`, `agb issue unverify <ISSUE>...`, `agb release check [-p <KEY>] [--milestone <M>]` ("사용자 차례") |
+| 이슈 등록 | `agb issue create -p <KEY> -t "<제목>" --type <종류> --body-file -` (2절) |
+| 상태, 점유 | `agb issue update <ISSUE> --status doing`, `agb issue claim\|unclaim\|claims <ISSUE>` (1, 3절) |
+| 댓글, 완료 | `agb issue comment <ISSUE> --summary "<요약>" --body "<내용>"`, `--status done` (4, 5절) |
+| 검증, 릴리즈 | `agb issue verify\|unverify <ISSUE>...`, `agb release check [-p <KEY>]` ("사용자 차례") |
 | 댓글 읽기 | `agb issue activity <ISSUE> --fields kind,actor,at,body --text` ("출력과 종료 코드") |
 | 기록 문서 | `agb doc new <종류> --slug <s> --title "<제목>"`, `agb doc put <경로>`, `agb doc get -p <KEY> <이름> --content` ("기록 문서") |
-| 검색 | `agb search "<핵심어>" -p <KEY>`, 과거 기록 `agb recall "<질문>"` ("기록 문서" 끝의 "작업 전에 과거 기록을 찾을 때") |
-| 새 조회·쓰기 | `agb context "<질문>"` 외 ("한 번에 조회와 새 쓰기 명령") |
-| 값 뽑기 | `--fields a,b --text`. JSON은 스크립트로 가공하지 않는다 ("출력과 종료 코드") |
-| 메시지 | `agb msg put -p <KEY> --title "<제목>" --body "<내용>"`, `agb msg list -p <KEY> --unread`, `agb msg ack <ID>` ("메시지 공간") |
-| 이벤트 구독 | `agb watch [-p <KEY>] [--kind <접두사>] [--after <id>] [--timeout <기간>]` ("이벤트 스트림") |
-| 세션과 대기 상태 | `agb session start --role subagent --issue <KEY>`, `agb session set --state <상태>` ("세션과 대기 상태") |
+| 검색 | `agb search "<핵심어>" -p <KEY>`, `agb recall "<질문>"` ("작업 전에 과거 기록을 찾을 때") |
+| 조회·기록·스펙 | `agb context "<질문>"`, `agb record list <KEY> --session <세션>` ("한 번에 조회와 새 쓰기 명령") |
+| 액터 관리 | `agb actor list\|create\|enable\|disable` ("액터 레지스트리 관리") |
+| 값 뽑기 | `--fields a,b --text` ("출력과 종료 코드") |
+| 메시지 | `agb msg put -p <KEY> --title "<제목>"`, `agb msg list --unread`, `agb msg ack <ID>` ("메시지 공간") |
+| 이벤트 구독 | `agb watch [-p <KEY>] [--kind <접두사>] [--after <id>]` ("이벤트 스트림") |
+| 세션과 대기 | `agb session start --role subagent --issue <KEY>`, `agb session set --state <상태>` ("세션과 대기 상태") |
 
 `agb`가 설치되어 있지 않거나, 서버 주소가 설정되어 있지 않거나, CLI·스킬을 새 릴리즈로 바꿀 때는 `references/setup.md`를 따른다.
 
@@ -34,7 +35,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 - 프로젝트 키: 작업 중인 저장소 최상위 `.agb.json`의 `project`를 쓴다(`agb init -p <KEY>`로 만든 파일).
   - `.agb.json`이 없으면 CLI가 키를 알 수 없다. 사용자가 알려 준 키를 명령마다 `-p <KEY>`로 준다. 키를 모르면 `agb project list`로 목록을 보여 주고 사용자에게 묻는다. 키를 추측하지 않는다.
   - 키가 정해졌는데 서버에 없으면 `agb project create <KEY> "<이름>"`으로 만든다.
-- 행위자: `agb actors`에 선언된 값 중 자기 도구 이름이다. 예: `claude`, `codex`. 사람의 행위자(`owner`)는 쓰지 않는다.
+- 행위자: `agb actor list`(또는 `agb actors`)에 선언된 활성 값 중 자기 도구 이름이다. 예: `claude`, `codex`, `gemini`. 사람의 행위자(`owner`)는 쓰지 않는다.
 - 세션 ID: 도구가 알려 주는 세션 ID를 쓴다. 모르면 세션을 시작할 때 `<행위자>-<yyyymmdd-HHMM>`을 만들어 세션 끝까지 같은 값을 쓴다.
 - 행위자와 세션 ID는 모든 명령에 붙인다.
   - 셸 환경이 명령 사이에 유지되면 `AGB_ACTOR`, `AGB_SESSION_ID`를 한 번 export한다.
@@ -69,6 +70,15 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 - 다른 행위자의 토큰이나 `--actor`를 쓰지 않는다.
 - 설정 파일의 토큰 값을 읽거나 출력하지 않는다. 토큰이 저장된 행위자는 `agb config show`의 `actor_tokens`로 본다.
 
+### 액터 레지스트리 관리
+
+사전 등록된 활성 행위자만 API 요청과 기기 승인 로그인을 할 수 있다. 목록 조회는 모든 인증 호출자가 할 수 있고, 등록과 활성 상태 변경은 사용자 행위자 권한이 필요하다.
+
+- 활성 목록 조회: `agb actor list` (비활성 포함: `agb actor list --include-inactive`)
+- 새 행위자 등록: `agb actor create <ID> --kind <agent|user>` (영문 소문자·숫자 1~32자)
+- 행위자 활성화·비활성화: `agb actor enable <ID>`, `agb actor disable <ID>` (호출자 본인과 `system`은 비활성화 불가, `409 conflict`/`protected`)
+- 미등록 행위자 요청은 `422 validation_failed`(`actor_not_registered`), 비활성 행위자 요청은 `403 forbidden`(`actor_inactive`)으로 거절된다.
+
 ### 로그인이 필요할 때
 
 다음 중 하나가 나오면 이 행위자의 토큰이 없거나 쓸 수 없다.
@@ -81,7 +91,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
    ```
    agb --actor <자기 ID> login
    ```
-   - `user` 종류 행위자이거나 행위자 ID 형식이 맞지 않으면(영문 소문자·숫자 1~32자 아님) 서버가 422로 거절한다. 이때는 로그인을 되풀이하지 않고 사용자에게 알린다. 아직 서버에 선언되지 않은 유효한 `agent` ID로도 로그인할 수 있으며, 사용자가 승인하면 `agent` 행위자로 자동 등록된다.
+   - `user` 종류 행위자이거나 행위자 ID 형식이 맞지 않거나 사전 등록되지 않은 행위자면 서버가 `422`로 거절한다(`actor_not_registered`). 비활성화된 행위자면 `403`(`actor_inactive`)으로 거절한다. 이때는 로그인을 되풀이하지 않고 사용자에게 `agb actor create <ID> --kind agent` 또는 `agb actor enable <ID>`를 먼저 실행해 달라고 알린다.
 2. 표준 오류의 승인 주소와 승인 코드를 읽어 사용자에게 알린다. 백그라운드로 실행했으면 그 출력에서 읽는다.
    ```
    승인 주소: <서버 주소>/device?code=BDFG-HJKL
@@ -151,9 +161,10 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
    - 분포와 최근 활동까지 보려면 `agb project overview <KEY>`를 쓴다.
    - 같은 세션을 며칠 뒤 다시 쓰거나 컨텍스트가 압축된 뒤에도 이 절차로 현황을 다시 본다. 어느 시점 이후 바뀐 것(사용자의 "리마인드", "지난번 이후 뭐 했지", 다른 기기나 세션의 작업)은 `agb digest --since <시점> [-p <KEY>]`로 본다. 새 이슈, 상태 변경, 결정 요청, 등록된 기록 문서가 프로젝트별로 나온다. 시점 형식은 `agb digest --help`. `activity`를 여러 번 불러 스크립트로 집계하지 않는다.
    - 검토, 결정 필요, 검증 필요를 사용자에게 묻는 방법은 "사용자 차례"를 따른다. 묻는 시점의 기본값은 그 절의 "언제"에 있다.
-4. 이번 작업 대상을 다른 세션이 진행 중인지 확인한다. 3의 진행 중 항목의 `holder`를 본다.
+4. 이번 작업 대상을 다른 세션이 진행 중인지 확인한다. 3의 진행 중 항목의 `holder`와 세션 귀속 요약(`SessionSummary`)을 본다.
+   - 이슈 상세(`agb issue get <ISSUE>`), `doing` 표, 기록·스펙 목록과 상세, 프로젝트·마일스톤 응답은 `created_session`, `updated_session`, `claimed_session`, `last_worked_session`, `completed_session`으로 세션 귀속(`actor`, `session_id`, `host`, `user_id`, `stale`)을 함께 노출한다. `agb session list`와 `agb session get`에서도 세션의 지시 사용자(`user_id`)를 확인할 수 있다.
    - `holder`는 그 이슈를 점유한 세션이다. `actor`, `session_id`, `last_active_at`, `stale`, `source`(`claim` 또는 활동 기록 대체값 `activity`)가 있다.
-   - 점유는 점유 세션의 마지막 호출에서 30분 이내이거나, 대기 상태(`waiting_*`)를 남긴 뒤 24시간 이내인 동안 유효하다. 유효한 점유가 있는 이슈에 다른 에이전트 세션이 점유하거나 상태를 바꾸려 하면 서버가 409(`claimed`)로 거절한다. 다른 세션이 점유했고 `stale`이 `false`이면 그 이슈를 맡지 않는다. 다른 이슈를 고르고, 그 이슈가 꼭 필요하면 사용자에게 알린다.
+   - 점유는 점유 세션의 마지막 호출에서 30분 이내이거나, 대기 상태(`waiting_*`)를 남긴 뒤 24시간 이내인 동안 유효하다. `doing` 상태로 진입하면 현재 세션이 자동으로 점유를 획득하고, 다른 활성 세션이 유효하게 점유 중이면 서버가 `409`(`claimed`)로 거절한다. `done`이나 `review`로 옮기면 열린 점유가 `outcome=done`으로 자동 해제되고 `completed_session`이 기록된다. `backlog`, `cancelled`, `deleted`로 옮기면 열린 점유가 `outcome=abandoned`로 자동 해제된다. 다른 세션이 점유했고 `stale`이 `false`이면 그 이슈를 맡지 않는다. 다른 이슈를 고르고, 그 이슈가 꼭 필요하면 사용자에게 알린다.
    - 이어받거나 이어 갈 진행 중 이슈는 `agb issue get <ISSUE>`로 연다. 표 출력 끝의 "마지막 작업 위치"에 그 이슈를 어느 호스트의 어느 브랜치·워크트리에서 어디까지 했는지가 나온다. 댓글에 작업 위치가 없으면 미해제 점유 세션의 구조화 작업 위치(`location`)와 위치 충돌 경고(`location_conflicts`)를 대신 보여 준다. 다른 호스트에서 남긴 기록이면 커밋하지 않은 변경은 그 호스트에만 있으므로, 원격에 푸시된 작업 브랜치만 이어받고 나머지는 사용자에게 알린다.
    - 같은 저장소·브랜치를 다른 활성(또는 대기 유효) 세션이 동시에 쓰고 있는지 보려면 `agb session list`(또는 `agb session get`)의 `location_conflicts`를 확인한다.
    - 다른 세션의 점유가 만료되어 `stale`이 `true`이면 `agb issue claim <ISSUE>`나 `agb issue update <ISSUE> --status doing`으로 바로 이어받을 수 있다. 이전 점유는 서버가 `expired`로 기록하며, 점유가 만료되어도 이슈 상태는 자동으로 바뀌지 않는다. 점유를 직접 해제할 때는 `agb issue unclaim <ISSUE> [--outcome done|abandoned] [--reason "<사유>"]`, 점유 이력은 `agb issue claims <ISSUE>`로 본다.
@@ -241,7 +252,7 @@ agb milestone list -p <KEY>
    ```
    agb issue update <ISSUE> --status doing
    ```
-   - Expected: 응답의 `status`가 `doing`. 상태 변경에 행위자와 세션 ID가 함께 남는다.
+   - Expected: 응답의 `status`가 `doing`. 상태 변경과 함께 현재 세션의 점유(`claimed_session`)와 최근 작업 세션(`last_worked_session`)이 자동 기록되며, 다른 활성 세션이 점유 중이면 `409`(`claimed`)로 거절된다. `doing` 상태에서 수정이나 댓글을 남기면 `last_worked_session`과 세션 생존 시각이 함께 갱신된다.
    - 저장소에서 작업 브랜치를 만들어 일하면, 브랜치와 워크트리를 만든 뒤 상태를 바꾸면서 작업 위치를 남긴다. `--location`이나 `--repo`를 주면 첫 번째 저장소의 위치로 현재 세션의 작업 위치(`location`)도 함께 갱신하며, 같은 저장소·브랜치를 쓰는 다른 활성(또는 대기 유효) 세션이 있으면 표준 오류에 경고를 출력한다. 마칠 때 CLI가 이 기록의 저장소와 브랜치로 병합 커밋을 찾는다(5절 1).
      ```
      agb issue comment <ISSUE> --status doing --summary "착수" --repo <작업 워크트리> --body "<할 일 한 줄>"
@@ -363,7 +374,7 @@ agb milestone list -p <KEY>
    <결과와 증거>
    EOF
    ```
-   - `issue comment --status <S> [--reason <사유>]`는 상태를 바꾼 뒤 댓글을 단다. 상태 변경과 결과 댓글은 이 한 명령으로 한다.
+   - `issue comment --status <S> [--reason <사유>]`는 상태를 바꾼 뒤 댓글을 단다. 상태 변경과 결과 댓글은 이 한 명령으로 한다. `done`이나 `review`로 옮기면 열린 점유가 `outcome=done`으로 자동 해제되고 `completed_session`에 현재 세션이 기록된다. 작업을 중단해 `backlog`, `cancelled`, `deleted`로 옮기면 열린 점유가 `outcome=abandoned`로 자동 해제된다.
    - 작업 브랜치를 통합 브랜치에 병합한 뒤, 병합한 저장소에서(또는 `--repo <그 저장소>`로) 부른다. `--status done`은 이슈의 작업 위치 댓글에 남은 저장소와 브랜치로 병합 커밋을 찾아 참조(`commit:`)로 붙이고, 병합과 커밋 목록을 댓글 끝에 붙인다. 결과 댓글에 커밋 목록을 다시 쓰지 않는다.
      - "병합 커밋을 찾지 못했습니다" 경고가 나오면 병합 커밋 해시를 결과 댓글에 직접 쓴다.
    - `.agb.json`에서 `auto_sync`를 켠 저장소 안에서 부르면 `agb agenda`처럼 커밋한 기록 문서 중 서버에 없는 것을 올린다("기록 문서").
@@ -588,9 +599,14 @@ PostgreSQL 모드 서버는 위 검색을 한 번의 호출로 묶은 `context`�
   - 대체됨 문서는 `--include-superseded`를 줘야 나오고, 나오면 `대체됨 →` 줄이 최신 문서를 가리킨다.
 - 착수 가능 큐: `agb ready <KEY>`는 선행 이슈가 모두 닫히고 아무도 잡지 않은 이슈를 우선순위 순으로 보인다. 잡은 것까지 보려면 `--include-claimed`.
 - 간선 후보: `agb edge candidates`로 수집 단계가 제안한 연결을 보고, 맞으면 `agb edge confirm <ID>`, 틀리면 `agb edge reject <ID>`. 확정한 간선만 `context`의 이웃과 대체 관계에 반영된다.
-- 스펙·기록 쓰기: `agb spec put <KEY> <slug> --body-file -`는 가변 스펙에 새 개정을 쌓고, `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다. `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
+- 스펙·기록 조회와 쓰기:
+  - `agb spec list <KEY>`, `agb spec get <KEY> <slug>`, `agb spec put <KEY> <slug> --body-file -`로 가변 스펙을 조회하고 새 개정을 쌓는다.
+  - `agb record list <KEY> [--session <세션 ID 또는 행위자/세션>] [--kind <종류>] [--include-archived]`로 불변 기록을 세션 귀속 기준으로 걸러 보고(`agb doc list -p <KEY> --session <세션>`도 지원), `agb record get <KEY> <이름>`으로 단건과 세션 귀속(`created_session`, `updated_session`)을 확인한다.
+  - `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다. `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
 - 에픽·마일스톤: 에픽(`agb epic ...`)으로 큰 작업을 묶는다. 마일스톤은 `planned` → `active`(`agb milestone start <ID>`) → `closed`(`agb milestone close <ID>`)로 진행한다. 배정 조건은 2절 "선택 단계: 마일스톤"을 따른다.
-- MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add` 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
+- MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add`, `agb_record_list` 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
+  - 모든 MCP 도구는 호출마다 `1) 도구 인자 session_id -> 2) MCP 요청 _meta.session_id -> 3) 프로세스 기본 세션(AGB_SESSION_ID 또는 cli-YYYYMMDD)` 3단 우선순위로 `X-Session-Id`를 결정한다.
+  - 명시된 `session_id`가 형식(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)을 통과하지 못하면 서버에 요청을 보내기 전에 MCP 도구 오류로 즉시 거부한다.
 
 ## 메시지 공간
 

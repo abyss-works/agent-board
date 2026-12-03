@@ -271,12 +271,15 @@ func Run(ctx context.Context, opts Options) (*RunResult, error) {
 
 	copied := map[string]int64{}
 
-	// 1. actor
+	// 1. actor (preserve SQLite kind/created_at even for built-in seeded actors)
 	for _, a := range actors {
 		if _, err := tx.Exec(ctx,
-			`INSERT INTO actor (id, kind, created_at)
-			 VALUES ($1, $2, $3)
-			 ON CONFLICT (id) DO NOTHING`,
+			`INSERT INTO actor (id, kind, created_at, updated_at)
+			 VALUES ($1, $2, $3, $3)
+			 ON CONFLICT (id) DO UPDATE
+			 SET kind = EXCLUDED.kind,
+			     created_at = EXCLUDED.created_at,
+			     updated_at = EXCLUDED.updated_at`,
 			a.ID, a.Kind, a.CreatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("insert actor %q: %w", a.ID, err)
@@ -746,6 +749,11 @@ func Run(ctx context.Context, opts Options) (*RunResult, error) {
 	}
 	copied["event"] = int64(len(events))
 
+	// 18b. Run idempotent session attribution backfill matching PG migration 0003.
+	if err := backfillSessionAttributionTx(ctx, tx); err != nil {
+		return nil, err
+	}
+
 	// 19. Enqueue backfill ingest_job rows if enabled (default: true).
 	enqueuedJobs := 0
 	if opts.shouldEnqueueBackfill() {
@@ -826,7 +834,7 @@ func ensureTargetEmptyTx(ctx context.Context, tx pgx.Tx) error {
 		name  string
 		query string
 	}{
-		{"actor(non-system)", `SELECT COUNT(*) FROM actor WHERE id <> 'system'`},
+		{"actor(non-seeded)", `SELECT COUNT(*) FROM actor WHERE id NOT IN ('system', 'claude', 'codex', 'gemini')`},
 		{"token", `SELECT COUNT(*) FROM token`},
 		{"project(non-global)", `SELECT COUNT(*) FROM project WHERE id <> 0`},
 		{"epic", `SELECT COUNT(*) FROM epic`},

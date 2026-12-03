@@ -1,5 +1,17 @@
 import { userActorIds } from '@/lib/actors'
-import type { Actor, Agenda, ErrorDetail, EventListResponse, Issue, Page, Session, VerificationState } from './types'
+import type {
+  Actor,
+  ActorCreate,
+  ActorPatch,
+  Agenda,
+  ErrorDetail,
+  EventListResponse,
+  Issue,
+  Page,
+  RecordSummary,
+  Session,
+  VerificationState,
+} from './types'
 
 export interface ClientConfig {
   /** 인스턴스 기준 경로. 개발은 '/api/local' 같은 프록시 접두어, 운영은 '' (같은 출처). */
@@ -73,17 +85,42 @@ export function isPreconditionFailed(err: unknown): boolean {
   return isApiError(err) && err.status === 412
 }
 
-/** 저장된 행위자를 서버가 거절한 오류: 선언되지 않은 행위자(400)나 토큰과 맞지 않는 행위자(403). */
+/** 저장된 행위자를 서버가 거절한 오류: 미등록(422/400), 비활성(403), 토큰 불일치(403). */
 export function isActorRejected(err: unknown): boolean {
   return (
     isApiError(err) &&
     ((err.status === 400 && err.details.some((d) => d.reason === 'unknown_actor')) ||
-      (err.status === 403 && err.details.some((d) => d.reason === 'actor_mismatch')))
+      (err.status === 422 && err.details.some((d) => d.reason === 'actor_not_registered')) ||
+      (err.status === 403 && err.details.some((d) => d.reason === 'actor_mismatch' || d.reason === 'actor_inactive')))
   )
 }
 
 export function isNotFound(err: unknown): boolean {
   return isApiError(err) && err.status === 404
+}
+
+export function isForbidden(err: unknown): boolean {
+  return isApiError(err) && err.status === 403
+}
+
+export function isValidationFailed(err: unknown): boolean {
+  return isApiError(err) && err.status === 422
+}
+
+export function isDuplicateKey(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.details.some((d) => d.reason === 'duplicate_key')
+}
+
+export function isActorProtected(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.details.some((d) => d.reason === 'protected')
+}
+
+export function isActorNotRegistered(err: unknown): boolean {
+  return isApiError(err) && err.status === 422 && err.details.some((d) => d.reason === 'actor_not_registered')
+}
+
+export function isActorInactive(err: unknown): boolean {
+  return isApiError(err) && err.status === 403 && err.details.some((d) => d.reason === 'actor_inactive')
 }
 
 /** 이미 승인되거나 거부된 기기 승인 요청을 바꾸려 한 오류(409 conflict, `details[].reason`이 not_pending). */
@@ -165,6 +202,18 @@ export function headersFor(config: ClientConfig): Record<string, string> {
   return headers
 }
 
+export interface ActorListParams {
+  include_inactive?: boolean
+}
+
+export interface RecordListParams {
+  kind?: readonly string[] | string
+  session?: string
+  include_archived?: boolean
+  limit?: number
+  offset?: number
+}
+
 export interface SessionListParams {
   project?: string
   actor?: string
@@ -236,6 +285,39 @@ export class ApiClient {
 
   unverifyIssue(key: string, version?: number): Promise<Issue> {
     return this.delete<Issue>(`/issues/${key}/verify`, version !== undefined ? { ifMatch: version } : {})
+  }
+
+  listActors(params?: ActorListParams, signal?: AbortSignal): Promise<{ items: Actor[] }> {
+    return this.get<{ items: Actor[] }>(
+      '/actors',
+      params?.include_inactive !== undefined ? { include_inactive: params.include_inactive } : undefined,
+      signal,
+    )
+  }
+
+  createActor(body: ActorCreate): Promise<Actor> {
+    return this.post<Actor>('/actors', body)
+  }
+
+  patchActor(id: string, body: ActorPatch): Promise<Actor> {
+    return this.patch<Actor>(`/actors/${encodeURIComponent(id)}`, body)
+  }
+
+  listRecords(project: string, params?: RecordListParams, signal?: AbortSignal): Promise<Page<RecordSummary>> {
+    const kind = Array.isArray(params?.kind) ? params.kind.join(',') : params?.kind
+    return this.get<Page<RecordSummary>>(
+      `/projects/${encodeURIComponent(project)}/records`,
+      params
+        ? {
+            kind,
+            session: params.session?.trim() || undefined,
+            include_archived: params.include_archived,
+            limit: params.limit,
+            offset: params.offset,
+          }
+        : undefined,
+      signal,
+    )
   }
 
   listSessions(params?: SessionListParams, signal?: AbortSignal): Promise<Page<Session>> {

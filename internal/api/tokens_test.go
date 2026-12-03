@@ -138,7 +138,7 @@ func TestSharedTokenIsForUserActorsOnly(t *testing.T) {
 	if rec := e.do(t, "GET", "/v1/nope", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}); rec.Code != 403 {
 		t.Errorf("unknown path with a mismatching actor: %d, want 403 before 404", rec.Code)
 	}
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "gemini"}), 400, "bad_request", "unknown_actor")
+	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "gemini"}), 422, "validation_failed", model.ReasonActorNotRegistered)
 	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude", "X-Session-Id": "-"}), 400, "bad_request", "missing_header")
 }
 
@@ -176,7 +176,7 @@ func TestActorTokenIsBoundToItsActor(t *testing.T) {
 	missing := withToken(claude.Secret, "codex")
 	missing["X-Session-Id"] = "-"
 	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", missing), 400, "bad_request", "missing_header")
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(claude.Secret, "gemini")), 400, "bad_request", "unknown_actor")
+	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(claude.Secret, "gemini")), 422, "validation_failed", model.ReasonActorNotRegistered)
 	if rec := e.do(t, "GET", "/v1/nope", "", withToken(claude.Secret, "claude")); rec.Code != 404 {
 		t.Errorf("unknown path with the right actor: %d", rec.Code)
 	}
@@ -894,7 +894,7 @@ func TestReplacedTokenKeepsTheSessionAndDeviceOfTheApproval(t *testing.T) {
 	t.Error("the first token was not revoked")
 }
 
-func TestDynamicAgentRegistration(t *testing.T) {
+func TestDeviceAuthorizationRequiresPreregisteredActor(t *testing.T) {
 	clock := newFakeClock()
 	e := newEnvWith(t, loginActors, func(o *Options) { o.Now = clock.Now })
 	e.st.SetClock(clock.Now)
@@ -912,112 +912,91 @@ func TestDynamicAgentRegistration(t *testing.T) {
 		t.Fatalf("existing agent denied new_actor = true, want false")
 	}
 
-	// Undeclared valid agent starts login and shows new_actor: true while pending.
-	denied := e.startLogin(t, "devin", "desk-denied")
-	var deniedView model.DeviceAuthorization
-	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+denied.UserCode, "", owner), &deniedView)
-	if !deniedView.NewActor || deniedView.Actor != "devin" || deniedView.Status != model.DevicePending {
-		t.Fatalf("undeclared pending = %+v", deniedView)
-	}
-	// Denying must NOT register the actor.
-	decodeJSON(t, e.decide(t, denied.UserCode, "denied", "owner"), &deniedView)
-	if deniedView.Status != model.DeviceDenied || deniedView.NewActor {
-		t.Fatalf("undeclared denied = %+v, want denied with new_actor=false", deniedView)
-	}
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"X-Actor": "devin"}), 400, "bad_request", "unknown_actor")
+	// Unregistered agent is rejected on device authorization and never auto-registered.
+	wantErr(t, e.anon(t, "POST", "/v1/device-authorizations", `{"actor":"newbot","client_host":"desk-1"}`),
+		422, "validation_failed", model.ReasonActorNotRegistered)
+	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"X-Actor": "newbot"}),
+		422, "validation_failed", model.ReasonActorNotRegistered)
 
-	// Expired undeclared request must NOT register the actor.
-	expired := e.startLogin(t, "windsurf", "desk-exp")
-	clock.Advance(model.DeviceExpiresIn * time.Second)
-	wantErr(t, e.decide(t, expired.UserCode, "approved", "owner"), 404, "not_found", "")
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"X-Actor": "windsurf"}), 400, "bad_request", "unknown_actor")
-
-	// Approving undeclared agent registers it and returns new_actor: true.
-	g := e.startLogin(t, "devin", "desk-1")
+	// Registering the agent via POST /v1/actors allows device authorization immediately.
+	if rec := e.do(t, "POST", "/v1/actors", `{"id":"newbot","kind":"agent"}`, owner); rec.Code != 201 {
+		t.Fatalf("register newbot: %d %s", rec.Code, rec.Body.String())
+	}
+	g := e.startLogin(t, "newbot", "desk-1")
+	var pendingView model.DeviceAuthorization
+	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", owner), &pendingView)
+	if pendingView.NewActor || pendingView.Actor != "newbot" || pendingView.Status != model.DevicePending {
+		t.Fatalf("preregistered pending = %+v, want pending with new_actor=false", pendingView)
+	}
 	var approved model.DeviceAuthorization
 	rec := e.decide(t, g.UserCode, "approved", "owner")
 	if rec.Code != 200 {
-		t.Fatalf("approve devin: %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("approve newbot: %d %s", rec.Code, rec.Body.String())
 	}
 	decodeJSON(t, rec, &approved)
-	if !approved.NewActor || approved.Status != model.DeviceApproved {
-		t.Fatalf("approved = %+v, want status=approved, new_actor=true", approved)
-	}
-	// GET after approval before token exchange keeps new_actor=true.
-	var afterApprove model.DeviceAuthorization
-	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", owner), &afterApprove)
-	if !afterApprove.NewActor || afterApprove.Status != model.DeviceApproved {
-		t.Fatalf("GET after approval = %+v, want new_actor=true", afterApprove)
+	if approved.NewActor || approved.Status != model.DeviceApproved {
+		t.Fatalf("approved = %+v, want status=approved, new_actor=false", approved)
 	}
 
-	// Token exchange works, and the newly registered actor can use APIs immediately.
+	// Token exchange works, and the registered actor can use APIs immediately.
 	exRec := e.exchange(t, g.DeviceCode)
 	if exRec.Code != 201 {
-		t.Fatalf("exchange devin: %d %s", exRec.Code, exRec.Body.String())
+		t.Fatalf("exchange newbot: %d %s", exRec.Code, exRec.Body.String())
 	}
 	var tok model.IssuedToken
 	decodeJSON(t, exRec, &tok)
-	if tok.Actor != "devin" {
-		t.Fatalf("tok.Actor = %q, want devin", tok.Actor)
+	if tok.Actor != "newbot" {
+		t.Fatalf("tok.Actor = %q, want newbot", tok.Actor)
 	}
 
 	// Listed in GET /v1/actors and authenticated for GET /v1/actors/me.
 	var actorList struct {
 		Items []model.Actor `json:"items"`
 	}
-	decodeJSON(t, e.do(t, "GET", "/v1/actors", "", withToken(tok.Secret, "devin")), &actorList)
-	foundDevin := false
+	decodeJSON(t, e.do(t, "GET", "/v1/actors", "", withToken(tok.Secret, "newbot")), &actorList)
+	foundBot := false
 	for _, a := range actorList.Items {
-		if a.ID == "devin" && a.Kind == model.ActorAgent {
-			foundDevin = true
+		if a.ID == "newbot" && a.Kind == model.ActorAgent && a.Active {
+			foundBot = true
 		}
 	}
-	if !foundDevin {
-		t.Fatalf("devin missing from /v1/actors: %+v", actorList.Items)
+	if !foundBot {
+		t.Fatalf("newbot missing from /v1/actors: %+v", actorList.Items)
 	}
 	var me model.Actor
-	decodeJSON(t, e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "devin")), &me)
-	if me.ID != "devin" || me.Kind != model.ActorAgent {
+	decodeJSON(t, e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "newbot")), &me)
+	if me.ID != "newbot" || me.Kind != model.ActorAgent {
 		t.Fatalf("me = %+v", me)
 	}
 
-	// New actor can create, read, and update issues immediately.
+	// Registered actor can create, read, and update issues immediately.
 	if rec := e.createProject(t, "APP", "app"); rec.Code != 201 {
 		t.Fatalf("createProject: %d %s", rec.Code, rec.Body.String())
 	}
-	createdRec := e.postIssue(t, `{"project":"APP","title":"동적 에이전트 이슈"}`, withToken(tok.Secret, "devin"))
+	createdRec := e.postIssue(t, `{"project":"APP","title":"사전 등록 에이전트 이슈"}`, withToken(tok.Secret, "newbot"))
 	if createdRec.Code != 201 {
-		t.Fatalf("create issue as devin: %d %s", createdRec.Code, createdRec.Body.String())
+		t.Fatalf("create issue as newbot: %d %s", createdRec.Code, createdRec.Body.String())
 	}
 	var issue model.Issue
 	decodeJSON(t, createdRec, &issue)
-	if issue.CreatedBy != "devin" {
-		t.Fatalf("issue.CreatedBy = %q, want devin", issue.CreatedBy)
+	if issue.CreatedBy != "newbot" {
+		t.Fatalf("issue.CreatedBy = %q, want newbot", issue.CreatedBy)
 	}
-	if rec := e.do(t, "GET", "/v1/issues/"+issue.Key, "", withToken(tok.Secret, "devin")); rec.Code != 200 {
-		t.Fatalf("get issue as devin: %d %s", rec.Code, rec.Body.String())
+	if rec := e.do(t, "GET", "/v1/issues/"+issue.Key, "", withToken(tok.Secret, "newbot")); rec.Code != 200 {
+		t.Fatalf("get issue as newbot: %d %s", rec.Code, rec.Body.String())
 	}
-	patchHdr := withToken(tok.Secret, "devin")
+	patchHdr := withToken(tok.Secret, "newbot")
 	patchHdr["If-Match"] = fmt.Sprintf(`"%d"`, issue.Version)
 	if rec := e.do(t, "PATCH", "/v1/issues/"+issue.Key, `{"status":"doing"}`, patchHdr); rec.Code != 200 {
-		t.Fatalf("patch issue as devin: %d %s", rec.Code, rec.Body.String())
-	}
-
-	// Second login for the same newly-registered actor has new_actor: false.
-	g2 := e.startLogin(t, "devin", "desk-2")
-	var secondView model.DeviceAuthorization
-	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+g2.UserCode, "", owner), &secondView)
-	if secondView.NewActor {
-		t.Fatalf("second login pending new_actor = true, want false")
-	}
-	decodeJSON(t, e.decide(t, g2.UserCode, "approved", "owner"), &secondView)
-	if secondView.NewActor {
-		t.Fatalf("second login approved new_actor = true, want false")
+		t.Fatalf("patch issue as newbot: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestConcurrentApproveUndeclaredActor(t *testing.T) {
+func TestConcurrentApproveDeviceAuthorization(t *testing.T) {
 	e := newEnvWith(t, loginActors, nil)
+	if rec := e.do(t, "POST", "/v1/actors", `{"id":"racebot","kind":"agent"}`, map[string]string{"X-Actor": "owner"}); rec.Code != 201 {
+		t.Fatalf("register racebot: %d %s", rec.Code, rec.Body.String())
+	}
 	g := e.startLogin(t, "racebot", "desk-race")
 
 	const workers = 8
@@ -1051,8 +1030,8 @@ func TestConcurrentApproveUndeclaredActor(t *testing.T) {
 		switch c {
 		case 200:
 			okCount++
-			if !newFlags[i] {
-				t.Errorf("winning approval %d had new_actor=false, want true", i)
+			if newFlags[i] {
+				t.Errorf("winning approval %d had new_actor=true, want false", i)
 			}
 		case 409:
 			conflictCount++

@@ -32,9 +32,9 @@ function syncStreamPolling(client: QueryClient): void {
  * 구독자가 없는 캐시만 버려, 행위자 확인 화면이 이미 받고 있는 요청은 남긴다. 캐시를 먼저 버리는 것은 `onActorCleared`에서 화면이 바뀌므로, 그때는 오래된 목록이 이미 없어야 하기 때문이다.
  */
 export function createQueryClient({ storage, onUnauthorized, onActorCleared }: Handlers): QueryClient {
-  const onError = (err: unknown) => {
+  const handleError = (err: unknown, ignoreActorRejected = false) => {
     if (isUnauthorized(err)) onUnauthorized()
-    else if (isActorRejected(err)) {
+    else if (!ignoreActorRejected && isActorRejected(err)) {
       client.removeQueries({ queryKey: LOGIN_ACTORS_KEY, type: 'inactive' })
       storage.clearActor()
       onActorCleared()
@@ -51,8 +51,12 @@ export function createQueryClient({ storage, onUnauthorized, onActorCleared }: H
       },
       mutations: { retry: false },
     },
-    queryCache: new QueryCache({ onSuccess: () => connection.markOk(), onError }),
-    mutationCache: new MutationCache({ onSuccess: () => connection.markOk(), onError }),
+    queryCache: new QueryCache({ onSuccess: () => connection.markOk(), onError: (err) => handleError(err) }),
+    mutationCache: new MutationCache({
+      onSuccess: () => connection.markOk(),
+      onError: (err, _variables, _context, mutation) =>
+        handleError(err, Boolean(mutation.options.meta?.ignoreActorRejected)),
+    }),
   })
 
   let prevStream = connection.getSnapshot().stream

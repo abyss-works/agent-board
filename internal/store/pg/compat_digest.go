@@ -170,7 +170,7 @@ func (s *Store) CompatListResourceActivity(ctx context.Context, project string, 
 		return nil, 0, err
 	}
 	args = append(args, limit, offset)
-	rows, err := s.pool.Query(ctx, `SELECT id, resource, resource_id, kind, actor_id, session_id, client_host, at, changes
+	rows, err := s.pool.Query(ctx, `SELECT id, resource, resource_id, kind, actor_id, session_id, client_host, user_id, at, changes
 		FROM resource_activity`+cond+fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
 	if err != nil {
 		return nil, 0, err
@@ -181,7 +181,7 @@ func (s *Store) CompatListResourceActivity(ctx context.Context, project string, 
 		a := model.ResourceActivity{Project: model.NormalizeProjectKey(project)}
 		var at time.Time
 		var changes []byte
-		if err := rows.Scan(&a.ID, &a.Resource, &a.ResourceID, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &at, &changes); err != nil {
+		if err := rows.Scan(&a.ID, &a.Resource, &a.ResourceID, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &a.UserID, &at, &changes); err != nil {
 			return nil, 0, err
 		}
 		a.At = model.NewTime(at)

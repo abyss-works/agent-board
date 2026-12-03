@@ -1,4 +1,4 @@
-import type { Activity, DecisionItem, IssueSummary, Session } from './types'
+import type { Activity, Actor, DecisionItem, IssueSummary, RecordSummary, Session, SessionSummary } from './types'
 
 /** 시험용 요약 이슈. 바꿀 필드만 넘긴다. */
 export function issueSummary(partial: Partial<IssueSummary> = {}): IssueSummary {
@@ -85,6 +85,57 @@ export function activityFixture(partial: Partial<Activity> = {}): Activity {
     summary: null,
     comment_kind: null,
     body: '작업 진행 상황을 남깁니다.',
+    ...partial,
+  }
+}
+
+/** 시험용 세션 요약. 바꿀 필드만 넘긴다. */
+export function sessionSummaryFixture(partial: Partial<SessionSummary> = {}): SessionSummary {
+  return {
+    id: 1,
+    actor: 'claude',
+    session_id: 'sess-1',
+    host: 'workstation',
+    user_id: 'alice',
+    role: 'main',
+    stale: false,
+    ...partial,
+  }
+}
+
+/** 시험용 행위자. 바꿀 필드만 넘긴다. */
+export function actorFixture(partial: Partial<Actor> = {}): Actor {
+  return {
+    id: 'claude',
+    kind: 'agent',
+    active: true,
+    updated_at: '2026-12-03T10:00:00.000Z',
+    updated_by: 'alice',
+    ...partial,
+  }
+}
+
+/** 시험용 기록 요약. 바꿀 필드만 넘긴다. */
+export function recordSummaryFixture(partial: Partial<RecordSummary> = {}): RecordSummary {
+  return {
+    id: 1,
+    project: 'DEMO',
+    name: '2026-12-03-1000-decision-sample.md',
+    kind: 'decision',
+    recorded_at: '2026-12-03T10:00:00.000Z',
+    title: '샘플 결정 문서',
+    tags: ['design'],
+    archived: false,
+    imported: false,
+    source_path: null,
+    sha256: '0123456789abcdef0123456789abcdef',
+    size_bytes: 256,
+    created_at: '2026-12-03T10:00:00.000Z',
+    created_by: 'claude',
+    updated_at: '2026-12-03T10:00:00.000Z',
+    updated_by: 'claude',
+    created_session: sessionSummaryFixture(),
+    updated_session: sessionSummaryFixture(),
     ...partial,
   }
 }

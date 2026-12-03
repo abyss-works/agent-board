@@ -118,6 +118,8 @@ type Document struct {
 	CreatedBy      string          `json:"created_by"`
 	UpdatedAt      Time            `json:"updated_at"`
 	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary `json:"updated_session,omitempty"`
 	Snippet        *string         `json:"snippet,omitempty"`
 }
 
@@ -137,6 +139,7 @@ type DocumentActivity struct {
 	Actor      string            `json:"actor"`
 	SessionID  string            `json:"session_id"`
 	ClientHost string            `json:"client_host"`
+	UserID     *string           `json:"user_id,omitempty"`
 	At         Time              `json:"at"`
 	Changes    map[string]Change `json:"changes"`
 }

@@ -8,6 +8,7 @@ import { IssueLink } from '@/components/issue/issue-link'
 import { LabelChip } from '@/components/issue/meta'
 import { PageHeader } from '@/components/layout/page-header'
 import { Markdown } from '@/components/markdown'
+import { SessionBadge } from '@/components/session/session-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { frontMatterIssueKeys, splitFrontMatter } from '@/lib/documents'
@@ -58,6 +59,16 @@ function Meta({ doc, issueKeys }: { doc: RecordDocument; issueKeys: string[] }) 
       <Field label="등록">
         {doc.created_by} · {formatKst(doc.created_at)} KST
       </Field>
+      {doc.created_session ? (
+        <Field label="생성 세션">
+          <SessionBadge session={doc.created_session} layout="stacked" link />
+        </Field>
+      ) : null}
+      {doc.updated_session && doc.updated_session.id !== doc.created_session?.id ? (
+        <Field label="수정 세션">
+          <SessionBadge session={doc.updated_session} layout="stacked" link />
+        </Field>
+      ) : null}
       <Field label="SHA-256">
         <span className="font-mono" title={doc.sha256}>
           {doc.sha256.slice(0, 12)}

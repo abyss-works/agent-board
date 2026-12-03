@@ -276,7 +276,10 @@ func TestActorTokenBinding(t *testing.T) {
 		h.Set("Authorization", "Bearer "+claudeToken)
 		h.Del("X-Session-Id")
 		wantError(t, send(t, "GET", "/v1/actors/me", nil, h), 400, "bad_request")
-		wantError(t, as("nobody").do(t, "GET", "/v1/actors/me", nil, withSecret(claudeToken)), 400, "bad_request")
+		e := wantError(t, as("nobody").do(t, "GET", "/v1/actors/me", nil, withSecret(claudeToken)), 422, "validation_failed")
+		if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
+			t.Errorf("unregistered actor details = %+v", e.Error.Details)
+		}
 		wantError(t, as("claude").do(t, "GET", "/v1/no-such-path", nil), 404, "not_found")
 	})
 	t.Run("an unknown token is unauthorized", func(t *testing.T) {
@@ -550,54 +553,100 @@ func TestLoginLeavesNoActivity(t *testing.T) {
 }
 
 func TestDynamicAgentRegistration(t *testing.T) {
-	newAgent := "dyna" + strings.ToLower(runID)
-	host := loginHost("dynamic")
+	newAgent := "bote2e" + strings.ToLower(runID)
+	host := loginHost("registry")
 
-	g := startLogin(t, newAgent, host)
-	pending := decodeAs[deviceAuth](t, owner.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, nil), 200)
-	if !pending.NewActor || pending.Actor != newAgent || pending.Status != "pending" {
-		t.Fatalf("pending = %+v, want new_actor=true", pending)
-	}
-
-	approved := decodeAs[deviceAuth](t, decide(t, g.UserCode, "approved"), 200)
-	if !approved.NewActor || approved.Status != "approved" {
-		t.Fatalf("approved = %+v, want status=approved, new_actor=true", approved)
-	}
-
-	tok := decodeAs[tokenInfo](t, exchange(t, g.DeviceCode), 201)
-	if tok.Actor != newAgent {
-		t.Fatalf("token actor = %q, want %q", tok.Actor, newAgent)
-	}
-
-	var actorsResp struct {
-		Items []actor `json:"items"`
-	}
-	actorsResp = decodeAs[struct {
-		Items []actor `json:"items"`
-	}](t, as(newAgent).do(t, "GET", "/v1/actors", nil, withSecret(tok.Token)), 200)
-	found := false
-	for _, a := range actorsResp.Items {
-		if a.ID == newAgent && a.Kind == "agent" {
-			found = true
-			break
+	t.Run("unregistered agent cannot start device authorization", func(t *testing.T) {
+		r := anonymous(t, "POST", "/v1/device-authorizations", map[string]any{"actor": newAgent, "client_host": host})
+		e := wantError(t, r, 422, "validation_failed")
+		if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
+			t.Errorf("unregistered device auth details = %+v", e.Error.Details)
 		}
-	}
-	if !found {
-		t.Fatalf("%s missing from GET /v1/actors: %+v", newAgent, actorsResp.Items)
-	}
+	})
 
-	me := decodeAs[actor](t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(tok.Token)), 200)
-	if me.ID != newAgent || me.Kind != "agent" {
-		t.Fatalf("me = %+v", me)
-	}
+	var tok tokenInfo
+	t.Run("owner registers agent and completes device login", func(t *testing.T) {
+		createdActor := decodeAs[actor](t, owner.do(t, "POST", "/v1/actors", map[string]any{"id": newAgent, "kind": "agent"}), 201)
+		if createdActor.ID != newAgent || createdActor.Kind != "agent" || !createdActor.Active {
+			t.Fatalf("created actor = %+v", createdActor)
+		}
 
-	p := decodeAs[project](t, owner.do(t, "POST", "/v1/projects", map[string]any{"key": projectKey("DR"), "name": "동적 에이전트 E2E"}), 201)
-	created := decodeAs[issue](t, as(newAgent).do(t, "POST", "/v1/issues", map[string]any{
-		"project": p.Key,
-		"title":   "동적 등록 에이전트 이슈",
-		"body":    templateBody(t, "feature"),
-	}, withSecret(tok.Token)), 201)
-	if created.CreatedBy != newAgent {
-		t.Fatalf("issue created_by = %q, want %q", created.CreatedBy, newAgent)
-	}
+		g := startLogin(t, newAgent, host)
+		pending := decodeAs[deviceAuth](t, owner.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, nil), 200)
+		if pending.NewActor || pending.Actor != newAgent || pending.Status != "pending" {
+			t.Fatalf("pending = %+v, want status=pending, new_actor=false", pending)
+		}
+
+		approved := decodeAs[deviceAuth](t, decide(t, g.UserCode, "approved"), 200)
+		if approved.NewActor || approved.Status != "approved" {
+			t.Fatalf("approved = %+v, want status=approved, new_actor=false", approved)
+		}
+
+		tok = decodeAs[tokenInfo](t, exchange(t, g.DeviceCode), 201)
+		if tok.Actor != newAgent {
+			t.Fatalf("token actor = %q, want %q", tok.Actor, newAgent)
+		}
+
+		actorsResp := decodeAs[struct {
+			Items []actor `json:"items"`
+		}](t, as(newAgent).do(t, "GET", "/v1/actors", nil, withSecret(tok.Token)), 200)
+		found := false
+		for _, a := range actorsResp.Items {
+			if a.ID == newAgent && a.Kind == "agent" && a.Active {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing from GET /v1/actors: %+v", newAgent, actorsResp.Items)
+		}
+
+		me := decodeAs[actor](t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(tok.Token)), 200)
+		if me.ID != newAgent || me.Kind != "agent" || !me.Active {
+			t.Fatalf("me = %+v", me)
+		}
+
+		p := decodeAs[project](t, owner.do(t, "POST", "/v1/projects", map[string]any{"key": projectKey("DR"), "name": "액터 등록 E2E"}), 201)
+		created := decodeAs[issue](t, as(newAgent).do(t, "POST", "/v1/issues", map[string]any{
+			"project": p.Key,
+			"title":   "등록 에이전트 이슈",
+			"body":    templateBody(t, "feature"),
+		}, withSecret(tok.Token)), 201)
+		if created.CreatedBy != newAgent {
+			t.Fatalf("issue created_by = %q, want %q", created.CreatedBy, newAgent)
+		}
+	})
+
+	t.Run("deactivated agent is blocked on API and device login", func(t *testing.T) {
+		deactivated := decodeAs[actor](t, owner.do(t, "PATCH", "/v1/actors/"+newAgent, map[string]any{"active": false}), 200)
+		if deactivated.ID != newAgent || deactivated.Active {
+			t.Fatalf("deactivated = %+v, want active=false", deactivated)
+		}
+
+		e := wantError(t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(tok.Token)), 403, "forbidden")
+		if !e.hasField("actor") || !e.hasReason("actor_inactive") {
+			t.Errorf("inactive API call details = %+v", e.Error.Details)
+		}
+
+		e = wantError(t, anonymous(t, "POST", "/v1/device-authorizations", map[string]any{"actor": newAgent, "client_host": loginHost("registry2")}), 403, "forbidden")
+		if !e.hasField("actor") || !e.hasReason("actor_inactive") {
+			t.Errorf("inactive device auth details = %+v", e.Error.Details)
+		}
+	})
+
+	t.Run("reactivated agent regains access", func(t *testing.T) {
+		reactivated := decodeAs[actor](t, owner.do(t, "PATCH", "/v1/actors/"+newAgent, map[string]any{"active": true}), 200)
+		if reactivated.ID != newAgent || !reactivated.Active {
+			t.Fatalf("reactivated = %+v, want active=true", reactivated)
+		}
+
+		me := decodeAs[actor](t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(tok.Token)), 200)
+		if me.ID != newAgent || me.Kind != "agent" || !me.Active {
+			t.Fatalf("me after reactivate = %+v", me)
+		}
+
+		g := startLogin(t, newAgent, loginHost("registry3"))
+		expect(t, decide(t, g.UserCode, "denied"), 200)
+		wantError(t, exchange(t, g.DeviceCode), 400, "access_denied")
+	})
 }

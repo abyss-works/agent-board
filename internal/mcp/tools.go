@@ -15,11 +15,18 @@ type tool struct {
 	Name        string
 	Description string
 	Schema      map[string]any
-	Run         func(ctx context.Context, args map[string]any) ([]byte, error)
+	Run         func(ctx context.Context, c *client.Client, args map[string]any) ([]byte, error)
 }
 
 func obj(required []string, props map[string]any) map[string]any {
-	s := map[string]any{"type": "object", "properties": props}
+	outProps := make(map[string]any, len(props)+1)
+	for k, v := range props {
+		outProps[k] = v
+	}
+	if _, exists := outProps["session_id"]; !exists {
+		outProps["session_id"] = prop("string", "Optional session ID for this call (overrides _meta.session_id and process default)")
+	}
+	s := map[string]any{"type": "object", "properties": outProps}
 	if len(required) > 0 {
 		s["required"] = required
 	}
@@ -94,7 +101,7 @@ func body(r *client.Response, err error) ([]byte, error) {
 	return r.Body, nil
 }
 
-func buildTools(c *client.Client) []tool {
+func buildTools() []tool {
 	return []tool{
 		{
 			Name: "agb_context",
@@ -112,7 +119,7 @@ func buildTools(c *client.Client) []tool {
 				"include_archived":   prop("boolean", "Search archived documents too"),
 				"include_superseded": prop("boolean", "Search superseded documents and report their latest replacement"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				if _, err := reqStr(a, "query"); err != nil {
 					return nil, err
 				}
@@ -131,7 +138,7 @@ func buildTools(c *client.Client) []tool {
 				"include_claimed": prop("boolean", "Include issues claimed by another session"),
 				"limit":           prop("integer", "1-100, default 20"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -167,7 +174,7 @@ func buildTools(c *client.Client) []tool {
 				"kind":    prop("string", "supersedes, about, depends_on or related"),
 				"limit":   prop("integer", "1-200, default 50"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := strArg(a, "project")
 				if err != nil {
 					return nil, err
@@ -190,7 +197,7 @@ func buildTools(c *client.Client) []tool {
 				"id":     prop("integer", "Edge id from agb_edge_candidates"),
 				"action": map[string]any{"type": "string", "enum": []string{"confirm", "reject"}},
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				id, err := intArg(a, "id")
 				if err != nil {
 					return nil, err
@@ -222,7 +229,7 @@ func buildTools(c *client.Client) []tool {
 				"change_summary": prop("string", "Revision summary"),
 				"wait":           prop("boolean", "Wait for indexing (up to 15 s)"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -253,7 +260,7 @@ func buildTools(c *client.Client) []tool {
 				"content": prop("string", "UTF-8 markdown body, at most 2 MiB"),
 				"wait":    prop("boolean", "Wait for indexing (up to 15 s)"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -272,6 +279,50 @@ func buildTools(c *client.Client) []tool {
 					return nil, err
 				}
 				return body(c.CreateRecord(ctx, project, passthrough(a, "name", "kind", "title", "tags", "content"), wait))
+			},
+		},
+		{
+			Name:        "agb_record_list",
+			Description: "List immutable record documents of a project, optionally filtered by kind or session (<session_id> or <actor>/<session_id>).",
+			Schema: obj([]string{"project"}, map[string]any{
+				"project":          prop("string", "Project key"),
+				"kind":             prop("string", "Kind filter (comma-separated OR)"),
+				"session":          prop("string", "Session attribution filter (<session_id> or <actor>/<session_id>)"),
+				"include_archived": prop("boolean", "Include archived records"),
+				"limit":            prop("integer", "1-200, default 50"),
+				"offset":           prop("integer", "Pagination offset"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				project, err := reqStr(a, "project")
+				if err != nil {
+					return nil, err
+				}
+				kind, err := strArg(a, "kind")
+				if err != nil {
+					return nil, err
+				}
+				session, err := strArg(a, "session")
+				if err != nil {
+					return nil, err
+				}
+				incArchived, err := boolArg(a, "include_archived")
+				if err != nil {
+					return nil, err
+				}
+				limit, err := intArg(a, "limit")
+				if err != nil {
+					return nil, err
+				}
+				offset, err := intArg(a, "offset")
+				if err != nil {
+					return nil, err
+				}
+				return body(c.ListRecords(ctx, project, client.RecordFilter{
+					Kind:            kind,
+					Session:         session,
+					IncludeArchived: incArchived,
+					Page:            client.Page{Limit: int(limit), Offset: int(offset)},
+				}))
 			},
 		},
 	}

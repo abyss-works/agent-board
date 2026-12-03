@@ -47,6 +47,8 @@ type IssueClaim struct {
 	Issue      string  `json:"issue"`
 	Actor      string  `json:"actor"`
 	SessionID  string  `json:"session_id"`
+	ClientHost *string `json:"client_host,omitempty"`
+	UserID     *string `json:"user_id,omitempty"`
 	ClaimedAt  Time    `json:"claimed_at"`
 	ReleasedAt *Time   `json:"released_at"`
 	Outcome    *string `json:"outcome"`

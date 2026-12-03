@@ -3,7 +3,6 @@
 package api
 
 import (
-	"context"
 	crand "crypto/rand"
 	"io"
 	"io/fs"
@@ -69,6 +68,7 @@ type Options struct {
 
 type handler struct {
 	opts          Options
+	actorWriteMu  sync.Mutex
 	actorsMu      sync.RWMutex
 	actors        map[string]model.Actor
 	actorOrder    []model.Actor
@@ -136,7 +136,21 @@ func New(o Options) http.Handler {
 	} else if h.store != nil {
 		h.store.SetEventHook(h.broker.Notify)
 	}
+	// Normalize startup actors: legacy/SQLite callers pass model.Actor literals
+	// without Active or UpdatedAt populated; treat all as active unless any
+	// startup entry explicitly carries active state or lifecycle metadata
+	// (e.g. from PostgreSQL ListActors).
+	activeAware := false
 	for _, a := range o.Actors {
+		if a.Active || a.UpdatedAt != nil || a.UpdatedBy != nil {
+			activeAware = true
+			break
+		}
+	}
+	for _, a := range o.Actors {
+		if !activeAware {
+			a.Active = true
+		}
 		if _, exists := h.actors[a.ID]; !exists {
 			h.actorOrder = append(h.actorOrder, a)
 		}
@@ -153,8 +167,7 @@ func New(o Options) http.Handler {
 
 	// Routes behind authentication and trace headers.
 	protected := http.NewServeMux()
-	route(protected, "/v1/actors", methods{"GET": h.listActors})
-	route(protected, "/v1/actors/me", methods{"GET": h.me})
+	h.registerActors(protected)
 	route(protected, "/v1/stats", methods{"GET": h.serverStats})
 	if h.pgStore != nil {
 		h.registerPGRoutes(protected)
@@ -279,83 +292,4 @@ func (h *handler) serverStats(w http.ResponseWriter, r *http.Request) {
 		"routes":     h.stats.snapshot(),
 		"streams":    h.stats.streamSnapshot(),
 	})
-}
-
-func (h *handler) actor(id string) (model.Actor, bool) {
-	h.actorsMu.RLock()
-	defer h.actorsMu.RUnlock()
-	a, ok := h.actors[id]
-	return a, ok
-}
-
-func (h *handler) actorList() []model.Actor {
-	h.actorsMu.RLock()
-	defer h.actorsMu.RUnlock()
-	out := make([]model.Actor, len(h.actorOrder))
-	copy(out, h.actorOrder)
-	return out
-}
-
-func (h *handler) actorMap() map[string]model.Actor {
-	h.actorsMu.RLock()
-	defer h.actorsMu.RUnlock()
-	out := make(map[string]model.Actor, len(h.actors))
-	for k, v := range h.actors {
-		out[k] = v
-	}
-	return out
-}
-
-func (h *handler) registerAgentActor(ctx context.Context, id string) (bool, error) {
-	if h.pgStore != nil {
-		created, err := h.pgStore.EnsureAgentActor(ctx, id)
-		if err != nil {
-			return false, err
-		}
-		h.actorsMu.Lock()
-		if _, exists := h.actors[id]; !exists {
-			a := model.Actor{ID: id, Kind: model.ActorAgent}
-			h.actors[id] = a
-			h.actorOrder = append(h.actorOrder, a)
-		}
-		h.actorsMu.Unlock()
-		return created, nil
-	}
-	if h.store != nil {
-		created, err := h.store.EnsureAgentActor(ctx, id)
-		if err != nil {
-			return false, err
-		}
-		h.actorsMu.Lock()
-		if _, exists := h.actors[id]; !exists {
-			a := model.Actor{ID: id, Kind: model.ActorAgent}
-			h.actors[id] = a
-			h.actorOrder = append(h.actorOrder, a)
-		}
-		h.actorsMu.Unlock()
-		return created, nil
-	}
-	h.actorsMu.Lock()
-	defer h.actorsMu.Unlock()
-	if a, exists := h.actors[id]; exists {
-		if a.Kind == model.ActorUser {
-			return false, &model.ValidationError{Fields: []model.FieldError{
-				{Field: "actor", Message: "user 종류 행위자는 기기 승인 로그인을 쓸 수 없습니다."},
-			}}
-		}
-		return false, nil
-	}
-	a := model.Actor{ID: id, Kind: model.ActorAgent}
-	h.actors[id] = a
-	h.actorOrder = append(h.actorOrder, a)
-	return true, nil
-}
-
-func (h *handler) listActors(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, map[string]any{"items": h.actorList()})
-}
-
-func (h *handler) me(w http.ResponseWriter, r *http.Request) {
-	a, _ := h.actor(TraceFrom(r.Context()).Actor)
-	writeJSON(w, 200, a)
 }

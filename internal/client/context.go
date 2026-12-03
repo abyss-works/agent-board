@@ -66,6 +66,30 @@ func waitQuery(wait bool) url.Values {
 	return v
 }
 
+// SpecFilter selects mutable spec documents of a project.
+type SpecFilter struct {
+	Kind            string
+	IncludeArchived bool
+	Page
+}
+
+// Values encodes the filter as query parameters.
+func (f SpecFilter) Values() url.Values {
+	v := url.Values{}
+	set(v, "kind", f.Kind)
+	if f.IncludeArchived {
+		v.Set("include_archived", "true")
+	}
+	f.Page.addTo(v)
+	return v
+}
+
+// ListSpecs lists mutable spec documents of a project.
+func (c *Client) ListSpecs(ctx context.Context, project string, f SpecFilter) (*Response, error) {
+	p := "/v1/projects/" + url.PathEscape(project) + "/specs"
+	return c.Request(ctx, http.MethodGet, withQuery(p, f.Values()), nil, nil)
+}
+
 // UpsertSpec creates or revises a mutable spec document. With wait the call
 // returns after the server has indexed the revision (or timed out waiting).
 func (c *Client) UpsertSpec(ctx context.Context, project, slug string, body map[string]any, wait bool) (*Response, error) {
@@ -76,6 +100,38 @@ func (c *Client) UpsertSpec(ctx context.Context, project, slug string, body map[
 // GetSpec fetches a spec document.
 func (c *Client) GetSpec(ctx context.Context, project, slug string) (*Response, error) {
 	return c.Request(ctx, http.MethodGet, "/v1/projects/"+url.PathEscape(project)+"/specs/"+url.PathEscape(slug), nil, nil)
+}
+
+// RecordFilter selects immutable record documents of a project. Session is a
+// session ID or "<actor>/<session_id>".
+type RecordFilter struct {
+	Kind            string
+	Session         string
+	IncludeArchived bool
+	Page
+}
+
+// Values encodes the filter as query parameters.
+func (f RecordFilter) Values() url.Values {
+	v := url.Values{}
+	set(v, "kind", f.Kind)
+	set(v, "session", f.Session)
+	if f.IncludeArchived {
+		v.Set("include_archived", "true")
+	}
+	f.Page.addTo(v)
+	return v
+}
+
+// ListRecords lists immutable record documents of a project.
+func (c *Client) ListRecords(ctx context.Context, project string, f RecordFilter) (*Response, error) {
+	p := "/v1/projects/" + url.PathEscape(project) + "/records"
+	return c.Request(ctx, http.MethodGet, withQuery(p, f.Values()), nil, nil)
+}
+
+// GetRecord fetches one immutable record document with its content.
+func (c *Client) GetRecord(ctx context.Context, project, name string) (*Response, error) {
+	return c.Request(ctx, http.MethodGet, "/v1/projects/"+url.PathEscape(project)+"/records/"+url.PathEscape(name), nil, nil)
 }
 
 // CreateRecord appends an immutable record document.

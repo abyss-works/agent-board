@@ -81,7 +81,6 @@ func TestTraceHeaders(t *testing.T) {
 		{"actor uppercase", func(h http.Header) { h.Set("X-Actor", "Owner") }, "X-Actor", ""},
 		{"actor with dash", func(h http.Header) { h.Set("X-Actor", "my-agent") }, "X-Actor", ""},
 		{"actor too long", func(h http.Header) { h.Set("X-Actor", strings.Repeat("a", 33)) }, "X-Actor", ""},
-		{"unknown actor", func(h http.Header) { h.Set("X-Actor", "nobody") }, "X-Actor", "unknown_actor"},
 		{"session with space", func(h http.Header) { h.Set("X-Session-Id", "has space") }, "X-Session-Id", ""},
 		{"session starts with dot", func(h http.Header) { h.Set("X-Session-Id", ".abc") }, "X-Session-Id", ""},
 		{"session too long", func(h http.Header) { h.Set("X-Session-Id", long) }, "X-Session-Id", ""},
@@ -104,6 +103,17 @@ func TestTraceHeaders(t *testing.T) {
 			}
 		})
 	}
+	t.Run("unknown actor", func(t *testing.T) {
+		h := owner.headers(false)
+		h.Set("X-Actor", "nobody")
+		e := wantError(t, send(t, "GET", "/v1/actors/me", nil, h), 422, "validation_failed")
+		if !e.hasField("actor") {
+			t.Errorf("details should name actor: %+v", e.Error.Details)
+		}
+		if !e.hasReason("actor_not_registered") {
+			t.Errorf("details should carry reason actor_not_registered: %+v", e.Error.Details)
+		}
+	})
 	t.Run("valid variants accepted", func(t *testing.T) {
 		for _, c := range []caller{
 			{"owner", "A", "a"},

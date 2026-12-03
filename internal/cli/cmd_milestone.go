@@ -139,7 +139,7 @@ func (a *App) renderMilestone(w io.Writer, resp *client.Response) error {
 	if err != nil {
 		return err
 	}
-	fields(w, [][2]string{
+	pairs := [][2]string{
 		{"id", strconv.FormatInt(m.ID, 10)},
 		{"project", m.Project},
 		{"name", m.Name},
@@ -149,7 +149,10 @@ func (a *App) renderMilestone(w io.Writer, resp *client.Response) error {
 		{"closed", formatTimePtr(m.ClosedAt, a.Location)},
 		{"created", formatTime(m.CreatedAt, a.Location) + " (" + m.CreatedBy + ")"},
 		{"updated", formatTime(m.UpdatedAt, a.Location) + " (" + m.UpdatedBy + ")"},
-	})
+	}
+	pairs = appendSessionField(pairs, "created_session", m.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", m.UpdatedSession)
+	fields(w, pairs)
 	if strings.TrimSpace(m.Description) != "" {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, strings.TrimRight(m.Description, "\n"))

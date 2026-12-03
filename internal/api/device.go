@@ -292,6 +292,10 @@ func (h *handler) createDeviceAuthorization(w http.ResponseWriter, r *http.Reque
 		writeError(w, h.storeError(r, err))
 		return
 	}
+	if a, ok := h.actor(actor); ok && !a.Active {
+		writeError(w, errActorInactive)
+		return
+	}
 	d, err := h.devices.create(actor, host)
 	if err != nil {
 		writeError(w, h.deviceError(r, err))
@@ -328,12 +332,7 @@ func (h *handler) getDeviceAuthorization(w http.ResponseWriter, r *http.Request)
 		writeError(w, h.deviceError(r, err))
 		return
 	}
-	v := d.view()
-	if d.status == model.DevicePending {
-		_, exists := h.actor(d.actor)
-		v.NewActor = !exists
-	}
-	writeJSON(w, http.StatusOK, v)
+	writeJSON(w, http.StatusOK, d.view())
 }
 
 func (h *handler) patchDeviceAuthorization(w http.ResponseWriter, r *http.Request) {
@@ -370,17 +369,23 @@ func (h *handler) patchDeviceAuthorization(w http.ResponseWriter, r *http.Reques
 		writeError(w, h.deviceError(r, err))
 		return
 	}
-	created, err := h.registerAgentActor(r.Context(), actor)
-	if err != nil {
+	a, ok := h.actor(actor)
+	if !ok {
 		h.devices.cancelApprove(code)
-		if h.pgStore != nil {
-			writeError(w, h.pgStoreError(r, err))
-		} else {
-			writeError(w, h.storeError(r, err))
-		}
+		writeError(w, errActorNotRegistered)
 		return
 	}
-	d, err := h.devices.finishApprove(code, TraceFrom(r.Context()), created)
+	if !a.Active {
+		h.devices.cancelApprove(code)
+		writeError(w, errActorInactive)
+		return
+	}
+	if a.Kind == model.ActorUser {
+		h.devices.cancelApprove(code)
+		writeError(w, validationFailed([]Detail{{Field: "actor", Message: "user 종류 행위자는 기기 승인 로그인을 쓸 수 없습니다."}}))
+		return
+	}
+	d, err := h.devices.finishApprove(code, TraceFrom(r.Context()), false)
 	if err != nil {
 		writeError(w, h.deviceError(r, err))
 		return

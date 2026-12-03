@@ -256,7 +256,25 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
       return [
         [QUERY_ROOT, 'documents'],
         [QUERY_ROOT, 'document'],
+        [QUERY_ROOT, 'records'],
         [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'record':
+      return [
+        [QUERY_ROOT, 'records'],
+        [QUERY_ROOT, 'documents'],
+        [QUERY_ROOT, 'document'],
+        [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'spec':
+      return [
+        [QUERY_ROOT, 'specs'],
+        [QUERY_ROOT, 'spec'],
+        [QUERY_ROOT, 'spec-revisions'],
         [QUERY_ROOT, 'sessions'],
         [QUERY_ROOT, 'session'],
       ]
