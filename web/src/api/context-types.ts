@@ -1,3 +1,5 @@
+import type { SessionSummary } from './types'
+
 export type GraphNodeKind = 'issue' | 'spec' | 'record' | 'epic'
 export type EdgeKind = 'supersedes' | 'about' | 'depends_on' | 'related'
 
@@ -80,6 +82,8 @@ export interface StageMilestone {
   target_date: string | null
   status: StageStatus | 'deleted'
   progress: { total: number; done: number }
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 export interface Epic {
@@ -88,6 +92,8 @@ export interface Epic {
   title: string
   description: string
   status: 'open' | 'closed' | 'deleted'
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 export interface SpecRevision {
@@ -100,15 +106,31 @@ export interface SpecRevision {
   change_summary: string
   created_at: string
   created_by: string
+  session_id?: string
+  client_host?: string
+  user_id?: string | null
 }
 
 export interface SpecSummary {
+  id?: number
   project: string
   slug: string
   kind: string
   title: string
+  tags?: string[]
   current_revision_no: number
+  sha256?: string
+  size_bytes?: number
   archived: boolean
+  created_at?: string
+  created_by?: string
   updated_at: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
+}
+
+export interface SpecDocument extends SpecSummary {
+  current_revision_id?: number | null
+  content?: string | null
 }

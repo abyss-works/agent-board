@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { describe, expect, it } from 'vitest'
-import { issueSummary } from '@/api/test-fixtures'
+import { issueSummary, sessionSummaryFixture } from '@/api/test-fixtures'
 import { IssueRow } from './issue-row'
 
 function render(decisionNeeded: string | null, compact?: boolean, labels: string[] = []): string {
@@ -83,5 +83,56 @@ describe('IssueRow의 검증 필요 표시', () => {
     const out = html('pending', null, true)
     expect(out).toContain('>검증 필요</span>')
     expect(titleCell(out)).not.toContain('검증 필요')
+  })
+})
+
+describe('IssueRow의 세션 귀속 표시', () => {
+  it('점유 세션이 있으면 제목 칸 밖에 점유 배지와 stale 상태를 표시한다', () => {
+    const out = renderToStaticMarkup(
+      <MemoryRouter>
+        <IssueRow
+          issue={issueSummary({
+            key: 'DEMO-10',
+            project: 'DEMO',
+            claimed_session: sessionSummaryFixture({
+              actor: 'codex',
+              session_id: 'sess-claim-1',
+              host: 'workstation',
+              user_id: 'alice',
+              stale: true,
+            }),
+          })}
+        />
+      </MemoryRouter>,
+    )
+    expect(out).toContain('점유')
+    expect(out).toContain('codex/sess-claim-1')
+    expect(out).toContain('멈춤')
+    expect(out).toContain('호스트 workstation')
+    expect(out).toContain('지시 alice')
+    expect(titleCell(out)).not.toContain('codex/sess-claim-1')
+  })
+
+  it('점유 세션이 없으면 최근 작업·완료·생성 세션 중 우선 순위 세션을 표시한다', () => {
+    const out = renderToStaticMarkup(
+      <MemoryRouter>
+        <IssueRow
+          issue={issueSummary({
+            key: 'DEMO-11',
+            project: 'DEMO',
+            status: 'done',
+            completed_session: sessionSummaryFixture({
+              actor: 'claude',
+              session_id: 'sess-finish',
+              host: 'devbox',
+              user_id: 'alice',
+              stale: false,
+            }),
+          })}
+        />
+      </MemoryRouter>,
+    )
+    expect(out).toContain('완료')
+    expect(out).toContain('claude/sess-finish')
   })
 })

@@ -34,6 +34,16 @@ export const DOCUMENT_STATES: DocumentState[] = ['current', 'superseded', 'archi
 export const SESSION_ROLES: SessionRole[] = ['main', 'subagent', 'runner']
 export const SESSION_STATES: SessionState[] = ['waiting_approval', 'waiting_input', 'waiting_external']
 
+export interface SessionSummary {
+  id: number
+  actor: string
+  session_id: string
+  host: string
+  user_id?: string
+  role?: string
+  stale: boolean
+}
+
 export interface Project {
   key: string
   name: string
@@ -42,6 +52,8 @@ export interface Project {
   updated_at: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 /** 프로젝트의 두 단계 분류. 상위가 없으면 대주제, 있으면 그 아래 주제다. */
@@ -81,6 +93,8 @@ export interface Milestone {
   updated_at: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 /** 목록, 보드, 큐, 현황에 담기는 요약 이슈. 본문이 없다. */
@@ -124,6 +138,13 @@ export interface IssueSummary {
   status_changed_by: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
+  claimed_session?: SessionSummary | null
+  last_worked_session?: SessionSummary | null
+  completed_session?: SessionSummary | null
+  status_changed_session?: SessionSummary | null
+  verified_session?: SessionSummary | null
   /** 열린 이슈가 30일 넘게 활동(수정, 댓글)이 없었다. 서버가 읽을 때 계산한다. */
   dormant: boolean
   /** q 검색일 때만 붙는다. 일치 부분은 [ ]로 감싼다. */
@@ -137,6 +158,21 @@ export interface Issue extends IssueSummary {
 export interface QueueItem extends IssueSummary {
   ready: boolean
   blocked_by: string[]
+}
+
+/** 실행 가능 이슈 큐(GET /v1/projects/{key}/ready) 항목. */
+export interface ReadyIssue {
+  id: number
+  key: string
+  title: string
+  type: IssueType
+  status: IssueStatus
+  priority: Priority
+  epic_key: string | null
+  milestone_id: number | null
+  claimed_by: string | null
+  claimed_session?: SessionSummary | null
+  unblocked_dependencies: number
 }
 
 /** 진행 중인 이슈를 점유한 세션. 마지막 활동은 그 세션이 어느 이슈에든 남긴 기록이다. */
@@ -180,6 +216,7 @@ export interface Activity {
   actor: string
   session_id: string
   client_host: string
+  user_id?: string | null
   at: string
   changes: Record<string, Change> | null
   /** 댓글의 한 줄 요약. 요약 없는 댓글과 댓글이 아닌 기록은 null이다. */
@@ -192,6 +229,20 @@ export interface Activity {
 export interface Actor {
   id: string
   kind: ActorKind
+  active: boolean
+  updated_at?: string | null
+  updated_by?: string | null
+}
+
+/** POST /v1/actors 본문 */
+export interface ActorCreate {
+  id: string
+  kind: ActorKind
+}
+
+/** PATCH /v1/actors/{id} 본문 */
+export interface ActorPatch {
+  active: boolean
 }
 
 /** 행위자와 세션 ID로 특정하는 세션 참조. */
@@ -212,8 +263,10 @@ export interface SessionLocation {
 
 /** 에이전트 세션. last_project, stale, location_conflicts는 서버가 조회할 때 계산하고, children은 단건 조회에만 붙는다. */
 export interface Session {
+  id?: number
   actor: string
   session_id: string
+  user_id?: string | null
   named: boolean
   first_seen_at: string
   last_seen_at: string
@@ -292,8 +345,32 @@ export interface RecordDocument {
   created_by: string
   updated_at: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
   /** q 검색일 때만 붙는다. 일치 부분은 [ ]로 감싼다. */
   snippet?: string
+}
+
+/** GET /v1/projects/{key}/records 목록 항목. 본문 없이 메타데이터와 세션 귀속 요약을 담는다. */
+export interface RecordSummary {
+  id: number
+  project: string
+  name: string
+  kind: DocumentKind
+  recorded_at: string | null
+  title: string
+  tags: string[]
+  archived: boolean
+  imported: boolean
+  source_path: string | null
+  sha256: string
+  size_bytes: number
+  created_at: string
+  created_by: string
+  updated_at: string
+  updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 export interface Page<T> {

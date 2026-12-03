@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { describe, expect, it } from 'vitest'
-import { issueSummary } from '@/api/test-fixtures'
+import { issueSummary, sessionSummaryFixture } from '@/api/test-fixtures'
 import { IssueCardBody } from './issue-card'
 
 function render(decisionNeeded: string | null): string {
@@ -50,5 +50,30 @@ describe('IssueCardBody의 검증 필요 표시', () => {
     expect(out).toContain('모바일 레이아웃 확인')
     expect(html('none')).not.toContain('검증 필요')
     expect(html('verified')).not.toContain('검증 필요')
+  })
+})
+
+describe('IssueCardBody의 세션 귀속 표시', () => {
+  it('점유 세션과 stale 상태를 카드에 표시한다', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <IssueCardBody
+          issue={issueSummary({
+            key: 'DEMO-20',
+            project: 'DEMO',
+            claimed_session: sessionSummaryFixture({
+              actor: 'claude',
+              session_id: 'sess-card-1',
+              host: 'devbox',
+              user_id: 'alice',
+              stale: false,
+            }),
+          })}
+        />
+      </MemoryRouter>,
+    )
+    expect(html).toContain('점유')
+    expect(html).toContain('claude/sess-card-1')
+    expect(html).toContain('지시 alice')
   })
 })

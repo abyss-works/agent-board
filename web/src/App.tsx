@@ -7,6 +7,7 @@ import { AppShell } from '@/components/layout/app-shell'
 import { backgroundOf } from '@/lib/overlay'
 import { ActivityPage } from '@/pages/activity-page'
 import { ActorPage } from '@/pages/actor-page'
+import { ActorsPage } from '@/pages/actors-page'
 import { BoardPage } from '@/pages/board-page'
 import { ContextPage } from '@/pages/context-page'
 import { DevicePage } from '@/pages/device-page'
@@ -67,6 +68,7 @@ function Root() {
           <Route path="/specs" element={<SpecsPage />} />
           <Route path="/specs/:project/:slug" element={<SpecHistoryPage />} />
           <Route path="/device" element={<DevicePage />} />
+          <Route path="/actors" element={<ActorsPage />} />
           <Route path="/tokens" element={<TokensPage />} />
           <Route path="*" element={<Navigate to="/overview" replace />} />
         </Route>
