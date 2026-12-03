@@ -290,6 +290,8 @@ type RecordWriteResult struct {
 // RecordFilter narrows ListRecords results.
 type RecordFilter struct {
 	Kinds           []string
+	SessionActor    string
+	SessionID       string
 	IncludeArchived bool
 	Limit           int
 	Offset          int
@@ -452,6 +454,7 @@ type UpsertEdgeInput struct {
 	Kind                 model.EdgeKind
 	Confidence           *float64
 	Evidence             *string
+	Trace                *Trace
 }
 
 // CandidateFilter narrows candidate graph edge queries.
@@ -508,16 +511,17 @@ type ReadyFilter struct {
 
 // ReadyIssue is an executable issue returned by the ready queue.
 type ReadyIssue struct {
-	ID                    int64             `json:"id"`
-	Key                   string            `json:"key"`
-	Title                 string            `json:"title"`
-	Type                  model.IssueType   `json:"type"`
-	Status                model.IssueStatus `json:"status"`
-	Priority              model.Priority    `json:"priority"`
-	EpicKey               *string           `json:"epic_key"`
-	MilestoneID           *int64            `json:"milestone_id"`
-	ClaimedBy             *string           `json:"claimed_by"`
-	UnblockedDependencies int               `json:"unblocked_dependencies"`
+	ID                    int64                 `json:"id"`
+	Key                   string                `json:"key"`
+	Title                 string                `json:"title"`
+	Type                  model.IssueType       `json:"type"`
+	Status                model.IssueStatus     `json:"status"`
+	Priority              model.Priority        `json:"priority"`
+	EpicKey               *string               `json:"epic_key"`
+	MilestoneID           *int64                `json:"milestone_id"`
+	ClaimedBy             *string               `json:"claimed_by"`
+	ClaimedSession        *model.SessionSummary `json:"claimed_session,omitempty"`
+	UnblockedDependencies int                   `json:"unblocked_dependencies"`
 }
 
 // GraphStore manages explicit and inferred graph edges and traversals.

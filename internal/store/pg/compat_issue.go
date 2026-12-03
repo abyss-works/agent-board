@@ -217,7 +217,7 @@ func (s *Store) CompatListIssues(ctx context.Context, f CompatIssueFilter) (Comp
 	if err != nil {
 		return res, err
 	}
-	var details []IssueDetail
+	var scanned []issueRow
 	var last []time.Time
 	var deps []int
 	for rows.Next() {
@@ -228,7 +228,7 @@ func (s *Store) CompatListIssues(ctx context.Context, f CompatIssueFilter) (Comp
 			rows.Close()
 			return res, err
 		}
-		details = append(details, r.detail)
+		scanned = append(scanned, r)
 		last = append(last, la)
 		deps = append(deps, od)
 	}
@@ -236,22 +236,28 @@ func (s *Store) CompatListIssues(ctx context.Context, f CompatIssueFilter) (Comp
 	if err := rows.Err(); err != nil {
 		return res, err
 	}
-	ptrs := make([]*IssueDetail, len(details))
-	for i := range details {
-		ptrs[i] = &details[i]
+	ptrs := make([]*IssueDetail, len(scanned))
+	rowPtrs := make([]*issueRow, len(scanned))
+	for i := range scanned {
+		ptrs[i] = &scanned[i].detail
+		rowPtrs[i] = &scanned[i]
 	}
 	if err := hydrateIssueCollections(ctx, s.pool, ptrs); err != nil {
 		return res, err
 	}
-	now := model.NewTime(s.now())
-	res.Items = make([]model.IssueSummary, len(details))
+	nowTime := s.now()
+	if err := hydrateIssueSessions(ctx, s.pool, rowPtrs, nowTime); err != nil {
+		return res, err
+	}
+	now := model.NewTime(nowTime)
+	res.Items = make([]model.IssueSummary, len(scanned))
 	res.OpenDeps = deps
 	terms := searchTerms(f.Query)
-	for i := range details {
-		details[i].Dormant = model.IsDormant(details[i].Status, model.NewTime(last[i]), now)
-		res.Items[i] = details[i].Issue.Summary()
+	for i := range scanned {
+		scanned[i].detail.Dormant = model.IsDormant(scanned[i].detail.Status, model.NewTime(last[i]), now)
+		res.Items[i] = scanned[i].detail.Issue.Summary()
 		if len(terms) > 0 {
-			sn := Snippet(details[i].Title+" "+details[i].Body, terms)
+			sn := Snippet(scanned[i].detail.Title+" "+scanned[i].detail.Body, terms)
 			res.Items[i].Snippet = &sn
 		}
 	}

@@ -10,35 +10,70 @@ import (
 	"github.com/wsk0715/agent-board/internal/model"
 )
 
-const projectCols = `id, key, name, scope_kind, status, created_at, updated_at, created_by, updated_by`
+const projectCols = `id, key, name, scope_kind, status, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id`
 
-func scanProject(row pgx.Row) (model.Project, error) {
-	var p model.Project
+type projectRow struct {
+	project          model.Project
+	createdSessionID *int64
+	updatedSessionID *int64
+}
+
+func scanProjectRow(row pgx.Row) (projectRow, error) {
+	var r projectRow
 	var scopeKind, status string
 	var createdAt, updatedAt time.Time
 	if err := row.Scan(
-		&p.ID, &p.Key, &p.Name, &scopeKind, &status,
-		&createdAt, &updatedAt, &p.CreatedBy, &p.UpdatedBy,
+		&r.project.ID, &r.project.Key, &r.project.Name, &scopeKind, &status,
+		&createdAt, &updatedAt, &r.project.CreatedBy, &r.project.UpdatedBy,
+		&r.createdSessionID, &r.updatedSessionID,
 	); err != nil {
-		return model.Project{}, err
+		return projectRow{}, err
 	}
-	p.ScopeKind = model.ScopeKind(scopeKind)
-	p.Status = model.ProjectStatus(status)
-	p.CreatedAt = model.NewTime(createdAt)
-	p.UpdatedAt = model.NewTime(updatedAt)
-	return p, nil
+	r.project.ScopeKind = model.ScopeKind(scopeKind)
+	r.project.Status = model.ProjectStatus(status)
+	r.project.CreatedAt = model.NewTime(createdAt)
+	r.project.UpdatedAt = model.NewTime(updatedAt)
+	return r, nil
 }
 
-func getProjectTx(ctx context.Context, tx pgx.Tx, key string, forUpdate bool) (model.Project, error) {
+func hydrateProjectSessions(ctx context.Context, q Querier, rows []projectRow, now time.Time) ([]model.Project, error) {
+	ids := make([]int64, 0, len(rows)*2)
+	for i := range rows {
+		ids = appendSessionID(ids, rows[i].createdSessionID)
+		ids = appendSessionID(ids, rows[i].updatedSessionID)
+	}
+	summaries, err := LoadSessionSummaries(ctx, q, ids, now)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.Project, len(rows))
+	for i := range rows {
+		p := rows[i].project
+		p.CreatedSession = CloneSessionSummary(summaries, rows[i].createdSessionID)
+		p.UpdatedSession = CloneSessionSummary(summaries, rows[i].updatedSessionID)
+		items[i] = p
+	}
+	return items, nil
+}
+
+func getProjectRowTx(ctx context.Context, tx pgx.Tx, key string, forUpdate bool) (projectRow, error) {
 	q := `SELECT ` + projectCols + ` FROM project WHERE key = $1`
 	if forUpdate {
 		q += ` FOR UPDATE`
 	}
-	p, err := scanProject(tx.QueryRow(ctx, q, key))
+	r, err := scanProjectRow(tx.QueryRow(ctx, q, key))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return model.Project{}, ErrNotFound
+		return projectRow{}, ErrNotFound
 	}
-	return p, err
+	return r, err
+}
+
+func getProjectTx(ctx context.Context, tx pgx.Tx, key string, forUpdate bool) (model.Project, error) {
+	r, err := getProjectRowTx(ctx, tx, key, forUpdate)
+	if err != nil {
+		return model.Project{}, err
+	}
+	return r.project, nil
 }
 
 // CreateProject creates a new project-scoped project.
@@ -53,11 +88,15 @@ func (s *Store) CreateProject(ctx context.Context, tr Trace, in CreateProjectInp
 	var out model.Project
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
 		now := s.now()
-		p, err := scanProject(tx.QueryRow(ctx,
-			`INSERT INTO project (key, name, scope_kind, status, next_number, created_at, updated_at, created_by, updated_by)
-			 VALUES ($1, $2, 'project', 'active', 1, $3, $3, $4, $4)
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
+		pr, err := scanProjectRow(tx.QueryRow(ctx,
+			`INSERT INTO project (key, name, scope_kind, status, next_number, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id)
+			 VALUES ($1, $2, 'project', 'active', 1, $3, $3, $4, $4, $5, $5)
 			 RETURNING `+projectCols,
-			key, in.Name, now, tr.Actor,
+			key, in.Name, now, tr.Actor, sessionPK,
 		))
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -65,12 +104,13 @@ func (s *Store) CreateProject(ctx context.Context, tr Trace, in CreateProjectInp
 			}
 			return err
 		}
+		p := pr.project
 		changes := map[string]model.Change{
 			"key":    makeChange(nil, p.Key),
 			"name":   makeChange(nil, p.Name),
 			"status": makeChange(nil, p.Status),
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, p.ID, model.ResourceProject, p.ID, model.ResourceCreated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, p.ID, model.ResourceProject, p.ID, model.ResourceCreated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -80,7 +120,11 @@ func (s *Store) CreateProject(ctx context.Context, tr Trace, in CreateProjectInp
 		}); err != nil {
 			return err
 		}
-		out = p
+		hydrated, err := hydrateProjectSessions(ctx, tx, []projectRow{pr}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err
@@ -89,11 +133,18 @@ func (s *Store) CreateProject(ctx context.Context, tr Trace, in CreateProjectInp
 // GetProject returns a project by key (including the GLOBAL scope).
 func (s *Store) GetProject(ctx context.Context, key string) (model.Project, error) {
 	key = model.NormalizeProjectKey(key)
-	p, err := scanProject(s.pool.QueryRow(ctx, `SELECT `+projectCols+` FROM project WHERE key = $1`, key))
+	pr, err := scanProjectRow(s.pool.QueryRow(ctx, `SELECT `+projectCols+` FROM project WHERE key = $1`, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Project{}, ErrNotFound
 	}
-	return p, err
+	if err != nil {
+		return model.Project{}, err
+	}
+	hydrated, err := hydrateProjectSessions(ctx, s.pool, []projectRow{pr}, s.now())
+	if err != nil {
+		return model.Project{}, err
+	}
+	return hydrated[0], nil
 }
 
 // ListProjects returns projects matching statuses (all when empty), ordered by id.
@@ -112,16 +163,20 @@ func (s *Store) ListProjects(ctx context.Context, statuses []model.ProjectStatus
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []model.Project{}
+	var scanned []projectRow
 	for rows.Next() {
-		p, err := scanProject(rows)
+		pr, err := scanProjectRow(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		items = append(items, p)
+		scanned = append(scanned, pr)
 	}
-	return items, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hydrateProjectSessions(ctx, s.pool, scanned, s.now())
 }
 
 // UpdateProject applies a partial update to a project.
@@ -129,10 +184,11 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 	key = model.NormalizeProjectKey(key)
 	var out model.Project
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-		cur, err := getProjectTx(ctx, tx, key, true)
+		curRow, err := getProjectRowTx(ctx, tx, key, true)
 		if err != nil {
 			return err
 		}
+		cur := curRow.project
 		next := cur
 		if patch.Name != nil {
 			next.Name = *patch.Name
@@ -144,7 +200,11 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 			return ErrGlobalProjectProtected
 		}
 		if next.Name == cur.Name && next.Status == cur.Status {
-			out = cur
+			hydrated, err := hydrateProjectSessions(ctx, tx, []projectRow{curRow}, s.now())
+			if err != nil {
+				return err
+			}
+			out = hydrated[0]
 			return nil
 		}
 		var statusErr error
@@ -155,15 +215,20 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 			return err
 		}
 		now := s.now()
-		updated, err := scanProject(tx.QueryRow(ctx,
-			`UPDATE project SET name = $1, status = $2, updated_at = $3, updated_by = $4
-			 WHERE id = $5
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
+		updatedRow, err := scanProjectRow(tx.QueryRow(ctx,
+			`UPDATE project SET name = $1, status = $2, updated_at = $3, updated_by = $4, updated_session_id = $5
+			 WHERE id = $6
 			 RETURNING `+projectCols,
-			next.Name, string(next.Status), now, tr.Actor, cur.ID,
+			next.Name, string(next.Status), now, tr.Actor, sessionPK, cur.ID,
 		))
 		if err != nil {
 			return err
 		}
+		updated := updatedRow.project
 		changes := map[string]model.Change{}
 		if cur.Name != updated.Name {
 			changes["name"] = makeChange(cur.Name, updated.Name)
@@ -171,7 +236,7 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 		if cur.Status != updated.Status {
 			changes["status"] = makeChange(cur.Status, updated.Status)
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, cur.ID, model.ResourceProject, cur.ID, model.ResourceUpdated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, cur.ID, model.ResourceProject, cur.ID, model.ResourceUpdated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -181,7 +246,11 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 		}); err != nil {
 			return err
 		}
-		out = updated
+		hydrated, err := hydrateProjectSessions(ctx, tx, []projectRow{updatedRow}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err

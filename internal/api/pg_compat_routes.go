@@ -269,6 +269,7 @@ func (h *handler) applyDependsOn(r *http.Request, key string, plan *dependsPlan)
 		existing[k] = id
 	}
 	rows.Close()
+	tr := TraceFrom(ctx)
 	want := map[string]bool{}
 	for _, d := range plan.deps {
 		want[d] = true
@@ -280,14 +281,14 @@ func (h *handler) applyDependsOn(r *http.Request, key string, plan *dependsPlan)
 			Source:    pgstore.NodeRef{Type: model.GraphNodeIssue, ID: srcID},
 			Target:    &pgstore.NodeRef{Type: model.GraphNodeIssue, ID: plan.ids[d]},
 			Kind:      model.EdgeKindDependsOn,
+			Trace:     &tr,
 		}); err != nil {
 			return err
 		}
 	}
-	actor := TraceFrom(ctx).Actor
 	for k, id := range existing {
 		if !want[k] {
-			if _, err := h.graphStore.RemoveEdge(ctx, actor, id); err != nil {
+			if _, err := h.graphStore.RemoveEdgeWithTrace(ctx, tr, id); err != nil {
 				return err
 			}
 		}

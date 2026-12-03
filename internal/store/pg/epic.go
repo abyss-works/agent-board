@@ -16,25 +16,52 @@ import (
 
 var epicKeyRE = regexp.MustCompile(`^[A-Z][A-Z0-9-]{1,31}$`)
 
-const epicCols = `e.id, p.key, e.key, e.title, e.description, e.status, e.source_issue_id, e.source_issue_key, e.closed_at, e.created_at, e.updated_at, e.created_by, e.updated_by`
+const epicCols = `e.id, p.key, e.key, e.title, e.description, e.status, e.source_issue_id, e.source_issue_key, e.closed_at, e.created_at, e.updated_at, e.created_by, e.updated_by, e.created_session_id, e.updated_session_id`
 
-func scanEpic(row pgx.Row) (model.Epic, error) {
-	var e model.Epic
+type epicRow struct {
+	epic             model.Epic
+	createdSessionID *int64
+	updatedSessionID *int64
+}
+
+func scanEpicRow(row pgx.Row) (epicRow, error) {
+	var r epicRow
 	var status string
 	var closedAt *time.Time
 	var createdAt, updatedAt time.Time
 	if err := row.Scan(
-		&e.ID, &e.Project, &e.Key, &e.Title, &e.Description, &status,
-		&e.SourceIssueID, &e.SourceIssueKey, &closedAt,
-		&createdAt, &updatedAt, &e.CreatedBy, &e.UpdatedBy,
+		&r.epic.ID, &r.epic.Project, &r.epic.Key, &r.epic.Title, &r.epic.Description, &status,
+		&r.epic.SourceIssueID, &r.epic.SourceIssueKey, &closedAt,
+		&createdAt, &updatedAt, &r.epic.CreatedBy, &r.epic.UpdatedBy,
+		&r.createdSessionID, &r.updatedSessionID,
 	); err != nil {
-		return model.Epic{}, err
+		return epicRow{}, err
 	}
-	e.Status = model.EpicStatus(status)
-	e.ClosedAt = toModelTimePtr(closedAt)
-	e.CreatedAt = model.NewTime(createdAt)
-	e.UpdatedAt = model.NewTime(updatedAt)
-	return e, nil
+	r.epic.Status = model.EpicStatus(status)
+	r.epic.ClosedAt = toModelTimePtr(closedAt)
+	r.epic.CreatedAt = model.NewTime(createdAt)
+	r.epic.UpdatedAt = model.NewTime(updatedAt)
+	return r, nil
+}
+
+func hydrateEpicSessions(ctx context.Context, q Querier, rows []epicRow, now time.Time) ([]model.Epic, error) {
+	ids := make([]int64, 0, len(rows)*2)
+	for i := range rows {
+		ids = appendSessionID(ids, rows[i].createdSessionID)
+		ids = appendSessionID(ids, rows[i].updatedSessionID)
+	}
+	summaries, err := LoadSessionSummaries(ctx, q, ids, now)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.Epic, len(rows))
+	for i := range rows {
+		e := rows[i].epic
+		e.CreatedSession = CloneSessionSummary(summaries, rows[i].createdSessionID)
+		e.UpdatedSession = CloneSessionSummary(summaries, rows[i].updatedSessionID)
+		items[i] = e
+	}
+	return items, nil
 }
 
 // CreateEpic creates an epic under an active project. If Key is omitted, a
@@ -99,12 +126,16 @@ func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in 
 			}
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var id int64
 		err = tx.QueryRow(ctx,
-			`INSERT INTO epic (project_id, key, title, description, status, source_issue_id, source_issue_key, created_at, updated_at, created_by, updated_by)
-			 VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $7, $8, $8)
+			`INSERT INTO epic (project_id, key, title, description, status, source_issue_id, source_issue_key, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id)
+			 VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $7, $8, $8, $9, $9)
 			 RETURNING id`,
-			proj.ID, key, title, in.Description, in.SourceIssueID, in.SourceIssueKey, now, tr.Actor,
+			proj.ID, key, title, in.Description, in.SourceIssueID, in.SourceIssueKey, now, tr.Actor, sessionPK,
 		).Scan(&id)
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -112,18 +143,19 @@ func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in 
 			}
 			return err
 		}
-		e, err := scanEpic(tx.QueryRow(ctx,
+		er, err := scanEpicRow(tx.QueryRow(ctx,
 			`SELECT `+epicCols+` FROM epic e JOIN project p ON p.id = e.project_id WHERE e.id = $1`, id))
 		if err != nil {
 			return err
 		}
+		e := er.epic
 		changes := map[string]model.Change{
 			"key":         makeChange(nil, e.Key),
 			"title":       makeChange(nil, e.Title),
 			"description": makeChange(nil, e.Description),
 			"status":      makeChange(nil, e.Status),
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, proj.ID, model.ResourceEpic, e.ID, model.ResourceCreated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, proj.ID, model.ResourceEpic, e.ID, model.ResourceCreated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -133,7 +165,11 @@ func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in 
 		}); err != nil {
 			return err
 		}
-		out = e
+		hydrated, err := hydrateEpicSessions(ctx, tx, []epicRow{er}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err
@@ -142,12 +178,19 @@ func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in 
 // GetEpic returns an epic by key.
 func (s *Store) GetEpic(ctx context.Context, key string) (model.Epic, error) {
 	key = strings.ToUpper(strings.TrimSpace(key))
-	e, err := scanEpic(s.pool.QueryRow(ctx,
+	er, err := scanEpicRow(s.pool.QueryRow(ctx,
 		`SELECT `+epicCols+` FROM epic e JOIN project p ON p.id = e.project_id WHERE e.key = $1`, key))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Epic{}, ErrNotFound
 	}
-	return e, err
+	if err != nil {
+		return model.Epic{}, err
+	}
+	hydrated, err := hydrateEpicSessions(ctx, s.pool, []epicRow{er}, s.now())
+	if err != nil {
+		return model.Epic{}, err
+	}
+	return hydrated[0], nil
 }
 
 // ListEpics returns epics of a project matching filter and the total count before pagination.
@@ -186,15 +229,21 @@ func (s *Store) ListEpics(ctx context.Context, projectKey string, filter EpicFil
 		return nil, 0, err
 	}
 	defer rows.Close()
-	items := []model.Epic{}
+	var scanned []epicRow
 	for rows.Next() {
-		e, err := scanEpic(rows)
+		er, err := scanEpicRow(rows)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		items = append(items, e)
+		scanned = append(scanned, er)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	items, err := hydrateEpicSessions(ctx, s.pool, scanned, s.now())
+	return items, total, err
 }
 
 // UpdateEpic applies a partial update to an epic.
@@ -208,14 +257,17 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 		var status string
 		var closedAt *time.Time
 		var createdAt, updatedAt time.Time
+		var createdSessID, updatedSessID *int64
 		err := tx.QueryRow(ctx,
 			`SELECT e.id, e.project_id, p.key, p.status, e.key, e.title, e.description, e.status,
-			        e.source_issue_id, e.source_issue_key, e.closed_at, e.created_at, e.updated_at, e.created_by, e.updated_by
+			        e.source_issue_id, e.source_issue_key, e.closed_at, e.created_at, e.updated_at, e.created_by, e.updated_by,
+			        e.created_session_id, e.updated_session_id
 			 FROM epic e JOIN project p ON p.id = e.project_id
 			 WHERE e.key = $1 FOR UPDATE OF e`, key,
 		).Scan(
 			&cur.ID, &projectID, &cur.Project, &projectStatus, &cur.Key, &cur.Title, &cur.Description, &status,
 			&cur.SourceIssueID, &cur.SourceIssueKey, &closedAt, &createdAt, &updatedAt, &cur.CreatedBy, &cur.UpdatedBy,
+			&createdSessID, &updatedSessID,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -239,7 +291,11 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 			next.Status = *patch.Status
 		}
 		if next.Title == cur.Title && next.Description == cur.Description && next.Status == cur.Status {
-			out = cur
+			hydrated, err := hydrateEpicSessions(ctx, tx, []epicRow{{epic: cur, createdSessionID: createdSessID, updatedSessionID: updatedSessID}}, s.now())
+			if err != nil {
+				return err
+			}
+			out = hydrated[0]
 			return nil
 		}
 		if n := utf8.RuneCountInString(next.Title); n < 1 || n > model.MaxTitleRunes {
@@ -252,6 +308,10 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 			return ErrProjectNotActive
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		nextClosed := closedAt
 		switch {
 		case next.Status == model.EpicOpen:
@@ -260,17 +320,18 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 			nextClosed = &now
 		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE epic SET title = $1, description = $2, status = $3, closed_at = $4, updated_at = $5, updated_by = $6
-			 WHERE id = $7`,
-			next.Title, next.Description, string(next.Status), nextClosed, now, tr.Actor, cur.ID,
+			`UPDATE epic SET title = $1, description = $2, status = $3, closed_at = $4, updated_at = $5, updated_by = $6, updated_session_id = $7
+			 WHERE id = $8`,
+			next.Title, next.Description, string(next.Status), nextClosed, now, tr.Actor, sessionPK, cur.ID,
 		); err != nil {
 			return err
 		}
-		updated, err := scanEpic(tx.QueryRow(ctx,
+		updatedRow, err := scanEpicRow(tx.QueryRow(ctx,
 			`SELECT `+epicCols+` FROM epic e JOIN project p ON p.id = e.project_id WHERE e.id = $1`, cur.ID))
 		if err != nil {
 			return err
 		}
+		updated := updatedRow.epic
 		changes := map[string]model.Change{}
 		if cur.Title != updated.Title {
 			changes["title"] = makeChange(cur.Title, updated.Title)
@@ -281,7 +342,7 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 		if cur.Status != updated.Status {
 			changes["status"] = makeChange(cur.Status, updated.Status)
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, projectID, model.ResourceEpic, cur.ID, model.ResourceUpdated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, projectID, model.ResourceEpic, cur.ID, model.ResourceUpdated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -291,7 +352,11 @@ func (s *Store) UpdateEpic(ctx context.Context, tr Trace, key string, patch Epic
 		}); err != nil {
 			return err
 		}
-		out = updated
+		hydrated, err := hydrateEpicSessions(ctx, tx, []epicRow{updatedRow}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err
