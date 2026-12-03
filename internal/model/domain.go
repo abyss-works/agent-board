@@ -116,19 +116,21 @@ func ParseEpicStatus(v string) (EpicStatus, bool) { return parseEnum(v, EpicStat
 
 // Epic groups related issues under a project-level initiative.
 type Epic struct {
-	ID             int64      `json:"id"`
-	Project        string     `json:"project"`
-	Key            string     `json:"key"`
-	Title          string     `json:"title"`
-	Description    string     `json:"description"`
-	Status         EpicStatus `json:"status"`
-	SourceIssueID  *int64     `json:"source_issue_id,omitempty"`
-	SourceIssueKey *string    `json:"source_issue_key,omitempty"`
-	ClosedAt       *Time      `json:"closed_at"`
-	CreatedAt      Time       `json:"created_at"`
-	UpdatedAt      Time       `json:"updated_at"`
-	CreatedBy      string     `json:"created_by"`
-	UpdatedBy      string     `json:"updated_by"`
+	ID             int64           `json:"id"`
+	Project        string          `json:"project"`
+	Key            string          `json:"key"`
+	Title          string          `json:"title"`
+	Description    string          `json:"description"`
+	Status         EpicStatus      `json:"status"`
+	SourceIssueID  *int64          `json:"source_issue_id,omitempty"`
+	SourceIssueKey *string         `json:"source_issue_key,omitempty"`
+	ClosedAt       *Time           `json:"closed_at"`
+	CreatedAt      Time            `json:"created_at"`
+	UpdatedAt      Time            `json:"updated_at"`
+	CreatedBy      string          `json:"created_by"`
+	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // Limits on spec slugs and document names.
@@ -147,98 +149,107 @@ func ValidSpecSlug(s string) bool {
 // SpecDocument is a mutable specification document whose latest body is held
 // in its current revision.
 type SpecDocument struct {
-	ID                int64    `json:"id"`
-	Project           string   `json:"project"`
-	Slug              string   `json:"slug"`
-	Kind              string   `json:"kind"`
-	Title             string   `json:"title"`
-	Tags              []string `json:"tags"`
-	CurrentRevisionID *int64   `json:"current_revision_id,omitempty"`
-	CurrentRevisionNo int      `json:"current_revision_no"`
-	SHA256            string   `json:"sha256"`
-	SizeBytes         int      `json:"size_bytes"`
-	Content           *string  `json:"content,omitempty"`
-	Archived          bool     `json:"archived"`
-	CreatedAt         Time     `json:"created_at"`
-	CreatedBy         string   `json:"created_by"`
-	UpdatedAt         Time     `json:"updated_at"`
-	UpdatedBy         string   `json:"updated_by"`
+	ID                int64           `json:"id"`
+	Project           string          `json:"project"`
+	Slug              string          `json:"slug"`
+	Kind              string          `json:"kind"`
+	Title             string          `json:"title"`
+	Tags              []string        `json:"tags"`
+	CurrentRevisionID *int64          `json:"current_revision_id,omitempty"`
+	CurrentRevisionNo int             `json:"current_revision_no"`
+	SHA256            string          `json:"sha256"`
+	SizeBytes         int             `json:"size_bytes"`
+	Content           *string         `json:"content,omitempty"`
+	Archived          bool            `json:"archived"`
+	CreatedAt         Time            `json:"created_at"`
+	CreatedBy         string          `json:"created_by"`
+	UpdatedAt         Time            `json:"updated_at"`
+	UpdatedBy         string          `json:"updated_by"`
+	CreatedSession    *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession    *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // SpecSummary is a mutable specification without its full content body.
 type SpecSummary struct {
-	ID                int64    `json:"id"`
-	Project           string   `json:"project"`
-	Slug              string   `json:"slug"`
-	Kind              string   `json:"kind"`
-	Title             string   `json:"title"`
-	Tags              []string `json:"tags"`
-	CurrentRevisionNo int      `json:"current_revision_no"`
-	SHA256            string   `json:"sha256"`
-	SizeBytes         int      `json:"size_bytes"`
-	Archived          bool     `json:"archived"`
-	CreatedAt         Time     `json:"created_at"`
-	CreatedBy         string   `json:"created_by"`
-	UpdatedAt         Time     `json:"updated_at"`
-	UpdatedBy         string   `json:"updated_by"`
+	ID                int64           `json:"id"`
+	Project           string          `json:"project"`
+	Slug              string          `json:"slug"`
+	Kind              string          `json:"kind"`
+	Title             string          `json:"title"`
+	Tags              []string        `json:"tags"`
+	CurrentRevisionNo int             `json:"current_revision_no"`
+	SHA256            string          `json:"sha256"`
+	SizeBytes         int             `json:"size_bytes"`
+	Archived          bool            `json:"archived"`
+	CreatedAt         Time            `json:"created_at"`
+	CreatedBy         string          `json:"created_by"`
+	UpdatedAt         Time            `json:"updated_at"`
+	UpdatedBy         string          `json:"updated_by"`
+	CreatedSession    *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession    *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // SpecRevision is one append-only revision of a SpecDocument.
 type SpecRevision struct {
-	ID             int64  `json:"id"`
-	SpecDocumentID int64  `json:"spec_document_id"`
-	RevisionNo     int    `json:"revision_no"`
-	Title          string `json:"title"`
-	Content        string `json:"content"`
-	SHA256         string `json:"sha256"`
-	SizeBytes      int    `json:"size_bytes"`
-	ChangeSummary  string `json:"change_summary"`
-	CreatedAt      Time   `json:"created_at"`
-	CreatedBy      string `json:"created_by"`
-	SessionID      string `json:"session_id"`
-	ClientHost     string `json:"client_host"`
+	ID             int64   `json:"id"`
+	SpecDocumentID int64   `json:"spec_document_id"`
+	RevisionNo     int     `json:"revision_no"`
+	Title          string  `json:"title"`
+	Content        string  `json:"content"`
+	SHA256         string  `json:"sha256"`
+	SizeBytes      int     `json:"size_bytes"`
+	ChangeSummary  string  `json:"change_summary"`
+	CreatedAt      Time    `json:"created_at"`
+	CreatedBy      string  `json:"created_by"`
+	SessionID      string  `json:"session_id"`
+	ClientHost     string  `json:"client_host"`
+	UserID         *string `json:"user_id,omitempty"`
 }
 
 // RecordDocument is an immutable record document with content and sha256 locked
 // after creation; only the archived flag may transition.
 type RecordDocument struct {
-	ID         int64    `json:"id"`
-	Project    string   `json:"project"`
-	Name       string   `json:"name"`
-	Kind       string   `json:"kind"`
-	RecordedAt *Time    `json:"recorded_at"`
-	Title      string   `json:"title"`
-	Tags       []string `json:"tags"`
-	Archived   bool     `json:"archived"`
-	Imported   bool     `json:"imported"`
-	SourcePath *string  `json:"source_path"`
-	SHA256     string   `json:"sha256"`
-	SizeBytes  int      `json:"size_bytes"`
-	Content    *string  `json:"content,omitempty"`
-	CreatedAt  Time     `json:"created_at"`
-	CreatedBy  string   `json:"created_by"`
-	UpdatedAt  Time     `json:"updated_at"`
-	UpdatedBy  string   `json:"updated_by"`
+	ID             int64           `json:"id"`
+	Project        string          `json:"project"`
+	Name           string          `json:"name"`
+	Kind           string          `json:"kind"`
+	RecordedAt     *Time           `json:"recorded_at"`
+	Title          string          `json:"title"`
+	Tags           []string        `json:"tags"`
+	Archived       bool            `json:"archived"`
+	Imported       bool            `json:"imported"`
+	SourcePath     *string         `json:"source_path"`
+	SHA256         string          `json:"sha256"`
+	SizeBytes      int             `json:"size_bytes"`
+	Content        *string         `json:"content,omitempty"`
+	CreatedAt      Time            `json:"created_at"`
+	CreatedBy      string          `json:"created_by"`
+	UpdatedAt      Time            `json:"updated_at"`
+	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // RecordSummary is an immutable record without its full content body.
 type RecordSummary struct {
-	ID         int64    `json:"id"`
-	Project    string   `json:"project"`
-	Name       string   `json:"name"`
-	Kind       string   `json:"kind"`
-	RecordedAt *Time    `json:"recorded_at"`
-	Title      string   `json:"title"`
-	Tags       []string `json:"tags"`
-	Archived   bool     `json:"archived"`
-	Imported   bool     `json:"imported"`
-	SourcePath *string  `json:"source_path"`
-	SHA256     string   `json:"sha256"`
-	SizeBytes  int      `json:"size_bytes"`
-	CreatedAt  Time     `json:"created_at"`
-	CreatedBy  string   `json:"created_by"`
-	UpdatedAt  Time     `json:"updated_at"`
-	UpdatedBy  string   `json:"updated_by"`
+	ID             int64           `json:"id"`
+	Project        string          `json:"project"`
+	Name           string          `json:"name"`
+	Kind           string          `json:"kind"`
+	RecordedAt     *Time           `json:"recorded_at"`
+	Title          string          `json:"title"`
+	Tags           []string        `json:"tags"`
+	Archived       bool            `json:"archived"`
+	Imported       bool            `json:"imported"`
+	SourcePath     *string         `json:"source_path"`
+	SHA256         string          `json:"sha256"`
+	SizeBytes      int             `json:"size_bytes"`
+	CreatedAt      Time            `json:"created_at"`
+	CreatedBy      string          `json:"created_by"`
+	UpdatedAt      Time            `json:"updated_at"`
+	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // IngestSourceType names the domain source tracked by an ingest job.
@@ -352,20 +363,23 @@ func ParseEdgeStatus(v string) (EdgeStatus, bool) { return parseEnum(v, EdgeStat
 
 // Edge represents a persisted directed relationship between domain nodes.
 type Edge struct {
-	ID                   int64          `json:"id"`
-	ProjectID            int64          `json:"project_id,omitempty"`
-	Project              string         `json:"project,omitempty"`
-	SourceType           GraphNodeType  `json:"source_type"`
-	SourceID             int64          `json:"source_id"`
-	TargetType           *GraphNodeType `json:"target_type,omitempty"`
-	TargetID             *int64         `json:"target_id,omitempty"`
-	UnresolvedTargetText *string        `json:"unresolved_target_text,omitempty"`
-	Kind                 EdgeKind       `json:"kind"`
-	Origin               EdgeOrigin     `json:"origin"`
-	Status               EdgeStatus     `json:"status"`
-	Confidence           *float64       `json:"confidence,omitempty"`
-	Evidence             *string        `json:"evidence,omitempty"`
-	DecidedBy            *string        `json:"decided_by,omitempty"`
-	DecidedAt            *Time          `json:"decided_at,omitempty"`
-	CreatedAt            Time           `json:"created_at"`
+	ID                   int64           `json:"id"`
+	ProjectID            int64           `json:"project_id,omitempty"`
+	Project              string          `json:"project,omitempty"`
+	SourceType           GraphNodeType   `json:"source_type"`
+	SourceID             int64           `json:"source_id"`
+	TargetType           *GraphNodeType  `json:"target_type,omitempty"`
+	TargetID             *int64          `json:"target_id,omitempty"`
+	UnresolvedTargetText *string         `json:"unresolved_target_text,omitempty"`
+	Kind                 EdgeKind        `json:"kind"`
+	Origin               EdgeOrigin      `json:"origin"`
+	Status               EdgeStatus      `json:"status"`
+	Confidence           *float64        `json:"confidence,omitempty"`
+	Evidence             *string         `json:"evidence,omitempty"`
+	CreatedBy            *string         `json:"created_by,omitempty"`
+	CreatedSession       *SessionSummary `json:"created_session,omitempty"`
+	DecidedBy            *string         `json:"decided_by,omitempty"`
+	DecidedAt            *Time           `json:"decided_at,omitempty"`
+	DecidedSession       *SessionSummary `json:"decided_session,omitempty"`
+	CreatedAt            Time            `json:"created_at"`
 }

@@ -114,6 +114,9 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 		st.Close()
 		return nil, fmt.Errorf("list actors: %w", err)
 	}
+	for i := range persisted {
+		persisted[i].Active = true
+	}
 	var embedder *embed.Runner
 	var searcher *embed.Searcher
 	if cfg.Embedding.Enabled() {
@@ -173,7 +176,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 			return nil, fmt.Errorf("seed token for %s: %w", actor, err)
 		}
 	}
-	persisted, err := pgs.ListActors(ctx)
+	persisted, err := pgs.ListActorsFiltered(ctx, true)
 	if err != nil {
 		_ = pgs.Close()
 		return nil, fmt.Errorf("list actors: %w", err)

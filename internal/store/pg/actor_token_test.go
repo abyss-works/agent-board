@@ -2,6 +2,7 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -73,5 +74,144 @@ func TestConcurrentTokenReplacementLeavesOneActiveToken(t *testing.T) {
 			token.RevokedHost == nil || *token.RevokedHost != trOwner.ClientHost {
 			t.Errorf("revocation metadata does not match the approver for token ID %d", token.ID)
 		}
+	}
+}
+
+func TestEnsureActorsDoesNotReenableInactiveActor(t *testing.T) {
+	st, _ := openCleanStore(t)
+	ctx := context.Background()
+
+	deactivated, err := st.SetActorActive(ctx, "worker", false, "owner")
+	if err != nil {
+		t.Fatalf("SetActorActive(worker, false): %v", err)
+	}
+	if deactivated.Active || deactivated.UpdatedBy == nil || *deactivated.UpdatedBy != "owner" || deactivated.UpdatedAt == nil {
+		t.Fatalf("deactivated = %+v, want active=false updated_by=owner", deactivated)
+	}
+
+	// Simulate server restart calling EnsureActors with the deactivated actor (and even a different kind) plus a new actor.
+	if err := st.EnsureActors(ctx, []model.Actor{
+		{ID: "owner", Kind: model.ActorUser},
+		{ID: "worker", Kind: model.ActorUser},
+		{ID: "newagent", Kind: model.ActorAgent},
+	}); err != nil {
+		t.Fatalf("EnsureActors after deactivation: %v", err)
+	}
+
+	gotWorker, err := st.GetActor(ctx, "worker")
+	if err != nil {
+		t.Fatalf("GetActor(worker): %v", err)
+	}
+	if gotWorker.Active || gotWorker.Kind != model.ActorAgent {
+		t.Fatalf("worker after EnsureActors = %+v, want active=false kind=agent", gotWorker)
+	}
+
+	gotNew, err := st.GetActor(ctx, "newagent")
+	if err != nil {
+		t.Fatalf("GetActor(newagent): %v", err)
+	}
+	if !gotNew.Active || gotNew.Kind != model.ActorAgent {
+		t.Fatalf("newagent after EnsureActors = %+v, want active=true kind=agent", gotNew)
+	}
+}
+
+func TestCreateActorSetActorActiveAndListFiltered(t *testing.T) {
+	st, _ := openCleanStore(t)
+	ctx := context.Background()
+
+	// Create user and agent actors.
+	alice, err := st.CreateActor(ctx, "alice", model.ActorUser, "owner")
+	if err != nil {
+		t.Fatalf("CreateActor(alice): %v", err)
+	}
+	if alice.ID != "alice" || alice.Kind != model.ActorUser || !alice.Active || alice.UpdatedBy == nil || *alice.UpdatedBy != "owner" || alice.UpdatedAt == nil {
+		t.Fatalf("alice = %+v", alice)
+	}
+
+	bot, err := st.CreateActor(ctx, "bot1", model.ActorAgent, "owner")
+	if err != nil {
+		t.Fatalf("CreateActor(bot1): %v", err)
+	}
+	if bot.ID != "bot1" || bot.Kind != model.ActorAgent || !bot.Active {
+		t.Fatalf("bot1 = %+v", bot)
+	}
+
+	// Duplicate IDs return ErrDuplicateKey.
+	if _, err := st.CreateActor(ctx, "bot1", model.ActorAgent, "owner"); !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("duplicate CreateActor(bot1) err = %v, want ErrDuplicateKey", err)
+	}
+	if _, err := st.CreateActor(ctx, "claude", model.ActorAgent, "owner"); !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("duplicate CreateActor(claude) err = %v, want ErrDuplicateKey", err)
+	}
+
+	// Invalid ID or kind returns *model.ValidationError.
+	for _, badID := range []string{"", "Bad_Actor", "with-dash"} {
+		_, err := st.CreateActor(ctx, badID, model.ActorAgent, "owner")
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || len(ve.Fields) != 1 || ve.Fields[0].Field != "id" {
+			t.Errorf("CreateActor(%q) err = %v, want *model.ValidationError on id", badID, err)
+		}
+	}
+	{
+		_, err := st.CreateActor(ctx, "validid", model.ActorKind("robot"), "owner")
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || len(ve.Fields) != 1 || ve.Fields[0].Field != "kind" {
+			t.Errorf("CreateActor invalid kind err = %v, want *model.ValidationError on kind", err)
+		}
+	}
+
+	// Toggle active off, check filtered vs unfiltered listing, then toggle back on.
+	off, err := st.SetActorActive(ctx, "bot1", false, "alice")
+	if err != nil {
+		t.Fatalf("SetActorActive(bot1, false): %v", err)
+	}
+	if off.Active || off.UpdatedBy == nil || *off.UpdatedBy != "alice" {
+		t.Fatalf("bot1 off = %+v", off)
+	}
+
+	activeOnly, err := st.ListActorsFiltered(ctx, false)
+	if err != nil {
+		t.Fatalf("ListActorsFiltered(false): %v", err)
+	}
+	for _, a := range activeOnly {
+		if a.ID == "bot1" {
+			t.Errorf("inactive actor bot1 returned by ListActorsFiltered(false)")
+		}
+		if !a.Active {
+			t.Errorf("ListActorsFiltered(false) returned inactive actor %+v", a)
+		}
+	}
+
+	allActors, err := st.ListActors(ctx)
+	if err != nil {
+		t.Fatalf("ListActors: %v", err)
+	}
+	foundBot := false
+	for _, a := range allActors {
+		if a.ID == "bot1" {
+			foundBot = true
+			if a.Active {
+				t.Errorf("ListActors returned bot1 with active=true, want false")
+			}
+		}
+	}
+	if !foundBot {
+		t.Errorf("ListActors missing inactive actor bot1")
+	}
+
+	on, err := st.SetActorActive(ctx, "bot1", true, "owner")
+	if err != nil {
+		t.Fatalf("SetActorActive(bot1, true): %v", err)
+	}
+	if !on.Active || on.UpdatedBy == nil || *on.UpdatedBy != "owner" {
+		t.Fatalf("bot1 on = %+v", on)
+	}
+
+	// Missing actor returns ErrNotFound.
+	if _, err := st.SetActorActive(ctx, "ghost", false, "owner"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetActorActive(ghost) err = %v, want ErrNotFound", err)
+	}
+	if _, err := st.GetActor(ctx, "ghost"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetActor(ghost) err = %v, want ErrNotFound", err)
 	}
 }
