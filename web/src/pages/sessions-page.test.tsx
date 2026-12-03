@@ -570,4 +570,33 @@ describe('세션 관제 화면', () => {
     expect(detailHtml).toContain('title="agent-c/sess-other"')
     expect(detailHtml).not.toContain('role="alert"')
   })
+
+  it('지시 사용자(user_id), 세션 ID, 활성 점유 이슈 표시를 목록과 상세에 렌더링한다', () => {
+    const claimed = sessionFixture({
+      id: 42,
+      actor: 'claude',
+      session_id: 'sess-claim',
+      user_id: 'alice',
+      last_host: 'workstation',
+      last_project: 'DEMO',
+      issue: 'DEMO-7',
+      stale: false,
+    })
+
+    const html = renderSessions({
+      sessions: [claimed],
+      detailSession: claimed,
+      activities: [],
+      project: 'DEMO',
+      initialEntry: '/sessions?actor=claude&session=sess-claim',
+    })
+    expect(html).toContain('지시 alice')
+    expect(html).toContain('활성 점유 이슈 DEMO-7 열기')
+    const detailHtml = html.slice(html.indexOf('aria-label="세션 상세"'))
+    expect(detailHtml).toContain('#42')
+    expect(detailHtml).toContain('지시 사용자')
+    expect(detailHtml).toContain('alice')
+    expect(detailHtml).toContain('활성 점유')
+    expect(detailHtml).toContain('DEMO-7')
+  })
 })

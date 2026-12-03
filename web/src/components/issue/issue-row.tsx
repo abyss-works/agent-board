@@ -1,6 +1,8 @@
 import { LockIcon } from 'lucide-react'
 import { Fragment } from 'react'
 import type { IssueSummary, QueueItem } from '@/api/types'
+import { SessionBadge } from '@/components/session/session-badge'
+import { primaryIssueSession } from '@/lib/session-attribution'
 import { formatKst, formatRelative } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { IssueLink } from './issue-link'
@@ -37,6 +39,8 @@ export function IssueRow({ issue, flash, compact, showReady }: Props) {
   // 좁은 행(현황 칸)은 라벨을 빼 제목 자리를 남긴다.
   const labels = compact ? [] : issue.labels.slice(0, 4)
   const more = issue.labels.length - labels.length
+  const primarySession = primaryIssueSession(issue)
+  const shownSession = compact ? (issue.claimed_session ? { label: '점유', session: issue.claimed_session } : null) : primarySession
   return (
     <IssueLink
       issueKey={issue.key}
@@ -68,6 +72,14 @@ export function IssueRow({ issue, flash, compact, showReady }: Props) {
         ) : null}
       </div>
       {/* 줄어드는 제목 칸 밖에 두어야 좁은 행에서 옆 항목과 겹치지 않는다. */}
+      {shownSession ? (
+        <SessionBadge
+          session={shownSession.session}
+          label={shownSession.label}
+          compact
+          className="hidden max-w-44 shrink-0 sm:inline-flex"
+        />
+      ) : null}
       {issue.verification_state === 'pending' ? <VerificationBadge state="pending" note={issue.verification_note} /> : null}
       {issue.decision_needed ? <DecisionBadge question={issue.decision_needed} /> : null}
       {issue.dormant ? <DormantBadge /> : null}

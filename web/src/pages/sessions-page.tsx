@@ -149,6 +149,7 @@ function SessionNodeItem({
           ) : null}
           <span className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[0.6875rem] text-muted-foreground">
             {s.last_project ? <span className="font-mono text-foreground/70">{s.last_project}</span> : null}
+            {s.user_id ? <span className="text-foreground/70">지시 {s.user_id}</span> : null}
             <LocationSummary location={s.location} />
             <time dateTime={s.last_seen_at} title={`${formatKst(s.last_seen_at)} KST`} className="ml-auto font-mono tabular-nums">
               {formatKst(s.last_seen_at)}
@@ -158,9 +159,13 @@ function SessionNodeItem({
         {s.issue ? (
           <IssueLink
             issueKey={s.issue}
-            className="mt-0.5 shrink-0 rounded border border-border/80 bg-background/60 px-1.5 py-0.5 transition-colors hover:border-ring hover:bg-accent"
-            title={`이슈 ${s.issue} 열기`}
+            className={cn(
+              'mt-0.5 inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 transition-colors hover:border-ring hover:bg-accent',
+              !s.stale ? 'border-emerald-500/35 bg-emerald-500/[0.08]' : 'border-border/80 bg-background/60',
+            )}
+            title={s.stale ? `이슈 ${s.issue} 열기` : `활성 점유 이슈 ${s.issue} 열기`}
           >
+            {!s.stale ? <span className="text-[0.625rem] text-emerald-300">점유</span> : null}
             <IssueKey issueKey={s.issue} className="text-foreground/90" />
           </IssueLink>
         ) : null}
@@ -345,6 +350,7 @@ function SessionActivityTimeline({ selected }: { selected: SessionRef }) {
 
 export function SessionDetailBody({ session, onSelect }: { session: Session; onSelect: (ref: SessionRef) => void }) {
   const children = session.children ?? []
+  const conflicts = session.location_conflicts ?? []
   return (
     <div className="space-y-4">
       {session.state !== null ? (
@@ -363,17 +369,28 @@ export function SessionDetailBody({ session, onSelect }: { session: Session; onS
 
       <div className="rounded-md border border-border/70 bg-background/40 px-3 py-2">
         <dl className="divide-y divide-border/40">
+          {session.id !== undefined ? (
+            <DetailField label="세션 ID">
+              <span className="font-mono text-[0.75rem]">#{session.id}</span>
+            </DetailField>
+          ) : null}
+          <DetailField label="지시 사용자">
+            {session.user_id ? <ActorChip actor={session.user_id} /> : '-'}
+          </DetailField>
           <DetailField label="호스트">
             <span className="font-mono text-[0.75rem]">{session.last_host || '-'}</span>
           </DetailField>
           <DetailField label="프로젝트">
             {session.last_project ? <span className="font-mono text-[0.75rem]">{session.last_project}</span> : '-'}
           </DetailField>
-          <DetailField label="맡은 이슈">
+          <DetailField label="점유 이슈">
             {session.issue ? (
-              <IssueLink issueKey={session.issue} className="inline-flex items-center hover:underline">
-                <IssueKey issueKey={session.issue} className="text-foreground/90" />
-              </IssueLink>
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                <IssueLink issueKey={session.issue} className="inline-flex items-center hover:underline">
+                  <IssueKey issueKey={session.issue} className="text-foreground/90" />
+                </IssueLink>
+                {session.stale ? <Badge variant="outline">만료·멈춤</Badge> : <Badge variant="success">활성 점유</Badge>}
+              </span>
             ) : (
               '-'
             )}
@@ -405,7 +422,28 @@ export function SessionDetailBody({ session, onSelect }: { session: Session; onS
       </div>
 
       {session.location ? (
-        <SessionLocationDetails location={session.location} conflicts={session.location_conflicts ?? []} onSelect={onSelect} />
+        <SessionLocationDetails location={session.location} conflicts={conflicts} onSelect={onSelect} />
+      ) : conflicts.length > 0 ? (
+        <div role="alert" className="space-y-1.5 rounded-md border border-rose-500/40 bg-rose-500/10 p-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-rose-300">
+            <AlertTriangleIcon className="size-3.5 shrink-0" />
+            <span>같은 작업 위치를 쓰는 활성 세션 {conflicts.length}개</span>
+          </div>
+          <ul className="space-y-1">
+            {conflicts.map((ref) => (
+              <li key={sessionKey(ref)}>
+                <button
+                  type="button"
+                  onClick={() => onSelect(ref)}
+                  className="flex w-full cursor-pointer items-center gap-1.5 rounded border border-rose-500/25 bg-background/50 px-2 py-1 text-left text-xs transition-colors hover:border-rose-500/50 hover:bg-rose-500/15"
+                >
+                  <ActorChip actor={ref.actor} />
+                  <span className="font-mono text-[0.75rem] text-foreground/90 break-all">{ref.session_id}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
 
       <div className="space-y-1.5">

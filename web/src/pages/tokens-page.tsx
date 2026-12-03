@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { useActorTokens } from '@/api/queries'
 import type { ActorToken, ActorTokenFilter } from '@/api/types'
 import { EmptyState, Loading, QueryError } from '@/components/feedback'
@@ -134,6 +134,9 @@ export function TokensPage() {
   return (
     <>
       <PageHeader title="접속 토큰">
+        <Button variant="ghost" size="xs" asChild>
+          <Link to="/actors">행위자 관리</Link>
+        </Button>
         <ViewSwitch view={view} onChange={changeView} />
       </PageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">

@@ -7,11 +7,17 @@ import {
   buildQuery,
   fetchUserActorIds,
   headersFor,
+  isActorInactive,
+  isActorNotRegistered,
+  isActorProtected,
   isActorRejected,
+  isDuplicateKey,
+  isForbidden,
   isNotFound,
   isNotPending,
   isPreconditionFailed,
   isUnauthorized,
+  isValidationFailed,
   issueListQuery,
   type ClientConfig,
 } from './client'
@@ -305,8 +311,8 @@ describe('fetchUserActorIds', () => {
   it('X-Actor 없이 /v1/actors를 불러 사용자 행위자 ID만 돌려준다', async () => {
     const { calls, fetchFn } = fakeFetch(200, {
       items: [
-        { id: 'me', kind: 'user' },
-        { id: 'claude', kind: 'agent' },
+        { id: 'me', kind: 'user', active: true },
+        { id: 'claude', kind: 'agent', active: true },
       ],
     })
     const ids = await fetchUserActorIds({ baseUrl: '', token: config.token, sessionId: config.sessionId, clientHost: 'web' }, fetchFn)
@@ -326,8 +332,10 @@ describe('fetchUserActorIds', () => {
 describe('isActorRejected', () => {
   const apiError = (status: number, code: string, reason: string) =>
     new ApiError(status, code, 'x', [{ field: 'X-Actor', reason, message: 'x' }])
-  it('선언되지 않은 행위자(400)와 토큰·행위자 불일치(403)만 참이다', () => {
+  it('선언되지 않은 행위자(400/422), 비활성 행위자(403), 토큰·행위자 불일치(403)만 참이다', () => {
     expect(isActorRejected(apiError(400, 'bad_request', 'unknown_actor'))).toBe(true)
+    expect(isActorRejected(apiError(422, 'validation_failed', 'actor_not_registered'))).toBe(true)
+    expect(isActorRejected(apiError(403, 'forbidden', 'actor_inactive'))).toBe(true)
     expect(isActorRejected(apiError(403, 'forbidden', 'actor_mismatch'))).toBe(true)
   })
   it('다른 오류는 거짓이다', () => {
@@ -335,6 +343,76 @@ describe('isActorRejected', () => {
     expect(isActorRejected(apiError(403, 'forbidden', 'user_only'))).toBe(false)
     expect(isActorRejected(new ApiError(401, 'unauthorized', 'x'))).toBe(false)
     expect(isActorRejected(new Error('x'))).toBe(false)
+  })
+})
+
+describe('액터 레지스트리 및 기록 세션 필터 API 호출', () => {
+  it('listActors는 기본 GET /v1/actors와 include_inactive=true 질의를 지원한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, {
+      items: [{ id: 'alice', kind: 'user', active: true }],
+    })
+    const client = new ApiClient(config, fetchFn)
+    const activeOnly = await client.listActors()
+    expect(activeOnly.items).toHaveLength(1)
+    expect(calls[0].url).toBe('/api/staging/v1/actors')
+
+    await client.listActors({ include_inactive: true })
+    expect(calls[1].url).toBe('/api/staging/v1/actors?include_inactive=true')
+  })
+
+  it('createActor는 POST /v1/actors로 id와 kind를 보낸다', async () => {
+    const { calls, fetchFn } = fakeFetch(201, { id: 'codex', kind: 'agent', active: true })
+    const client = new ApiClient(config, fetchFn)
+    const created = await client.createActor({ id: 'codex', kind: 'agent' })
+    expect(created).toEqual({ id: 'codex', kind: 'agent', active: true })
+    expect(calls[0].url).toBe('/api/staging/v1/actors')
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.body).toBe('{"id":"codex","kind":"agent"}')
+  })
+
+  it('patchActor는 PATCH /v1/actors/{id}로 active 상태를 전환한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { id: 'codex', kind: 'agent', active: false })
+    const client = new ApiClient(config, fetchFn)
+    const updated = await client.patchActor('codex', { active: false })
+    expect(updated.active).toBe(false)
+    expect(calls[0].url).toBe('/api/staging/v1/actors/codex')
+    expect(calls[0].init.method).toBe('PATCH')
+    expect(calls[0].init.body).toBe('{"active":false}')
+  })
+
+  it('listRecords는 GET /v1/projects/{key}/records에 session과 kind 질의를 붙여 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    await client.listRecords('DEMO', {
+      session: 'claude/sess-42',
+      kind: ['decision', 'report'],
+      include_archived: true,
+      limit: 100,
+      offset: 0,
+    })
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].url).toBe(
+      '/api/staging/v1/projects/DEMO/records?kind=decision%2Creport&session=claude%2Fsess-42&include_archived=true&limit=100&offset=0',
+    )
+  })
+
+  it('액터 레지스트리 오류 코드와 reason을 정확히 분류한다', () => {
+    const dup = new ApiError(409, 'conflict', '이미 등록된 행위자 ID입니다.', [{ field: 'id', reason: 'duplicate_key' }])
+    const prot = new ApiError(409, 'conflict', '보호된 행위자입니다.', [{ field: 'actor', reason: 'protected' }])
+    const unreg = new ApiError(422, 'validation_failed', '사전 등록되지 않은 행위자입니다.', [
+      { field: 'actor', reason: 'actor_not_registered' },
+    ])
+    const inactive = new ApiError(403, 'forbidden', '비활성화된 행위자입니다.', [{ field: 'actor', reason: 'actor_inactive' }])
+
+    expect(isDuplicateKey(dup)).toBe(true)
+    expect(isActorProtected(dup)).toBe(false)
+    expect(isActorProtected(prot)).toBe(true)
+    expect(isDuplicateKey(prot)).toBe(false)
+    expect(isActorNotRegistered(unreg)).toBe(true)
+    expect(isValidationFailed(unreg)).toBe(true)
+    expect(isActorInactive(inactive)).toBe(true)
+    expect(isForbidden(inactive)).toBe(true)
+    expect(isActorInactive(unreg)).toBe(false)
   })
 })
 

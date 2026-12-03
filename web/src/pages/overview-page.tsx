@@ -127,6 +127,7 @@ function DecisionWaitingSessionRow({ session }: { session: Session }) {
       <Link to={sessionDetailPath(session)} className="font-mono text-foreground/90 break-all hover:underline">
         {session.session_id}
       </Link>
+      {session.user_id ? <span className="text-[0.6875rem] text-muted-foreground">지시 {session.user_id}</span> : null}
       {session.state ? <WaitingStateBadge state={session.state} /> : null}
       <LocationConflictBadge conflicts={session.location_conflicts} />
       {session.state_reason ? (
@@ -295,6 +296,7 @@ function WaitingSessionList({ items }: { items: Session[] }) {
           <Link to={sessionDetailPath(s)} className="font-mono text-foreground/90 hover:underline">
             {s.session_id}
           </Link>
+          {s.user_id ? <span className="text-[0.6875rem] text-muted-foreground">지시 {s.user_id}</span> : null}
           {s.state ? <WaitingStateBadge state={s.state} /> : null}
           {s.state_reason ? (
             <span className="min-w-0 flex-1 truncate text-muted-foreground" title={s.state_reason}>

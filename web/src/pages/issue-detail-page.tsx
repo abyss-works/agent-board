@@ -19,6 +19,7 @@ import { ReasonDialog } from '@/components/issue/reason-dialog'
 import { TopicSelect } from '@/components/issue/topic-select'
 import { VerificationBanner } from '@/components/issue/verification-panel'
 import { Markdown } from '@/components/markdown'
+import { SessionBadge } from '@/components/session/session-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -57,6 +58,37 @@ function Meta({ label, actor, at }: { label: string; actor?: string; at: string 
       {actor ? <ActorChip actor={actor} className="text-[0.6875rem]" /> : null}
       <span className="ml-auto tabular-nums">{formatRelative(at)}</span>
     </div>
+  )
+}
+
+/** 이슈 상세 우측 사이드바의 세션 귀속 요약 섹션. */
+export function IssueAttributionSection({ issue }: { issue: Issue }) {
+  const entries = [
+    issue.claimed_session ? { key: 'claimed', label: '점유', session: issue.claimed_session } : null,
+    issue.last_worked_session ? { key: 'worked', label: '최근 작업', session: issue.last_worked_session } : null,
+    issue.completed_session ? { key: 'completed', label: '완료', session: issue.completed_session } : null,
+    issue.created_session ? { key: 'created', label: '생성', session: issue.created_session } : null,
+    issue.updated_session && issue.updated_session.id !== issue.created_session?.id
+      ? { key: 'updated', label: '수정', session: issue.updated_session }
+      : null,
+    issue.status_changed_session &&
+    issue.status_changed_session.id !== issue.completed_session?.id &&
+    issue.status_changed_session.id !== issue.updated_session?.id
+      ? { key: 'status', label: '상태 변경', session: issue.status_changed_session }
+      : null,
+    issue.verified_session ? { key: 'verified', label: '검증', session: issue.verified_session } : null,
+  ].filter((x): x is { key: string; label: string; session: NonNullable<Issue['created_session']> } => x !== null)
+
+  if (entries.length === 0) return null
+  return (
+    <section aria-label="세션 귀속" className="mt-4">
+      <div className="mb-1.5 text-[0.6875rem] font-medium text-muted-foreground">세션 귀속</div>
+      <div className="space-y-1.5">
+        {entries.map((entry) => (
+          <SessionBadge key={entry.key} session={entry.session} label={entry.label} layout="stacked" link />
+        ))}
+      </div>
+    </section>
   )
 }
 
@@ -393,6 +425,8 @@ function IssueDetail({ issue }: { issue: Issue }) {
             )}
           />
         </Property>
+
+        <IssueAttributionSection issue={issue} />
 
         <div className="mt-4 mb-1 text-[0.6875rem] font-medium text-muted-foreground">기록</div>
         <div className="space-y-1.5">

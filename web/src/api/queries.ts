@@ -1,10 +1,11 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BASE_URL, useApi } from '@/app/state'
 import { milestoneListParams, normalizeMilestone } from '@/lib/milestones'
-import { issueListQuery, type IssueListFilters, type SessionListParams } from './client'
+import { issueListQuery, type IssueListFilters, type RecordListParams, type SessionListParams } from './client'
 import type {
   Activity,
-  Actor,
+  ActorCreate,
+  ActorPatch,
   ActorToken,
   ActorTokenFilter,
   Agenda,
@@ -194,13 +195,38 @@ export interface DocumentFilters {
 }
 
 /** GET /v1/documents. q가 있으면 관련도 순이고 스니펫이 붙는다. 없으면 날짜 최신 먼저다. 종류·상태는 쉼표 OR. */
-export function useDocuments(f: DocumentFilters) {
+export function useDocuments(f: DocumentFilters, options?: { enabled?: boolean }) {
   const api = useApi()
   const params = { project: f.project, q: f.q, kind: f.kind.join(','), state: f.state.join(','), limit: 200 }
   return useQuery({
     queryKey: [QUERY_ROOT, 'documents', params],
     queryFn: ({ signal }) => api.get<Page<RecordDocument>>('/documents', params, signal),
     placeholderData: keepPreviousData,
+    enabled: options?.enabled ?? true,
+  })
+}
+
+export function recordsQueryKey(project: string | null, params?: RecordListParams) {
+  return [
+    QUERY_ROOT,
+    'records',
+    project,
+    Array.isArray(params?.kind) ? params.kind.join(',') : (params?.kind ?? null),
+    params?.session?.trim() || null,
+    params?.include_archived ?? null,
+    params?.limit ?? null,
+    params?.offset ?? null,
+  ] as const
+}
+
+/** GET /v1/projects/{key}/records. 세션 필터(?session=)를 지원한다. */
+export function useRecords(project: string | null, params?: RecordListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery({
+    queryKey: recordsQueryKey(project, params),
+    queryFn: ({ signal }) => api.listRecords(project!, params, signal),
+    placeholderData: keepPreviousData,
+    enabled: project !== null && (options?.enabled ?? true),
   })
 }
 
@@ -266,17 +292,37 @@ export function useTemplates() {
   })
 }
 
-export function actorsQueryKey() {
-  return [QUERY_ROOT, 'actors'] as const
+export const ACTORS_QUERY_PREFIX = [QUERY_ROOT, 'actors'] as const
+
+export function actorsQueryKey(includeInactive = false) {
+  return includeInactive ? ([QUERY_ROOT, 'actors', 'all'] as const) : ([QUERY_ROOT, 'actors'] as const)
 }
 
-export function useActors() {
+export function useActors(includeInactive = false) {
   const api = useApi()
   return useQuery({
-    queryKey: actorsQueryKey(),
-    queryFn: ({ signal }) => api.get<{ items: Actor[] }>('/actors', undefined, signal),
+    queryKey: actorsQueryKey(includeInactive),
+    queryFn: ({ signal }) => api.listActors(includeInactive ? { include_inactive: true } : undefined, signal),
     refetchInterval: false,
     staleTime: 60_000,
+  })
+}
+
+export function useCreateActor() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: ActorCreate) => api.createActor(body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX }),
+  })
+}
+
+export function usePatchActor() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, active }: { id: string } & ActorPatch) => api.patchActor(id, { active }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX }),
   })
 }
 
@@ -506,12 +552,13 @@ export function useDecideDeviceAuthorization() {
   const api = useApi()
   const qc = useQueryClient()
   return useMutation({
+    meta: { ignoreActorRejected: true },
     mutationFn: ({ userCode, status }: { userCode: string; status: DeviceAuthorizationPatch['status'] }) =>
       api.patch<DeviceAuthorization>(`/device-authorizations/${userCode}`, { status }),
     onSuccess: (auth, { userCode }) => {
       qc.setQueryData(deviceAuthorizationKey(userCode), auth)
       if (auth.status === 'approved') {
-        void qc.invalidateQueries({ queryKey: actorsQueryKey() })
+        void qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX })
       }
     },
   })
