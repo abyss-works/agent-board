@@ -148,7 +148,8 @@ agb --actor <자기 ID> project overview <KEY>
 |---|---|
 | `go install`이 모듈을 찾지 못한다 | `REF`가 맞는지, 네트워크가 GitHub에 닿는지 확인한다. 다른 경로로 우회 설치하지 않고 사용자에게 알린다. |
 | `agb health`가 실패하거나 502 | 서버를 직접 띄우거나 다시 시작하지 않는다. 등록할 항목을 최종 보고에 모으고 사용자에게 알린다. |
-| 400과 `details[].reason`의 `unknown_actor` | 행위자 ID가 서버에 선언되어 있지 않다. 다른 행위자로 바꾸지 않고 사용자에게 알린다. |
+| 422 `validation_failed` (`details[].reason`: `actor_not_registered`) | 행위자 ID가 서버에 사전 등록되어 있지 않다. 다른 행위자로 바꾸지 않고 사용자에게 `agb actor create <ID> --kind agent` 등록을 알린다. |
+| 403 `forbidden` (`details[].reason`: `actor_inactive`) | 비활성화된 행위자다. 사용자에게 `agb actor enable <ID>` 활성화를 알린다. |
 | 400 `If-Match` 관련 오류 | 설치된 CLI가 서버보다 오래되었을 수 있다. `agb skill check`로 확인하고 1절로 다시 설치한다. |
 | `agb: 모르는 명령 ...` | 설치된 CLI가 스킬이나 문서보다 오래되었거나, 스킬이 CLI보다 앞선 판일 수 있다. `agb skill check`를 실행하고 출력된 `갱신:`이나 `맞추기:` 줄을 따른다. |
 

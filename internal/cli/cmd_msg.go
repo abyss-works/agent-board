@@ -176,9 +176,13 @@ func (a *App) renderMsg(w io.Writer, resp *client.Response) error {
 		{"created", formatTime(m.CreatedAt, a.Location) + " (" + m.CreatedBy + ", " + m.CreatedHost + ")"},
 		{"expires", formatTime(m.ExpiresAt, a.Location)},
 	}...)
+	if m.UserID != nil && *m.UserID != "" {
+		pairs = append(pairs, [2]string{"user_id", *m.UserID})
+	}
 	if m.DeletedAt != nil {
 		pairs = append(pairs, [2]string{"deleted", formatTime(*m.DeletedAt, a.Location) + " (" + deref(m.DeletedBy, "-") + ")"})
 	}
+	pairs = appendSessionField(pairs, "deleted_session", m.DeletedSession)
 	for _, r := range m.Reads {
 		pairs = append(pairs, [2]string{"read", r.Reader + "  " + a.readStamp(r)})
 	}

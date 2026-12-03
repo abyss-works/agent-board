@@ -181,9 +181,29 @@ func ifMatch(version string) http.Header {
 	return http.Header{"If-Match": {version}}
 }
 
-// Actors lists the declared actors.
+// Actors lists the active declared actors.
 func (c *Client) Actors(ctx context.Context) (*Response, error) {
-	return c.Request(ctx, http.MethodGet, "/v1/actors", nil, nil)
+	return c.ListActors(ctx, false)
+}
+
+// ListActors lists declared actors. When includeInactive is true, disabled
+// actors are included as well.
+func (c *Client) ListActors(ctx context.Context, includeInactive bool) (*Response, error) {
+	v := url.Values{}
+	if includeInactive {
+		v.Set("include_inactive", "true")
+	}
+	return c.Request(ctx, http.MethodGet, withQuery("/v1/actors", v), nil, nil)
+}
+
+// CreateActor registers a new actor of the given kind (user or agent).
+func (c *Client) CreateActor(ctx context.Context, id, kind string) (*Response, error) {
+	return c.Request(ctx, http.MethodPost, "/v1/actors", map[string]any{"id": id, "kind": kind}, nil)
+}
+
+// SetActorActive enables or disables a registered actor.
+func (c *Client) SetActorActive(ctx context.Context, id string, active bool) (*Response, error) {
+	return c.Request(ctx, http.MethodPatch, "/v1/actors/"+url.PathEscape(id), map[string]any{"active": active}, nil)
 }
 
 // ListProjects lists projects.

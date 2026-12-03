@@ -162,6 +162,40 @@ func (a *App) renderIssueList(w io.Writer, resp *client.Response) error {
 	return nil
 }
 
+// formatSessionSummary renders a SessionSummary as
+// "<actor>/<session_id> (<host>, user:<user_id>, role:<role>, stale)".
+func formatSessionSummary(s *model.SessionSummary) string {
+	if s == nil {
+		return "-"
+	}
+	base := s.Actor + "/" + s.SessionID
+	var extra []string
+	if s.Host != "" {
+		extra = append(extra, s.Host)
+	}
+	if s.UserID != nil && *s.UserID != "" {
+		extra = append(extra, "user:"+*s.UserID)
+	}
+	if s.Role != nil && *s.Role != "" {
+		extra = append(extra, "role:"+*s.Role)
+	}
+	if s.Stale {
+		extra = append(extra, "stale")
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	return base + " (" + strings.Join(extra, ", ") + ")"
+}
+
+// appendSessionField appends a labeled SessionSummary line when s is non-nil.
+func appendSessionField(pairs [][2]string, label string, s *model.SessionSummary) [][2]string {
+	if s == nil {
+		return pairs
+	}
+	return append(pairs, [2]string{label, formatSessionSummary(s)})
+}
+
 func (a *App) renderIssue(w io.Writer, resp *client.Response) error {
 	i, err := decode[model.Issue](resp)
 	if err != nil {
@@ -197,6 +231,13 @@ func (a *App) renderIssue(w io.Writer, resp *client.Response) error {
 		{"status_changed", formatTime(i.StatusChangedAt, a.Location) + " (" + i.StatusChangedBy + ")"},
 		{"closed", formatTimePtr(i.ClosedAt, a.Location)},
 	}...)
+	pairs = appendSessionField(pairs, "created_session", i.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", i.UpdatedSession)
+	pairs = appendSessionField(pairs, "claimed_session", i.ClaimedSession)
+	pairs = appendSessionField(pairs, "last_worked_session", i.LastWorkedSession)
+	pairs = appendSessionField(pairs, "completed_session", i.CompletedSession)
+	pairs = appendSessionField(pairs, "status_changed_session", i.StatusChangedSession)
+	pairs = appendSessionField(pairs, "verified_session", i.VerifiedSession)
 	fields(w, pairs)
 	if strings.TrimSpace(i.Body) != "" {
 		fmt.Fprintln(w)
@@ -306,9 +347,17 @@ func (a *App) renderIssueClaim(w io.Writer, resp *client.Response) error {
 		{"key", c.Issue},
 		{"actor", c.Actor},
 		{"session_id", c.SessionID},
-		{"claimed_at", formatTime(c.ClaimedAt, a.Location)},
-		{"active", strconv.FormatBool(c.Active)},
 	}
+	if c.ClientHost != nil && *c.ClientHost != "" {
+		pairs = append(pairs, [2]string{"client_host", *c.ClientHost})
+	}
+	if c.UserID != nil && *c.UserID != "" {
+		pairs = append(pairs, [2]string{"user_id", *c.UserID})
+	}
+	pairs = append(pairs,
+		[2]string{"claimed_at", formatTime(c.ClaimedAt, a.Location)},
+		[2]string{"active", strconv.FormatBool(c.Active)},
+	)
 	if c.ReleasedAt != nil {
 		pairs = append(pairs,
 			[2]string{"released_at", formatTimePtr(c.ReleasedAt, a.Location)},
@@ -373,6 +422,9 @@ func (a *App) renderActivity(w io.Writer, resp *client.Response) error {
 		{"actor", act.Actor + " (" + act.SessionID + ", " + act.ClientHost + ")"},
 		{"at", formatTime(act.At, a.Location)},
 	}
+	if act.UserID != nil && *act.UserID != "" {
+		pairs = append(pairs, [2]string{"user_id", *act.UserID})
+	}
 	if act.Summary != nil {
 		pairs = append(pairs, [2]string{"summary", *act.Summary})
 	}
@@ -405,14 +457,37 @@ func (a *App) queueTable(items []model.QueueItem) *table {
 }
 
 func (a *App) doingTable(items []model.DoingItem) *table {
-	tb := &table{header: []string{"KEY", "PRI", "HOLDER", "LAST_ACTIVE", "STALE", "TITLE"}}
+	hasLastWorked := false
+	for _, it := range items {
+		if it.LastWorkedSession != nil {
+			hasLastWorked = true
+			break
+		}
+	}
+	header := []string{"KEY", "PRI", "HOLDER"}
+	if hasLastWorked {
+		header = append(header, "LAST_WORKED")
+	}
+	header = append(header, "LAST_ACTIVE", "STALE", "TITLE")
+	tb := &table{header: header}
 	questions := make([]*string, 0, len(items))
 	for _, it := range items {
 		stale := "no"
-		if it.Holder.Stale {
+		if it.Holder.Stale || (it.ClaimedSession != nil && it.ClaimedSession.Stale) {
 			stale = "yes"
 		}
-		tb.add(it.Key, string(it.Priority), it.Holder.Actor, formatTime(it.Holder.LastActiveAt, a.Location), stale, it.Title)
+		holder := it.Holder.Actor
+		if it.ClaimedSession != nil {
+			holder = formatSessionSummary(it.ClaimedSession)
+		} else if it.Holder.SessionID != "" {
+			holder = it.Holder.Actor + "/" + it.Holder.SessionID
+		}
+		row := []string{it.Key, string(it.Priority), holder}
+		if hasLastWorked {
+			row = append(row, formatSessionSummary(it.LastWorkedSession))
+		}
+		row = append(row, formatTime(it.Holder.LastActiveAt, a.Location), stale, it.Title)
+		tb.add(row...)
 		questions = append(questions, it.DecisionNeeded)
 	}
 	addDecisionColumn(tb, questions)
@@ -513,13 +588,16 @@ func (a *App) renderProjectList(w io.Writer, resp *client.Response) error {
 }
 
 func (a *App) projectFields(p model.Project) [][2]string {
-	return [][2]string{
+	pairs := [][2]string{
 		{"key", p.Key},
 		{"name", p.Name},
 		{"status", string(p.Status)},
 		{"created", formatTime(p.CreatedAt, a.Location) + " (" + p.CreatedBy + ")"},
 		{"updated", formatTime(p.UpdatedAt, a.Location) + " (" + p.UpdatedBy + ")"},
 	}
+	pairs = appendSessionField(pairs, "created_session", p.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", p.UpdatedSession)
+	return pairs
 }
 
 func (a *App) renderProject(w io.Writer, resp *client.Response) error {
@@ -631,9 +709,16 @@ func (a *App) renderActors(w io.Writer, resp *client.Response) error {
 	if err != nil {
 		return err
 	}
-	tb := &table{header: []string{"ID", "KIND"}}
+	tb := &table{header: []string{"ID", "KIND", "ACTIVE", "UPDATED"}}
 	for _, it := range l.Items {
-		tb.add(it.ID, string(it.Kind))
+		updated := "-"
+		if it.UpdatedAt != nil {
+			updated = formatTime(*it.UpdatedAt, a.Location)
+			if it.UpdatedBy != nil && *it.UpdatedBy != "" {
+				updated += " (" + *it.UpdatedBy + ")"
+			}
+		}
+		tb.add(it.ID, string(it.Kind), strconv.FormatBool(it.Active), updated)
 	}
 	tb.write(w, a.TermWidth)
 	return nil

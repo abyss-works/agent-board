@@ -59,12 +59,18 @@ GET /v1/actors/me. 지금 설정된 행위자를 서버가 어떻게 보는지 �
 
 var actorsCmd = &command{
 	name: "actors", summary: "선언된 행위자 목록",
-	usage: `사용법: agb actors
+	usage: `사용법: agb actors [--include-inactive]
 
-GET /v1/actors.
+GET /v1/actors. agb actor list 와 같습니다.
+
+옵션:
+  --include-inactive    비활성화된 행위자도 함께 조회
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
-		pos, err := parseArgs(leafFlags("actors", g), args)
+		fs := leafFlags("actors", g)
+		var includeInactive bool
+		fs.BoolVar(&includeInactive, "include-inactive", false, "")
+		pos, err := parseArgs(fs, args)
 		if err != nil {
 			return err
 		}
@@ -75,7 +81,7 @@ GET /v1/actors.
 		if err != nil {
 			return err
 		}
-		resp, err := c.Actors(ctx)
+		resp, err := c.ListActors(ctx, includeInactive)
 		if err != nil {
 			return err
 		}
