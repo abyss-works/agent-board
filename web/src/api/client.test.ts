@@ -14,6 +14,7 @@ import {
   isDuplicateKey,
   isForbidden,
   isNotFound,
+  isNotImplemented,
   isNotPending,
   isPreconditionFailed,
   isUnauthorized,
@@ -549,5 +550,38 @@ describe('이벤트 API 호출', () => {
 
     const emptyBodyClient = new ApiClient(config, async () => new Response(null, { status: 200 }))
     await expect(emptyBodyClient.openEventStream()).rejects.toBeInstanceOf(ServerUnavailableError)
+  })
+
+  it('작업 구간과 커밋 역조회 엔드포인트를 올바른 경로와 질의로 호출한다', async () => {
+    const issueFake = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    await new ApiClient(config, issueFake.fetchFn).listIssueSpans('DEMO-1', { limit: 25, offset: 5 })
+    expect(issueFake.calls[0].url).toBe('/api/staging/v1/issues/DEMO-1/spans?limit=25&offset=5')
+    expect(issueFake.calls[0].init.method).toBe('GET')
+
+    const epicFake = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    await new ApiClient(config, epicFake.fetchFn).listEpicSpans('DEMO-E1', { limit: 100 })
+    expect(epicFake.calls[0].url).toBe('/api/staging/v1/epics/DEMO-E1/spans?limit=100')
+
+    const sessionFake = fakeFetch(200, { items: [], total: 0, limit: 30, offset: 0 })
+    await new ApiClient(config, sessionFake.fetchFn).listSessionSpans('claude', 'sess/alpha 1', { limit: 30 })
+    expect(sessionFake.calls[0].url).toBe('/api/staging/v1/sessions/claude/sess%2Falpha%201/spans?limit=30')
+
+    const commitFake = fakeFetch(200, { sha: '1111111', items: [], total: 0 })
+    await new ApiClient(config, commitFake.fetchFn).lookupCommit('1111111', { repo: 'github.com/example/demo' })
+    expect(commitFake.calls[0].url).toBe('/api/staging/v1/commits/1111111?repo=github.com%2Fexample%2Fdemo')
+  })
+
+  it('501 not_implemented 오류를 isNotImplemented로 판별한다', async () => {
+    const fake = fakeFetch(501, {
+      error: {
+        code: 'not_implemented',
+        message: '작업 구간 API는 PostgreSQL 저장소에서만 지원합니다.',
+        details: [{ reason: 'postgres_required', message: 'PostgreSQL 백엔드가 필요합니다.' }],
+      },
+    })
+    const err = await new ApiClient(config, fake.fetchFn).listIssueSpans('DEMO-1').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect(isNotImplemented(err)).toBe(true)
+    expect(isNotImplemented(new ApiError(500, 'internal', '오류'))).toBe(false)
   })
 })

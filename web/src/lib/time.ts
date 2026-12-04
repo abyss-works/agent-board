@@ -57,3 +57,27 @@ export function formatRemaining(iso: string, now: Date = new Date()): string {
   if (min === 0) return `${rest}초`
   return rest === 0 ? `${min}분` : `${min}분 ${rest}초`
 }
+
+/** 두 ISO 시각 사이의 소요 시간. 종료 시각이 없거나 올바르지 않으면 null. */
+export function formatDuration(startedAt: string, endedAt: string | null): string | null {
+  if (!endedAt) return null
+  const start = parse(startedAt)
+  const end = parse(endedAt)
+  if (!start || !end) return null
+  const sec = Math.floor((end.getTime() - start.getTime()) / 1000)
+  if (sec < 0) return null
+  if (sec < 60) return `${sec}초`
+  const min = Math.floor(sec / 60)
+  if (min < 60) {
+    const restSec = sec % 60
+    return restSec === 0 ? `${min}분` : `${min}분 ${restSec}초`
+  }
+  const hour = Math.floor(min / 60)
+  if (hour < 24) {
+    const restMin = min % 60
+    return restMin === 0 ? `${hour}시간` : `${hour}시간 ${restMin}분`
+  }
+  const day = Math.floor(hour / 24)
+  const restHour = hour % 24
+  return restHour === 0 ? `${day}일` : `${day}일 ${restHour}시간`
+}

@@ -13,6 +13,7 @@ import { ContextPage } from '@/pages/context-page'
 import { DevicePage } from '@/pages/device-page'
 import { DocumentPage } from '@/pages/document-page'
 import { DocumentsPage } from '@/pages/documents-page'
+import { EpicDetailPage } from '@/pages/epic-detail-page'
 import { IssueDetailPage } from '@/pages/issue-detail-page'
 import { IssuesPage } from '@/pages/issues-page'
 import { LoginPage } from '@/pages/login-page'
@@ -65,6 +66,7 @@ function Root() {
           <Route path="/context" element={<ContextPage />} />
           <Route path="/review" element={<ReviewPage />} />
           <Route path="/stages" element={<StagesPage />} />
+          <Route path="/epics/:key" element={<EpicDetailPage />} />
           <Route path="/specs" element={<SpecsPage />} />
           <Route path="/specs/:project/:slug" element={<SpecHistoryPage />} />
           <Route path="/device" element={<DevicePage />} />

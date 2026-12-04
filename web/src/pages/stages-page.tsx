@@ -1,3 +1,4 @@
+import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { useEpics, useSetMilestoneStage, useStageMilestones } from '@/api/context-queries'
 import type { StageMilestone } from '@/api/context-types'
@@ -57,10 +58,17 @@ export function StagesPage() {
           {epics.data && epics.data.items.length === 0 ? <EmptyState>에픽이 없습니다.</EmptyState> : null}
           <ul className="space-y-1">
             {epics.data?.items.map((e) => (
-              <li key={e.key} className="flex items-center gap-2 text-xs">
-                <span className="font-mono text-muted-foreground">{e.key}</span>
-                <span className="truncate">{e.title}</span>
-                <Badge variant={e.status === 'open' ? 'success' : 'default'}>{e.status === 'open' ? '열림' : '닫힘'}</Badge>
+              <li key={e.key}>
+                <Link
+                  to={`/epics/${encodeURIComponent(e.key)}`}
+                  className="flex items-center gap-2 rounded-md px-2 py-1 text-xs transition-colors hover:bg-accent/50"
+                >
+                  <span className="font-mono text-primary">{e.key}</span>
+                  <span className="truncate">{e.title}</span>
+                  <Badge variant={e.status === 'open' ? 'success' : 'default'} className="ml-auto">
+                    {e.status === 'open' ? '열림' : '닫힘'}
+                  </Badge>
+                </Link>
               </li>
             ))}
           </ul>
