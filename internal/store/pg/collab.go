@@ -847,6 +847,9 @@ func insertIssueClaimTx(
 	}); err != nil {
 		return 0, err
 	}
+	if err := ensureClaimWorkSpanTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, newID, tr, sessionPK, userID, now); err != nil {
+		return 0, err
+	}
 	return newID, nil
 }
 
@@ -862,10 +865,13 @@ func releaseIssueClaimTx(
 		return err
 	}
 	pk := projectKey
-	return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimReleased, issueKey, tr.Actor, tr.SessionID, map[string]any{
+	if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventClaimReleased, issueKey, tr.Actor, tr.SessionID, map[string]any{
 		"claim_id": claimID,
 		"outcome":  outcome,
-	})
+	}); err != nil {
+		return err
+	}
+	return closeClaimWorkSpanTx(ctx, tx, events, projectID, projectKey, issueKey, claimID, tr, now, outcome)
 }
 
 func syncClaimOnStatusChangeTx(
@@ -957,7 +963,11 @@ func (s *Store) ClaimIssue(ctx context.Context, tr Trace, issueKey string, reaso
 		if open != nil {
 			if open.validAt(now) {
 				if open.actor == tr.Actor && open.sessionID == tr.SessionID {
-					if _, _, err := EnsureSessionAt(ctx, tx, tr, now); err != nil {
+					sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+					if err != nil {
+						return err
+					}
+					if err := ensureClaimWorkSpanTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, open.id, tr, sessionPK, userID, now); err != nil {
 						return err
 					}
 					out = model.IssueClaim{

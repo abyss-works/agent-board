@@ -186,6 +186,7 @@ func New(o Options) http.Handler {
 		h.registerViews(protected)
 		h.registerDevices(protected)
 		h.registerTokens(protected)
+		h.registerWorkSpansUnsupported(protected)
 	}
 	protected.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, notFound("경로가 없습니다."))

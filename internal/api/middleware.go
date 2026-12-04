@@ -18,6 +18,7 @@ const (
 	headerActor      = "X-Actor"
 	headerSessionID  = "X-Session-Id"
 	headerClientHost = "X-Client-Host"
+	headerModel      = "X-Model"
 	logValueLimit    = 128
 )
 
@@ -334,6 +335,24 @@ func readTrace(w http.ResponseWriter, r *http.Request, withActor bool) (model.Tr
 			return t, false
 		}
 		*f.dst = values[0]
+	}
+	modelValues := r.Header.Values(headerModel)
+	switch {
+	case len(modelValues) > 1:
+		reject(w, r, "duplicate_header", headerModel, headerModel+" 헤더는 하나여야 합니다.")
+		return t, false
+	case len(modelValues) == 1 && modelValues[0] != "":
+		cleaned, msg, ok := model.CleanSpanModel(modelValues[0])
+		if !ok {
+			setReject(r, "invalid_header:"+headerModel)
+			writeError(w, validationFailed([]Detail{{
+				Field:   headerModel,
+				Reason:  "invalid_format",
+				Message: msg,
+			}}))
+			return t, false
+		}
+		t.Model = cleaned
 	}
 	return t, true
 }

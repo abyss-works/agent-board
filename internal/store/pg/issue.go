@@ -154,6 +154,8 @@ func hydrateIssueCollections(ctx context.Context, q pgQuerier, details []*IssueD
 		d.Labels = []string{}
 		d.Refs = []string{}
 		d.DependsOn = []string{}
+		d.WorkSpanCount = 0
+		d.GitCommitCount = 0
 	}
 	rows, err := q.Query(ctx, `SELECT issue_id, label FROM issue_label WHERE issue_id = ANY($1) ORDER BY label ASC`, ids)
 	if err != nil {
@@ -216,7 +218,33 @@ func hydrateIssueCollections(ctx context.Context, q pgQuerier, details []*IssueD
 		}
 	}
 	depRows.Close()
-	return depRows.Err()
+	if err := depRows.Err(); err != nil {
+		return err
+	}
+
+	spanRows, err := q.Query(ctx,
+		`SELECT ws.issue_id, COUNT(DISTINCT ws.id)::int, COALESCE(SUM(r.commit_count), 0)::int
+		 FROM work_span ws
+		 LEFT JOIN work_span_git_range r ON r.span_id = ws.id
+		 WHERE ws.issue_id = ANY($1)
+		 GROUP BY ws.issue_id`, ids)
+	if err != nil {
+		return err
+	}
+	for spanRows.Next() {
+		var iid int64
+		var spanCount, commitCount int
+		if err := spanRows.Scan(&iid, &spanCount, &commitCount); err != nil {
+			spanRows.Close()
+			return err
+		}
+		if d := byID[iid]; d != nil {
+			d.WorkSpanCount = spanCount
+			d.GitCommitCount = commitCount
+		}
+	}
+	spanRows.Close()
+	return spanRows.Err()
 }
 
 func checkEpicForIssueTx(ctx context.Context, tx pgx.Tx, projectID, epicID int64) error {
