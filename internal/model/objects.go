@@ -20,6 +20,7 @@ type Trace struct {
 	SessionID  string
 	ClientHost string
 	UserID     string
+	Model      string
 }
 
 // Project is a project resource.
@@ -167,6 +168,8 @@ type Issue struct {
 	CompletedSession     *SessionSummary   `json:"completed_session,omitempty"`
 	StatusChangedSession *SessionSummary   `json:"status_changed_session,omitempty"`
 	VerifiedSession      *SessionSummary   `json:"verified_session,omitempty"`
+	WorkSpanCount        int               `json:"work_span_count,omitempty"`
+	GitCommitCount       int               `json:"git_commit_count,omitempty"`
 	Dormant              bool              `json:"dormant"` // derived at read time, see IsDormant
 }
 
@@ -212,6 +215,8 @@ type IssueSummary struct {
 	CompletedSession     *SessionSummary   `json:"completed_session,omitempty"`
 	StatusChangedSession *SessionSummary   `json:"status_changed_session,omitempty"`
 	VerifiedSession      *SessionSummary   `json:"verified_session,omitempty"`
+	WorkSpanCount        int               `json:"work_span_count,omitempty"`
+	GitCommitCount       int               `json:"git_commit_count,omitempty"`
 	Dormant              bool              `json:"dormant"`
 	Snippet              *string           `json:"snippet,omitempty"`
 }
@@ -234,7 +239,8 @@ func (i *Issue) Summary() IssueSummary {
 		ClaimedSession: i.ClaimedSession, LastWorkedSession: i.LastWorkedSession,
 		CompletedSession: i.CompletedSession, StatusChangedSession: i.StatusChangedSession,
 		VerifiedSession: i.VerifiedSession,
-		Dormant:         i.Dormant,
+		WorkSpanCount:   i.WorkSpanCount, GitCommitCount: i.GitCommitCount,
+		Dormant: i.Dormant,
 	}
 }
 

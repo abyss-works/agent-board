@@ -28,6 +28,9 @@ const (
 	EventSessionUpdated   = "session.updated"
 	EventClaimAcquired    = "claim.acquired"
 	EventClaimReleased    = "claim.released"
+	EventSpanStarted      = "span.started"
+	EventSpanEnded        = "span.ended"
+	EventSpanGitRecorded  = "span.git_recorded"
 )
 
 // Event is one append-only notification record in the unified event stream.
