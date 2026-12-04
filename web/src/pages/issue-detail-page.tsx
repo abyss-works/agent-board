@@ -3,7 +3,18 @@ import { useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { useAppState } from '@/app/state'
-import { useCreateComment, useDeleteIssue, useIssue, useIssueActivity, useMilestones, usePatchIssue, useTopics, useUnverifyIssue, useVerifyIssue } from '@/api/queries'
+import {
+  useCreateComment,
+  useDeleteIssue,
+  useIssue,
+  useIssueActivity,
+  useIssueSpans,
+  useMilestones,
+  usePatchIssue,
+  useTopics,
+  useUnverifyIssue,
+  useVerifyIssue,
+} from '@/api/queries'
 import { MILESTONE_STATUSES, type Issue, type IssuePatch, type IssueStatus, type IssueType } from '@/api/types'
 import { ActivityItem } from '@/components/activity/activity-item'
 import { EmptyState, Loading, QueryError } from '@/components/feedback'
@@ -20,6 +31,7 @@ import { TopicSelect } from '@/components/issue/topic-select'
 import { VerificationBanner } from '@/components/issue/verification-panel'
 import { Markdown } from '@/components/markdown'
 import { SessionBadge } from '@/components/session/session-badge'
+import { WorkSpanTimeline } from '@/components/span/work-span-timeline'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -88,6 +100,37 @@ export function IssueAttributionSection({ issue }: { issue: Issue }) {
           <SessionBadge key={entry.key} session={entry.session} label={entry.label} layout="stacked" link />
         ))}
       </div>
+    </section>
+  )
+}
+
+const ISSUE_SPAN_LIMIT = 50
+
+/** 이슈 상세 본문 하단의 작업 구간·Git 커밋 타임라인 섹션. */
+export function IssueWorkSpansSection({ issue }: { issue: Issue }) {
+  const spans = useIssueSpans(issue.key, { limit: ISSUE_SPAN_LIMIT })
+  const spanCount = spans.data?.total ?? issue.work_span_count ?? 0
+  const commitCount = issue.git_commit_count ?? 0
+
+  return (
+    <section aria-label="작업 구간" className="mt-8">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <h3 className="text-xs font-semibold text-muted-foreground">작업 구간 · Git</h3>
+        <Badge variant="outline" className="tabular-nums">
+          구간 {spanCount}
+        </Badge>
+        <Badge variant="outline" className="tabular-nums">
+          커밋 {commitCount}
+        </Badge>
+      </div>
+      <WorkSpanTimeline
+        spans={spans.data?.items}
+        total={spans.data?.total}
+        isPending={spans.isPending}
+        error={spans.error}
+        onRetry={() => void spans.refetch()}
+        emptyMessage="이 이슈에 기록된 작업 구간이 없습니다."
+      />
     </section>
   )
 }
@@ -272,6 +315,8 @@ function IssueDetail({ issue }: { issue: Issue }) {
               )}
             </div>
 
+            <IssueWorkSpansSection issue={issue} />
+
             <section className="mt-8">
               <h3 className="mb-2 text-xs font-semibold text-muted-foreground">활동 {activity.data ? `· ${activity.data.total}건` : ''}</h3>
               <div className="mb-3 space-y-2">
@@ -362,6 +407,16 @@ function IssueDetail({ issue }: { issue: Issue }) {
             className="-ml-1.5"
           />
         </Property>
+        {issue.epic_key ? (
+          <Property label="에픽">
+            <Link
+              to={`/epics/${encodeURIComponent(issue.epic_key)}`}
+              className="inline-block py-1 font-mono text-xs text-primary hover:underline"
+            >
+              {issue.epic_key}
+            </Link>
+          </Property>
+        ) : null}
         <Property label="라벨">
           <InlineInput
             value={issue.labels.join(' ')}

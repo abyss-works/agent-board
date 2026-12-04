@@ -43,6 +43,19 @@ export function useEpics(project: string | null) {
   })
 }
 
+export function epicQueryKey(key: string) {
+  return [QUERY_ROOT, 'epic', key] as const
+}
+
+export function useEpic(key: string) {
+  const api = useApi()
+  return useQuery<Epic>({
+    queryKey: epicQueryKey(key),
+    queryFn: ({ signal }) => api.get<Epic>(`/epics/${encodeURIComponent(key)}`, undefined, signal),
+    enabled: key !== '',
+  })
+}
+
 export function useStageMilestones(project: string | null) {
   const api = useApi()
   return useQuery({

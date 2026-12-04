@@ -295,6 +295,25 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
         [QUERY_ROOT, 'issue', ev.subject],
         [QUERY_ROOT, 'issues'],
       ]
+    case 'span': {
+      const keys: (readonly unknown[])[] = [
+        [QUERY_ROOT, 'issue-spans', ev.subject],
+        [QUERY_ROOT, 'epic-spans'],
+        [QUERY_ROOT, 'issue', ev.subject],
+        [QUERY_ROOT, 'issues'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+      if (ev.actor && ev.session_id) {
+        keys.push([QUERY_ROOT, 'session-spans', ev.actor, ev.session_id])
+      } else {
+        keys.push([QUERY_ROOT, 'session-spans'])
+      }
+      if (ev.kind === 'span.git_recorded') {
+        keys.push([QUERY_ROOT, 'commit-lookup'])
+      }
+      return keys
+    }
     default:
       return []
   }

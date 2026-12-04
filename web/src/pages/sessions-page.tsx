@@ -1,7 +1,7 @@
 import { AlertTriangleIcon, CornerDownRightIcon, GitBranchIcon, ServerIcon, XIcon } from 'lucide-react'
 import { useMemo, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router'
-import { useActivity, useSession, useSessions } from '@/api/queries'
+import { useActivity, useSession, useSessions, useSessionSpans } from '@/api/queries'
 import type { Session, SessionLocation, SessionRef } from '@/api/types'
 import { useAppState } from '@/app/state'
 import { ActivityItem } from '@/components/activity/activity-item'
@@ -10,6 +10,7 @@ import { IssueLink } from '@/components/issue/issue-link'
 import { ActorChip, IssueKey } from '@/components/issue/meta'
 import { PageHeader } from '@/components/layout/page-header'
 import { SessionRoleBadge, SessionStatusBadge, LocationConflictBadge, WaitingStateBadge } from '@/components/session/session-meta'
+import { WorkSpanTimeline } from '@/components/span/work-span-timeline'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -30,6 +31,7 @@ import { cn } from '@/lib/utils'
 
 const SESSION_LIST_LIMIT = 200
 const SESSION_ACTIVITY_LIMIT = 30
+const SESSION_SPAN_LIMIT = 30
 
 function SummaryStat({
   label,
@@ -311,6 +313,29 @@ export function SessionLocationDetails({
   )
 }
 
+function SessionWorkSpansSection({ selected }: { selected: SessionRef }) {
+  const q = useSessionSpans(selected.actor, selected.session_id, { limit: SESSION_SPAN_LIMIT })
+
+  return (
+    <section aria-label="작업 구간" className="space-y-2">
+      <div className="flex items-center justify-between">
+        <h4 className="text-xs font-semibold">작업 구간</h4>
+        {q.data ? <span className="text-[0.6875rem] tabular-nums text-muted-foreground">{q.data.total}건</span> : null}
+      </div>
+      <WorkSpanTimeline
+        spans={q.data?.items}
+        total={q.data?.total}
+        isPending={q.isPending}
+        error={q.error}
+        onRetry={() => void q.refetch()}
+        showIssue
+        showSession={false}
+        emptyMessage="이 세션의 작업 구간 기록이 없습니다."
+      />
+    </section>
+  )
+}
+
 function SessionActivityTimeline({ selected }: { selected: SessionRef }) {
   const q = useActivity({
     project: null,
@@ -473,6 +498,8 @@ export function SessionDetailBody({ session, onSelect }: { session: Session; onS
           </ul>
         )}
       </div>
+
+      <SessionWorkSpansSection key={`spans:${sessionKey(session)}`} selected={{ actor: session.actor, session_id: session.session_id }} />
 
       <SessionActivityTimeline key={sessionKey(session)} selected={{ actor: session.actor, session_id: session.session_id }} />
     </div>
