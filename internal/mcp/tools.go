@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 var errBadArgument = errors.New("invalid argument")
@@ -323,6 +324,136 @@ func buildTools() []tool {
 					IncludeArchived: incArchived,
 					Page:            client.Page{Limit: int(limit), Offset: int(offset)},
 				}))
+			},
+		},
+		{
+			Name:        "agb_span_start",
+			Description: "Start a work span on an issue for the calling session. Returns 409 if this session already has an open span on the issue.",
+			Schema: obj([]string{"issue"}, map[string]any{
+				"issue":          prop("string", "Issue key"),
+				"summary":        prop("string", "Optional work span summary (1-500 chars)"),
+				"model":          prop("string", "Optional execution model identifier"),
+				"parent_span_id": prop("integer", "Optional parent work span ID"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				issue, err := reqStr(a, "issue")
+				if err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "summary"); err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "model"); err != nil {
+					return nil, err
+				}
+				if v, ok := a["parent_span_id"]; ok && v != nil {
+					pid, err := intArg(a, "parent_span_id")
+					if err != nil {
+						return nil, err
+					}
+					if pid < 1 {
+						return nil, fmt.Errorf("%w: parent_span_id must be a positive integer", errBadArgument)
+					}
+				}
+				return body(c.StartWorkSpan(ctx, issue, passthrough(a, "summary", "model", "parent_span_id")))
+			},
+		},
+		{
+			Name:        "agb_span_end",
+			Description: "End an open work span with an outcome (completed, handed_off, abandoned, expired, taken_over) and optional summary.",
+			Schema: obj([]string{"span_id", "outcome"}, map[string]any{
+				"span_id": prop("integer", "Work span ID to end"),
+				"outcome": map[string]any{"type": "string", "enum": []string{
+					model.SpanOutcomeCompleted,
+					model.SpanOutcomeHandedOff,
+					model.SpanOutcomeAbandoned,
+					model.SpanOutcomeExpired,
+					model.SpanOutcomeTakenOver,
+				}},
+				"summary": prop("string", "Optional closing summary (1-500 chars)"),
+				"model":   prop("string", "Optional model identifier"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				spanID, err := intArg(a, "span_id")
+				if err != nil {
+					return nil, err
+				}
+				if spanID < 1 {
+					return nil, fmt.Errorf("%w: span_id must be a positive integer", errBadArgument)
+				}
+				outcome, err := reqStr(a, "outcome")
+				if err != nil {
+					return nil, err
+				}
+				if !model.ValidSpanOutcome(outcome) {
+					return nil, fmt.Errorf("%w: outcome must be one of completed, handed_off, abandoned, expired, taken_over", errBadArgument)
+				}
+				if _, err := strArg(a, "summary"); err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "model"); err != nil {
+					return nil, err
+				}
+				return body(c.UpdateWorkSpan(ctx, spanID, passthrough(a, "outcome", "summary", "model")))
+			},
+		},
+		{
+			Name:        "agb_span_list",
+			Description: "List work spans and their Git ranges/commits by issue, epic, or session (<actor>/<session_id>). Provide exactly one of issue, epic, or session.",
+			Schema: obj(nil, map[string]any{
+				"issue":   prop("string", "Issue key"),
+				"epic":    prop("string", "Epic key"),
+				"session": prop("string", "Session identifier in <actor>/<session_id> format"),
+				"limit":   prop("integer", "1-200, default 50"),
+				"offset":  prop("integer", "Pagination offset"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				issue, err := strArg(a, "issue")
+				if err != nil {
+					return nil, err
+				}
+				epic, err := strArg(a, "epic")
+				if err != nil {
+					return nil, err
+				}
+				session, err := strArg(a, "session")
+				if err != nil {
+					return nil, err
+				}
+				limit, err := intArg(a, "limit")
+				if err != nil {
+					return nil, err
+				}
+				offset, err := intArg(a, "offset")
+				if err != nil {
+					return nil, err
+				}
+				targets := 0
+				if strings.TrimSpace(issue) != "" {
+					targets++
+				}
+				if strings.TrimSpace(epic) != "" {
+					targets++
+				}
+				if strings.TrimSpace(session) != "" {
+					targets++
+				}
+				if targets != 1 {
+					return nil, fmt.Errorf("%w: provide exactly one of issue, epic, or session", errBadArgument)
+				}
+				p := client.Page{Limit: int(limit), Offset: int(offset)}
+				switch {
+				case strings.TrimSpace(issue) != "":
+					return body(c.ListIssueSpans(ctx, strings.TrimSpace(issue), p))
+				case strings.TrimSpace(epic) != "":
+					return body(c.ListEpicSpans(ctx, strings.TrimSpace(epic), p))
+				default:
+					actor, sessID, ok := strings.Cut(strings.TrimSpace(session), "/")
+					if !ok || actor == "" || sessID == "" {
+						return nil, fmt.Errorf("%w: session must be in <actor>/<session_id> format", errBadArgument)
+					}
+					return body(c.ListSessionSpans(ctx, actor, sessID, p))
+				}
 			},
 		},
 	}

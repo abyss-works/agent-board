@@ -94,7 +94,7 @@ func TestCommentWithStatusChange(t *testing.T) {
 	srv.on("PATCH", "/v1/issues/CLI-1", canned{body: issueJSON})
 	srv.on("POST", "/v1/issues/CLI-1/comments", canned{status: 201, body: `{"id":1,"issue":"CLI-1","project":"CLI","kind":"commented","actor":"claude","session_id":"s","client_host":"h","at":"2026-10-17T05:46:06.000Z","changes":null,"summary":"끝","body":"결과"}`})
 	h := newHarness(t, srv, false)
-	if code := h.run("issue", "comment", "CLI-1", "--status", "done", "--reason", "구현 완료", "--summary", "끝", "--body", "결과"); code != 0 {
+	if code := h.run("issue", "comment", "CLI-1", "--status", "done", "--reason", "구현 완료", "--summary", "끝", "--body", "결과", "--no-git"); code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, h.stderr)
 	}
 	// done also reads the activity for location comments to link merges.

@@ -216,6 +216,8 @@ const Usage = `사용법: agb <명령> [옵션]
   milestone         마일스톤 목록·단건·생성·수정·닫기·다시 열기·삭제
   template          이슈 종류별 본문 템플릿 목록·출력
   issue             이슈 목록·단건·생성·수정·삭제·검증·댓글·활동
+  span              작업 구간 시작·종료·Git 범위 기록·목록 조회
+  commit            Git 커밋 SHA 접두사로 작업 구간·이슈·세션 역조회
   release           릴리즈 전 미검증 항목 점검 (release check)
   doc               기록 문서 작성·검사·등록·동기화·상태 수정·검색·조회
   spec              스펙 목록·등록·조회
@@ -302,7 +304,7 @@ SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이
 `
 
 var root = &command{name: "agb", subs: []*command{
-	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, releaseCmd, docCmd, msgCmd, initCmd,
+	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, spanCmd, commitCmd, releaseCmd, docCmd, msgCmd, initCmd,
 	agendaCmd, digestCmd, activityCmd, watchCmd, boardCmd, queueCmd, labelsCmd, searchCmd, findCmd, graphCmd, recallCmd, contextCmd, readyCmd, edgeCmd, specCmd, recordCmd, epicCmd, mcpCmd,
 }}
 
@@ -585,7 +587,7 @@ func (a *App) client(g *globals, needAuth bool) (*client.Client, error) {
 func (a *App) newClient(s Settings) *client.Client {
 	return &client.Client{
 		BaseURL: s.URL, Token: s.Token, Actor: s.Actor, SessionID: s.SessionID, ClientHost: s.ClientHost,
-		Version: a.Version, HTTP: a.HTTP,
+		Model: s.Model, Version: a.Version, HTTP: a.HTTP,
 	}
 }
 

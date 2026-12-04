@@ -33,7 +33,7 @@ func TestIssueClaimCommands(t *testing.T) {
 	if code := h.run("issue", "claim", "CLI-1"); code != 0 {
 		t.Fatalf("claim table: code=%d stderr=%s", code, h.stderr)
 	}
-	if req := srv.last(); req.Method != "POST" || req.Path != "/v1/issues/CLI-1/claim" {
+	if req := srv.lastMatching("POST", "/v1/issues/CLI-1/claim"); req.Method != "POST" || req.Path != "/v1/issues/CLI-1/claim" {
 		t.Errorf("claim req = %s %s", req.Method, req.Path)
 	}
 	for _, want := range []string{"key:", "CLI-1", "actor:", "claude", "session_id:", "sess-1", "claimed_at:", "2026-11-20 10:00", "active:", "true"} {
@@ -57,13 +57,13 @@ func TestIssueClaimCommands(t *testing.T) {
 	if code := h.run("issue", "unclaim", "CLI-1", "--json"); code != 0 {
 		t.Fatalf("unclaim empty: code=%d stderr=%s", code, h.stderr)
 	}
-	if req := srv.last(); req.Method != "DELETE" || req.Path != "/v1/issues/CLI-1/claim" || req.Body != "" {
+	if req := srv.lastMatching("DELETE", "/v1/issues/CLI-1/claim"); req.Method != "DELETE" || req.Path != "/v1/issues/CLI-1/claim" || req.Body != "" {
 		t.Errorf("unclaim empty req = %s %s %q", req.Method, req.Path, req.Body)
 	}
 	if code := h.run("issue", "unclaim", "CLI-1", "--outcome", "done", "--reason", "작업 마침", "--table"); code != 0 {
 		t.Fatalf("unclaim with flags: code=%d stderr=%s", code, h.stderr)
 	}
-	if body := strings.TrimSpace(srv.last().Body); body != `{"outcome":"done","reason":"작업 마침"}` {
+	if body := strings.TrimSpace(srv.lastMatching("DELETE", "/v1/issues/CLI-1/claim").Body); body != `{"outcome":"done","reason":"작업 마침"}` {
 		t.Errorf("unclaim body = %s", body)
 	}
 	for _, want := range []string{"key:", "CLI-1", "active:", "false", "outcome:", "done", "reason:", "작업 마침"} {

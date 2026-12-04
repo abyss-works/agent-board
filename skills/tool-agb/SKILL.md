@@ -27,6 +27,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 | 메시지 | `agb msg put -p <KEY> --title "<제목>"`, `agb msg list --unread`, `agb msg ack <ID>` ("메시지 공간") |
 | 이벤트 구독 | `agb watch [-p <KEY>] [--kind <접두사>] [--after <id>]` ("이벤트 스트림") |
 | 세션과 대기 | `agb session start --role subagent --issue <KEY>`, `agb session set --state <상태>` ("세션과 대기 상태") |
+| 작업 구간 | `agb span start\|end\|git\|list`, `agb commit show <SHA>` ("작업 구간과 Git 커밋") |
 
 `agb`가 설치되어 있지 않거나, 서버 주소가 설정되어 있지 않거나, CLI·스킬을 새 릴리즈로 바꿀 때는 `references/setup.md`를 따른다.
 
@@ -604,9 +605,23 @@ PostgreSQL 모드 서버는 위 검색을 한 번의 호출로 묶은 `context`�
   - `agb record list <KEY> [--session <세션 ID 또는 행위자/세션>] [--kind <종류>] [--include-archived]`로 불변 기록을 세션 귀속 기준으로 걸러 보고(`agb doc list -p <KEY> --session <세션>`도 지원), `agb record get <KEY> <이름>`으로 단건과 세션 귀속(`created_session`, `updated_session`)을 확인한다.
   - `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다. `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
 - 에픽·마일스톤: 에픽(`agb epic ...`)으로 큰 작업을 묶는다. 마일스톤은 `planned` → `active`(`agb milestone start <ID>`) → `closed`(`agb milestone close <ID>`)로 진행한다. 배정 조건은 2절 "선택 단계: 마일스톤"을 따른다.
-- MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add`, `agb_record_list` 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
+- MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add`, `agb_record_list`, `agb_span_start`, `agb_span_end`, `agb_span_list` 10개 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
   - 모든 MCP 도구는 호출마다 `1) 도구 인자 session_id -> 2) MCP 요청 _meta.session_id -> 3) 프로세스 기본 세션(AGB_SESSION_ID 또는 cli-YYYYMMDD)` 3단 우선순위로 `X-Session-Id`를 결정한다.
   - 명시된 `session_id`가 형식(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)을 통과하지 못하면 서버에 요청을 보내기 전에 MCP 도구 오류로 즉시 거부한다.
+
+### 작업 구간과 Git 커밋
+
+PostgreSQL 모드 서버는 이슈별 작업 구간(`work_span`)과 다중 저장소 Git 커밋 이력을 보드 DB에만 단방향으로 기록한다(Git 커밋 메시지·트레일러·노트에는 이슈 키나 세션 ID를 남기지 않는다).
+
+- 자동 Git 스냅샷: `agb issue update <KEY> --status doing`, `agb issue claim <KEY>` 실행 시 `.agb.json` `location.repos` 전체 저장소(없으면 현재 저장소)의 `base_sha`를 자동 기록하고, `done|review|backlog|cancelled` 전이나 `unclaim`, `issue comment --status done|review` 시 `head_sha`와 `base..head` 커밋(최대 200건 저장, `commit_count` 실건수 유지)을 자동 기록한다.
+  - 원격 URL은 자격 증명을 제거한 `host/owner/repo`로 정규화되고, 원격 없는 로컬 저장소는 `local:<저장소이름>` 슬러그만 전송한다(절대 파일시스템 경로·diff·파일 목록 미전송).
+  - Git 저장소 밖에서는 오류 없이 건너뛰며, 스냅샷을 끄려면 `--no-git`을 준다. 실행 모델명은 요청 `--model`, `X-Model` 헤더, `AGB_MODEL` 환경변수 순으로 기록된다.
+- 명시 명령:
+  - 시작·종료: `agb span start <ISSUE> [--summary "..."] [--model "..."] [--repo ...] [--no-git]`, `agb span end <SPAN_ID|ISSUE> --outcome completed|handed_off|abandoned|expired|taken_over [--summary "..."] [--integration-sha <SHA>] [--no-git]`
+  - Git 범위 보정(리베이스·스쿼시 통합 커밋 등): `agb span git <SPAN_ID|ISSUE> [--base <SHA>] [--head <SHA>] [--integration-sha <SHA>] [--kind work|merged] [--repo ...]`
+  - 목록·역조회: `agb span list --issue <KEY> | --epic <KEY> | --session <행위자/세션>`, `agb commit show <7~40자 SHA> [--repo <REPO_ID>]`
+  - `agb issue get <KEY>`와 `agb epic get <KEY>` 표 출력에도 `work_span_count`, `git_commit_count` 요약이 포함된다.
+- MCP 도구: `agb_span_start`, `agb_span_end`, `agb_span_list`로 같은 작업 구간 API를 호출할 수 있다.
 
 ## 메시지 공간
 
