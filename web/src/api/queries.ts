@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BASE_URL, useApi } from '@/app/state'
 import { milestoneListParams, normalizeMilestone } from '@/lib/milestones'
-import { issueListQuery, type IssueListFilters, type RecordListParams, type SessionListParams } from './client'
+import { issueListQuery, type IssueListFilters, type RecordListParams, type SessionListParams, type WorkSpanListParams } from './client'
 import type {
   Activity,
   ActorCreate,
@@ -10,8 +10,10 @@ import type {
   ActorTokenFilter,
   Agenda,
   Board,
+  CommitLookupResponse,
   DeviceAuthorization,
   DeviceAuthorizationPatch,
+  EpicWorkSpan,
   Health,
   Issue,
   IssueCreate,
@@ -35,6 +37,7 @@ import type {
   TopicCreate,
   TopicPatch,
   TopicStatus,
+  WorkSpan,
 } from './types'
 
 /** 모든 질의 키는 이 값으로 시작한다. 쓰기 뒤 이 값으로 모든 조회를 다시 불러온다. */
@@ -117,6 +120,68 @@ export function useIssueActivity(key: string) {
   return useQuery({
     queryKey: [QUERY_ROOT, 'issue-activity', key],
     queryFn: ({ signal }) => api.get<Page<Activity>>(`/issues/${key}/activity`, { limit: 200 }, signal),
+  })
+}
+
+export function issueSpansQueryKey(key: string, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'issue-spans', key, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 이슈 소속 작업 구간과 Git 커밋 타임라인 조회. */
+export function useIssueSpans(key: string, params?: WorkSpanListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery<Page<WorkSpan>>({
+    queryKey: issueSpansQueryKey(key, params),
+    queryFn: ({ signal }) => api.listIssueSpans(key, params, signal),
+    enabled: key !== '' && (options?.enabled ?? true),
+  })
+}
+
+export function epicSpansQueryKey(key: string, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'epic-spans', key, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 에픽 소속 이슈의 작업 구간 롤업 타임라인 조회. */
+export function useEpicSpans(key: string, params?: WorkSpanListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery<Page<EpicWorkSpan>>({
+    queryKey: epicSpansQueryKey(key, params),
+    queryFn: ({ signal }) => api.listEpicSpans(key, params, signal),
+    enabled: key !== '' && (options?.enabled ?? true),
+  })
+}
+
+export function sessionSpansQueryKey(actor: string | null, sessionId: string | null, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'session-spans', actor, sessionId, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 세션별 작업 구간 목록 조회. */
+export function useSessionSpans(
+  actor: string | null,
+  sessionId: string | null,
+  params?: WorkSpanListParams,
+  options?: { enabled?: boolean },
+) {
+  const api = useApi()
+  return useQuery<Page<WorkSpan>>({
+    queryKey: sessionSpansQueryKey(actor, sessionId, params),
+    queryFn: ({ signal }) => api.listSessionSpans(actor!, sessionId!, params, signal),
+    enabled: actor !== null && sessionId !== null && (options?.enabled ?? true),
+  })
+}
+
+export function commitLookupQueryKey(sha: string | null, repo?: string | null) {
+  return [QUERY_ROOT, 'commit-lookup', sha, repo ?? null] as const
+}
+
+/** 커밋 SHA 접두사(7~40자) 역조회. */
+export function useCommitLookup(sha: string | null, repo?: string | null, options?: { enabled?: boolean }) {
+  const api = useApi()
+  const trimmed = sha?.trim() ?? ''
+  return useQuery<CommitLookupResponse>({
+    queryKey: commitLookupQueryKey(trimmed || null, repo),
+    queryFn: ({ signal }) => api.lookupCommit(trimmed, repo ? { repo } : undefined, signal),
+    enabled: trimmed.length >= 7 && (options?.enabled ?? true),
   })
 }
 

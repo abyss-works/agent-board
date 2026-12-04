@@ -33,6 +33,9 @@ var (
 	ErrClaimForbidden         = errors.New("claim forbidden")
 	ErrSessionExists          = errors.New("session already exists")
 	ErrUnverifiedIssues       = errors.New("unverified issues remain")
+	ErrSpanAlreadyOpen        = errors.New("work span already open")
+	ErrSpanAlreadyEnded       = errors.New("work span already ended")
+	ErrSpanForbidden          = errors.New("work span forbidden")
 )
 
 // Optional distinguishes an omitted patch field from an explicit null or value.
@@ -360,6 +363,53 @@ type EventFilter struct {
 	Limit   int
 }
 
+// StartWorkSpanInput carries fields for explicitly starting a work span on an issue.
+type StartWorkSpanInput struct {
+	Model        *string
+	ParentSpanID *int64
+	Summary      *string
+}
+
+// WorkSpanPatch is a partial update for a work span (ending it or updating summary/model).
+type WorkSpanPatch struct {
+	Outcome *string
+	Summary Optional[string]
+	Model   Optional[string]
+}
+
+// RecordSpanGitCommitInput carries one commit entry for RecordSpanGit.
+type RecordSpanGitCommitInput struct {
+	SHA          string      `json:"sha"`
+	Subject      string      `json:"subject"`
+	FilesChanged int         `json:"files_changed"`
+	CommittedAt  *model.Time `json:"committed_at,omitempty"`
+}
+
+// RecordSpanGitInput carries fields for recording a Git range and commits on a work span.
+type RecordSpanGitInput struct {
+	Kind           string
+	RepoID         string
+	Branch         string
+	BaseSHA        string
+	HeadSHA        *string
+	IntegrationSHA *string
+	CommitCount    *int
+	Commits        []RecordSpanGitCommitInput
+}
+
+// WorkSpanFilter narrows work span list queries.
+type WorkSpanFilter struct {
+	Limit  int
+	Offset int
+}
+
+// EpicWorkSpan embeds WorkSpan with issue key and title metadata for epic rollups.
+type EpicWorkSpan struct {
+	model.WorkSpan
+	IssueKey   string `json:"issue_key"`
+	IssueTitle string `json:"issue_title"`
+}
+
 // CreateTokenInput carries fields for creating an actor token.
 type CreateTokenInput struct {
 	Actor           string
@@ -424,6 +474,14 @@ type DomainStore interface {
 	CreateChildSession(ctx context.Context, tr Trace, in ChildSessionInput) (model.Session, error)
 	ClaimIssue(ctx context.Context, tr Trace, issueKey string, reason string) (model.IssueClaim, bool, error)
 	ReleaseIssueClaim(ctx context.Context, tr Trace, issueKey string, outcome string, reason *string) (model.IssueClaim, error)
+	StartWorkSpan(ctx context.Context, tr Trace, issueKey string, in StartWorkSpanInput) (model.WorkSpan, error)
+	GetWorkSpan(ctx context.Context, spanID int64) (model.WorkSpan, error)
+	UpdateWorkSpan(ctx context.Context, tr Trace, spanID int64, patch WorkSpanPatch) (model.WorkSpan, error)
+	RecordSpanGit(ctx context.Context, tr Trace, spanID int64, in RecordSpanGitInput) (model.WorkSpanGitRange, error)
+	ListIssueSpans(ctx context.Context, issueKey string, filter WorkSpanFilter) ([]model.WorkSpan, int, error)
+	ListEpicSpans(ctx context.Context, epicKey string, filter WorkSpanFilter) ([]EpicWorkSpan, int, error)
+	ListSessionSpans(ctx context.Context, actor, sessionID string, filter WorkSpanFilter) ([]model.WorkSpan, int, error)
+	LookupCommit(ctx context.Context, shaPrefix string, repoID string) ([]model.CommitAttribution, error)
 	CreateMessage(ctx context.Context, tr Trace, projectKey string, in CreateMessageInput) (model.Message, error)
 	GetMessage(ctx context.Context, messageID int64) (model.Message, error)
 	ListMessages(ctx context.Context, projectKey string, filter MessageFilter) ([]model.Message, int, error)

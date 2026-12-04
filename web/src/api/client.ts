@@ -4,6 +4,8 @@ import type {
   ActorCreate,
   ActorPatch,
   Agenda,
+  CommitLookupResponse,
+  EpicWorkSpan,
   ErrorDetail,
   EventListResponse,
   Issue,
@@ -11,6 +13,7 @@ import type {
   RecordSummary,
   Session,
   VerificationState,
+  WorkSpan,
 } from './types'
 
 export interface ClientConfig {
@@ -126,6 +129,11 @@ export function isActorInactive(err: unknown): boolean {
 /** 이미 승인되거나 거부된 기기 승인 요청을 바꾸려 한 오류(409 conflict, `details[].reason`이 not_pending). */
 export function isNotPending(err: unknown): boolean {
   return isApiError(err) && err.status === 409 && err.code === 'conflict' && err.details.some((d) => d.reason === 'not_pending')
+}
+
+/** PostgreSQL 전용 기능에 SQLite 백엔드로 접근했을 때(501 not_implemented). */
+export function isNotImplemented(err: unknown): boolean {
+  return isApiError(err) && err.status === 501
 }
 
 /** 사람이 읽을 오류 문구. */
@@ -244,6 +252,15 @@ export interface EventStreamParams {
   lastEventId?: string
 }
 
+export interface WorkSpanListParams {
+  limit?: number
+  offset?: number
+}
+
+export interface CommitLookupParams {
+  repo?: string
+}
+
 export interface RequestOptions {
   query?: QueryParams
   body?: unknown
@@ -334,6 +351,30 @@ export class ApiClient {
 
   listEvents(params?: EventListParams, signal?: AbortSignal): Promise<EventListResponse> {
     return this.get<EventListResponse>('/events', params ? { ...params } : undefined, signal)
+  }
+
+  listIssueSpans(key: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<WorkSpan>> {
+    return this.get<Page<WorkSpan>>(`/issues/${encodeURIComponent(key)}/spans`, params ? { ...params } : undefined, signal)
+  }
+
+  listEpicSpans(key: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<EpicWorkSpan>> {
+    return this.get<Page<EpicWorkSpan>>(`/epics/${encodeURIComponent(key)}/spans`, params ? { ...params } : undefined, signal)
+  }
+
+  listSessionSpans(actor: string, sessionId: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<WorkSpan>> {
+    return this.get<Page<WorkSpan>>(
+      `/sessions/${encodeURIComponent(actor)}/${encodeURIComponent(sessionId)}/spans`,
+      params ? { ...params } : undefined,
+      signal,
+    )
+  }
+
+  lookupCommit(sha: string, params?: CommitLookupParams, signal?: AbortSignal): Promise<CommitLookupResponse> {
+    return this.get<CommitLookupResponse>(
+      `/commits/${encodeURIComponent(sha)}`,
+      params?.repo ? { repo: params.repo } : undefined,
+      signal,
+    )
   }
 
   async openEventStream(params?: EventStreamParams, signal?: AbortSignal): Promise<Response> {

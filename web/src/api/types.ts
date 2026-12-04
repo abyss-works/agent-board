@@ -19,6 +19,8 @@ export type DocumentState = 'current' | 'superseded' | 'archived'
 export type ActorTokenFilter = 'active' | 'revoked' | 'all'
 export type SessionRole = 'main' | 'subagent' | 'runner'
 export type SessionState = 'waiting_approval' | 'waiting_input' | 'waiting_external'
+export type SpanOutcome = 'completed' | 'handed_off' | 'abandoned' | 'expired' | 'taken_over'
+export type SpanGitKind = 'work' | 'merged'
 
 export const ISSUE_TYPES: IssueType[] = ['feature', 'bug', 'design', 'idea', 'observation']
 export const ISSUE_STATUSES: IssueStatus[] = ['backlog', 'doing', 'review', 'done', 'cancelled', 'deleted']
@@ -33,6 +35,8 @@ export const DOCUMENT_KINDS: DocumentKind[] = ['decision', 'incident', 'report',
 export const DOCUMENT_STATES: DocumentState[] = ['current', 'superseded', 'archived']
 export const SESSION_ROLES: SessionRole[] = ['main', 'subagent', 'runner']
 export const SESSION_STATES: SessionState[] = ['waiting_approval', 'waiting_input', 'waiting_external']
+export const SPAN_OUTCOMES: SpanOutcome[] = ['completed', 'handed_off', 'abandoned', 'expired', 'taken_over']
+export const SPAN_GIT_KINDS: SpanGitKind[] = ['work', 'merged']
 
 export interface SessionSummary {
   id: number
@@ -117,6 +121,9 @@ export interface IssueSummary {
   topic: number | null
   /** `대주제/주제` 또는 `대주제`. 주제가 없으면 null이다. */
   topic_path: string | null
+  /** 이슈가 속한 에픽의 ID와 키. 없으면 생략되거나 null이다. */
+  epic_id?: number | null
+  epic_key?: string | null
   /** 이슈가 속한 마일스톤의 ID. 마일스톤은 하나만 붙는다. */
   milestone: number | null
   /** 마일스톤 이름. 마일스톤이 없으면 null이다. 삭제된 마일스톤이어도 이름이 온다. */
@@ -145,6 +152,10 @@ export interface IssueSummary {
   completed_session?: SessionSummary | null
   status_changed_session?: SessionSummary | null
   verified_session?: SessionSummary | null
+  /** 이슈에 기록된 작업 구간 수. 없으면 생략된다(0으로 취급). */
+  work_span_count?: number
+  /** 이슈에 귀속된 Git 커밋 수. 없으면 생략된다(0으로 취급). */
+  git_commit_count?: number
   /** 열린 이슈가 30일 넘게 활동(수정, 댓글)이 없었다. 서버가 읽을 때 계산한다. */
   dormant: boolean
   /** q 검색일 때만 붙는다. 일치 부분은 [ ]로 감싼다. */
@@ -556,4 +567,86 @@ export interface EventItem {
 export interface EventListResponse {
   items: EventItem[]
   next_after: number
+}
+
+/** 작업 구간 Git 범위에 속한 단건 커밋 메타데이터. */
+export interface WorkSpanGitCommit {
+  id: number
+  range_id: number
+  seq: number
+  sha: string
+  subject: string
+  files_changed: number
+  committed_at?: string | null
+}
+
+/** 작업 구간 동안 한 저장소에서 만든 Git 커밋 범위. */
+export interface WorkSpanGitRange {
+  id: number
+  span_id: number
+  kind: SpanGitKind
+  repo_id: string
+  branch: string
+  base_sha: string
+  head_sha?: string | null
+  integration_sha?: string | null
+  commit_count: number
+  recorded_at: string
+  commits?: WorkSpanGitCommit[]
+}
+
+/** 한 세션이 이슈에서 작업한 구간과 Git 커밋 범위. */
+export interface WorkSpan {
+  id: number
+  issue: string
+  actor: string
+  session_id: string
+  user_id?: string | null
+  client_host: string
+  model?: string | null
+  claim_id?: number | null
+  parent_span_id?: number | null
+  started_at: string
+  ended_at: string | null
+  outcome: SpanOutcome | null
+  summary?: string | null
+  active: boolean
+  git_ranges?: WorkSpanGitRange[]
+}
+
+/** 에픽 소속 이슈의 작업 구간 롤업 항목. */
+export interface EpicWorkSpan extends WorkSpan {
+  issue_key: string
+  issue_title: string
+}
+
+/** 커밋 SHA 접두사 역조회 결과의 단건 귀속 정보. */
+export interface CommitAttribution {
+  sha: string
+  subject?: string
+  files_changed?: number
+  committed_at?: string | null
+  matched_by: string
+  repo_id: string
+  branch: string
+  kind: SpanGitKind
+  range_id: number
+  span_id: number
+  issue: string
+  epic_key?: string | null
+  actor: string
+  session_id: string
+  user_id?: string | null
+  client_host: string
+  model?: string | null
+  span_started_at: string
+  span_ended_at?: string | null
+  span_outcome?: SpanOutcome | null
+}
+
+/** GET /v1/commits/{sha} 응답. */
+export interface CommitLookupResponse {
+  sha: string
+  items: CommitAttribution[]
+  total: number
 }

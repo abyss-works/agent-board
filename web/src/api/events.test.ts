@@ -241,6 +241,51 @@ describe('queryKeysForEvent', () => {
     ])
   })
 
+  it('span.* 이벤트의 무효화 키 목록을 돌려준다', () => {
+    expect(
+      queryKeysForEvent(
+        eventFixture({ kind: 'span.started', subject: 'DEMO-1', actor: 'claude', session_id: 'sess-1' }),
+      ),
+    ).toEqual([
+      ['agb', 'issue-spans', 'DEMO-1'],
+      ['agb', 'epic-spans'],
+      ['agb', 'issue', 'DEMO-1'],
+      ['agb', 'issues'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+      ['agb', 'session-spans', 'claude', 'sess-1'],
+    ])
+
+    expect(
+      queryKeysForEvent(
+        eventFixture({ kind: 'span.ended', subject: 'DEMO-2', actor: '', session_id: '' }),
+      ),
+    ).toEqual([
+      ['agb', 'issue-spans', 'DEMO-2'],
+      ['agb', 'epic-spans'],
+      ['agb', 'issue', 'DEMO-2'],
+      ['agb', 'issues'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+      ['agb', 'session-spans'],
+    ])
+
+    expect(
+      queryKeysForEvent(
+        eventFixture({ kind: 'span.git_recorded', subject: 'DEMO-3', actor: 'codex', session_id: 'sess-2' }),
+      ),
+    ).toEqual([
+      ['agb', 'issue-spans', 'DEMO-3'],
+      ['agb', 'epic-spans'],
+      ['agb', 'issue', 'DEMO-3'],
+      ['agb', 'issues'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+      ['agb', 'session-spans', 'codex', 'sess-2'],
+      ['agb', 'commit-lookup'],
+    ])
+  })
+
   it('message.* 및 알 수 없는 접두사는 빈 배열을 돌려준다', () => {
     expect(queryKeysForEvent(eventFixture({ kind: 'message.created', subject: '1' }))).toEqual([])
     expect(queryKeysForEvent(eventFixture({ kind: 'unknown.event', subject: 'x' }))).toEqual([])

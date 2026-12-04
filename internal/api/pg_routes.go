@@ -46,6 +46,14 @@ func (h *handler) registerPGRoutes(mux *http.ServeMux) {
 	route(mux, "/v1/issues/{key}/claim", methods{"POST": h.pgClaimIssue, "DELETE": h.pgReleaseClaim})
 	route(mux, "/v1/issues/{key}/verify", methods{"POST": h.pgVerifyIssue, "DELETE": h.pgUnverifyIssue})
 
+	// Work spans and Git commit attribution
+	route(mux, "/v1/issues/{key}/spans", methods{"GET": h.pgListIssueSpans, "POST": h.pgStartWorkSpan})
+	route(mux, "/v1/spans/{id}", methods{"GET": h.pgGetWorkSpan, "PATCH": h.pgPatchWorkSpan})
+	route(mux, "/v1/spans/{id}/git", methods{"POST": h.pgRecordSpanGit})
+	route(mux, "/v1/epics/{key}/spans", methods{"GET": h.pgListEpicSpans})
+	route(mux, "/v1/sessions/{actor}/{session}/spans", methods{"GET": h.pgListSessionSpans})
+	route(mux, "/v1/commits/{sha}", methods{"GET": h.pgLookupCommit})
+
 	// Mutable specs
 	route(mux, "/v1/projects/{key}/specs", methods{"GET": h.pgListSpecs})
 	route(mux, "/v1/projects/{key}/specs/{slug}", methods{"GET": h.pgGetSpec, "PUT": h.pgUpsertSpec})
@@ -189,6 +197,13 @@ func (h *handler) pgStoreError(r *http.Request, err error) *apiError {
 	case errors.Is(err, pgstore.ErrClaimForbidden):
 		return forbidden("다른 세션의 점유는 해제할 수 없습니다.",
 			Detail{Field: "claim", Reason: "not_claim_holder", Message: "점유한 세션 본인이나 사용자 행위자만 점유를 해제할 수 있습니다."})
+	case errors.Is(err, pgstore.ErrSpanAlreadyOpen):
+		return conflict("span_already_open", "같은 세션의 열린 작업 구간이 이미 있습니다.")
+	case errors.Is(err, pgstore.ErrSpanAlreadyEnded):
+		return conflict("span_already_ended", "이미 종료된 작업 구간입니다.")
+	case errors.Is(err, pgstore.ErrSpanForbidden):
+		return forbidden("다른 세션의 작업 구간은 수정할 수 없습니다.",
+			Detail{Field: "span", Reason: "not_span_owner", Message: "작업 구간을 연 세션 본인이나 사용자 행위자만 수정할 수 있습니다."})
 	case errors.Is(err, pgstore.ErrSessionExists):
 		return conflict("exists", "같은 행위자의 같은 세션 ID가 이미 있습니다.")
 	case errors.As(err, &ierr):

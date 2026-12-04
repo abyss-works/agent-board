@@ -87,11 +87,19 @@ export interface StageMilestone {
 }
 
 export interface Epic {
+  id?: number
   key: string
   project: string
   title: string
   description: string
   status: 'open' | 'closed' | 'deleted'
+  source_issue_id?: number | null
+  source_issue_key?: string | null
+  closed_at?: string | null
+  created_at?: string
+  updated_at?: string
+  created_by?: string
+  updated_by?: string
   created_session?: SessionSummary | null
   updated_session?: SessionSummary | null
 }

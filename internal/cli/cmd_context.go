@@ -961,7 +961,11 @@ var epicGetCmd = &command{
 		if err != nil {
 			return err
 		}
-		return a.emit(g, resp, a.renderEpic)
+		if err := a.emit(g, resp, a.renderEpic); err != nil || g.fields != "" || a.jsonOutput(g) {
+			return err
+		}
+		a.printEpicSpanSummary(ctx, c, key)
+		return nil
 	},
 }
 

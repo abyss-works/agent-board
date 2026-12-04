@@ -238,6 +238,12 @@ func (a *App) renderIssue(w io.Writer, resp *client.Response) error {
 	pairs = appendSessionField(pairs, "completed_session", i.CompletedSession)
 	pairs = appendSessionField(pairs, "status_changed_session", i.StatusChangedSession)
 	pairs = appendSessionField(pairs, "verified_session", i.VerifiedSession)
+	if i.WorkSpanCount > 0 || i.GitCommitCount > 0 {
+		pairs = append(pairs,
+			[2]string{"work_span_count", strconv.Itoa(i.WorkSpanCount)},
+			[2]string{"git_commit_count", strconv.Itoa(i.GitCommitCount)},
+		)
+	}
 	fields(w, pairs)
 	if strings.TrimSpace(i.Body) != "" {
 		fmt.Fprintln(w)
