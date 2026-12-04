@@ -482,6 +482,7 @@ type Settings struct {
 	Actor      string
 	SessionID  string
 	ClientHost string
+	Model      string
 }
 
 // resolveSettings selects the context (--context > AGB_CONTEXT > current_context),
@@ -507,6 +508,7 @@ func resolveSettings(g *globals, getenv func(string) string, file Config, now ti
 		Actor:      actorOfContext(g, getenv, cc),
 		SessionID:  pick(g.sessionID, "AGB_SESSION_ID", file.SessionID),
 		ClientHost: pick(g.clientHost, "AGB_CLIENT_HOST", file.ClientHost),
+		Model:      strings.TrimSpace(getenv("AGB_MODEL")),
 	}
 	s.Token = tokenOfContext(s.Actor, getenv, cc, ctxName == localContextName)
 	if ctxName == localContextName && s.Actor == "" {
@@ -529,6 +531,13 @@ func resolveSettings(g *globals, getenv func(string) string, file Config, now ti
 	}
 	if !model.ValidClientHost(s.ClientHost) {
 		return s, usageErrorf("클라이언트 호스트 형식이 아닙니다 (점으로 나뉜 영숫자·하이픈 라벨, 64자 이내).")
+	}
+	if s.Model != "" {
+		cleaned, msg, ok := model.CleanSpanModel(s.Model)
+		if !ok {
+			return s, usageErrorf("AGB_MODEL 형식이 아닙니다: %s", msg)
+		}
+		s.Model = cleaned
 	}
 	return s, nil
 }

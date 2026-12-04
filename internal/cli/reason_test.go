@@ -18,7 +18,7 @@ func TestIssueUpdateSendsStatusReason(t *testing.T) {
 		t.Fatalf("code=%d stderr=%s", code, h.stderr)
 	}
 	var got map[string]any
-	if err := json.Unmarshal([]byte(srv.last().Body), &got); err != nil {
+	if err := json.Unmarshal([]byte(srv.lastMatching("PATCH", "/v1/issues/CLI-1").Body), &got); err != nil {
 		t.Fatal(err)
 	}
 	if got["status"] != "cancelled" || got["status_reason"] != "CLI-9와 중복" || len(got) != 2 {
@@ -29,8 +29,8 @@ func TestIssueUpdateSendsStatusReason(t *testing.T) {
 	if code := h.run("issue", "update", "CLI-1", "--status", "doing"); code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, h.stderr)
 	}
-	if strings.Contains(srv.last().Body, "status_reason") {
-		t.Errorf("status_reason sent without --reason: %s", srv.last().Body)
+	if body := srv.lastMatching("PATCH", "/v1/issues/CLI-1").Body; strings.Contains(body, "status_reason") {
+		t.Errorf("status_reason sent without --reason: %s", body)
 	}
 
 	// The CLI sends --reason as given; whether it fits the request is the server's rule.

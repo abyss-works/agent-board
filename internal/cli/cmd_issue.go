@@ -410,11 +410,12 @@ var issueUpdateCmd = &command{
   --verification <V>      사용자 검증 필요 여부. none 또는 pending (검증 완료는 agb issue verify)
   --verify-note <문구|none>  사용자 검증 메모. 1~500자. none 이면 메모를 지움
   --if-match <버전>       이 버전일 때만 수정. 숫자만 주어도 됩니다
+  --no-git                상태 전이 시 작업 구간 Git 스냅샷 자동 기록 생략
 ` + templateUsage,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("issue update", g)
 		var title, typ, priority, status, reason, body, bodyFile, parent, recheck, decision, topic, milestone, verification, verifyNote, ifMatch string
-		var noParent, noRecheck bool
+		var noParent, noRecheck, noGit bool
 		fs.StringVar(&title, "title", "", "")
 		fs.StringVar(&typ, "type", "", "")
 		fs.StringVar(&priority, "priority", "", "")
@@ -432,6 +433,7 @@ var issueUpdateCmd = &command{
 		fs.StringVar(&verification, "verification", "", "")
 		fs.StringVar(&verifyNote, "verify-note", "", "")
 		fs.StringVar(&ifMatch, "if-match", "", "")
+		fs.BoolVar(&noGit, "no-git", false, "")
 		arrays := []*arrayEdit{{field: "labels", flag: "label"}, {field: "depends_on", flag: "depends-on"}, {field: "refs", flag: "ref"}}
 		for _, e := range arrays {
 			e.register(fs)
@@ -568,6 +570,14 @@ var issueUpdateCmd = &command{
 		if err != nil {
 			return err
 		}
+		if !noGit && isSet(fs, "status") {
+			switch model.IssueStatus(status) {
+			case model.StatusDoing:
+				a.autoSnapshotIssueStart(ctx, c, key, nil)
+			case model.StatusDone, model.StatusReview, model.StatusBacklog, model.StatusCancelled:
+				a.autoSnapshotIssueEnd(ctx, c, key, nil)
+			}
+		}
 		return a.emit(g, resp, a.renderIssue)
 	},
 }
@@ -690,13 +700,19 @@ var issueUnverifyCmd = &command{
 
 var issueClaimCmd = &command{
 	name: "claim", summary: "이슈 점유",
-	usage: `사용법: agb issue claim <KEY>
+	usage: `사용법: agb issue claim <KEY> [--no-git]
 
 현재 세션으로 이슈를 점유합니다. 이미 같은 세션이 유효하게 점유 중이면 기존 점유를 돌려줍니다.
 다른 세션이 유효하게 점유 중이면 409(claimed)로 실패합니다.
+
+옵션:
+  --no-git                점유 시 작업 구간 Git base_sha 자동 기록 생략
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
-		pos, err := parseArgs(leafFlags("issue claim", g), args)
+		fs := leafFlags("issue claim", g)
+		var noGit bool
+		fs.BoolVar(&noGit, "no-git", false, "")
+		pos, err := parseArgs(fs, args)
 		if err != nil {
 			return err
 		}
@@ -712,25 +728,31 @@ var issueClaimCmd = &command{
 		if err != nil {
 			return err
 		}
+		if !noGit {
+			a.autoSnapshotIssueStart(ctx, c, key, nil)
+		}
 		return a.emit(g, resp, a.renderIssueClaim)
 	},
 }
 
 var issueUnclaimCmd = &command{
 	name: "unclaim", summary: "이슈 점유 해제",
-	usage: `사용법: agb issue unclaim <KEY> [--outcome done|abandoned] [--reason <사유>]
+	usage: `사용법: agb issue unclaim <KEY> [--outcome done|abandoned] [--reason <사유>] [--no-git]
 
 이슈의 미해제 점유를 해제합니다. 점유한 세션 본인이나 사용자 행위자만 해제할 수 있습니다.
 
 옵션:
   --outcome <결과>        done 또는 abandoned (생략하면 abandoned)
   --reason <사유>         해제 사유 (1~200자, 제어 문자 불가)
+  --no-git                점유 해제 시 작업 구간 Git 커밋 자동 기록 생략
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("issue unclaim", g)
 		var outcome, reason string
+		var noGit bool
 		fs.StringVar(&outcome, "outcome", "", "")
 		fs.StringVar(&reason, "reason", "", "")
+		fs.BoolVar(&noGit, "no-git", false, "")
 		pos, err := parseArgs(fs, args)
 		if err != nil {
 			return err
@@ -753,6 +775,9 @@ var issueUnclaimCmd = &command{
 		resp, err := c.UnclaimIssue(ctx, key, body)
 		if err != nil {
 			return err
+		}
+		if !noGit {
+			a.autoSnapshotIssueEnd(ctx, c, key, nil)
 		}
 		return a.emit(g, resp, a.renderIssueClaim)
 	},
@@ -806,6 +831,7 @@ var issueCommentCmd = &command{
   --repo <폴더>           작업 위치를 모을 저장소. 반복 가능. 주면 --location 을 뜻함.
                           기본은 저장소 설정 .agb.json 의 location.repos(agb help repo-config), 없으면
                           현재 폴더의 저장소 하나
+  --no-git                --status 전이 시 작업 구간 Git 스냅샷 자동 기록 생략
 ` + bodyUsage + `
 --status done 은 두 가지를 더 합니다.
   - 이슈의 작업 위치 댓글에 남은 저장소와 브랜치로, 현재 브랜치의 first-parent 이력에서 그 작업을 들인
@@ -822,9 +848,10 @@ var issueCommentCmd = &command{
 		fs.StringVar(&bodyFile, "body-file", "", "")
 		fs.StringVar(&status, "status", "", "")
 		fs.StringVar(&reason, "reason", "", "")
-		var location bool
+		var location, noGit bool
 		var repos stringList
 		fs.BoolVar(&location, "location", false, "")
+		fs.BoolVar(&noGit, "no-git", false, "")
 		fs.Var(&repos, "repo", "")
 		pos, err := parseArgs(fs, args)
 		if err != nil {
@@ -889,6 +916,14 @@ var issueCommentCmd = &command{
 			if status == string(model.StatusDone) {
 				if merges := a.linkMerges(ctx, c, key, issue, dirs); merges != "" {
 					text = strings.TrimRight(text, "\n") + "\n\n" + merges
+				}
+			}
+			if !noGit {
+				switch model.IssueStatus(status) {
+				case model.StatusDoing:
+					a.autoSnapshotIssueStart(ctx, c, key, repos)
+				case model.StatusDone, model.StatusReview, model.StatusBacklog, model.StatusCancelled:
+					a.autoSnapshotIssueEnd(ctx, c, key, repos)
 				}
 			}
 		}
