@@ -141,7 +141,7 @@ func (h *handler) revokeToken(w http.ResponseWriter, r *http.Request) {
 // of its own actor.
 func (h *handler) revokeCurrentToken(w http.ResponseWriter, r *http.Request) {
 	cred := credentialFrom(r.Context())
-	if cred.shared {
+	if cred.shared || cred.isUserSession {
 		writeError(w, errSharedToken)
 		return
 	}

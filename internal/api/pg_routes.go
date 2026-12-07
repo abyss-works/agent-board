@@ -2012,7 +2012,7 @@ func (h *handler) pgStreamEvents(w http.ResponseWriter, r *http.Request) {
 
 	actor := TraceFrom(r.Context()).Actor
 	cred := credentialFrom(r.Context())
-	sub, unsub, err := h.broker.Subscribe(actor, cred.tokenID)
+	sub, unsub, err := h.broker.Subscribe(actor, cred.tokenID, cred.webSessionID)
 	if err != nil {
 		switch {
 		case errors.Is(err, errBrokerClosed):
@@ -2057,7 +2057,7 @@ func (h *handler) pgStreamEvents(w http.ResponseWriter, r *http.Request) {
 	case <-sub.closed:
 		if a, ok := h.actor(actor); !ok || !a.Active {
 			writeError(w, errActorInactive)
-		} else if cred.tokenID > 0 {
+		} else if cred.tokenID > 0 || cred.webSessionID > 0 {
 			writeError(w, errUnauthorized)
 		} else {
 			writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "shutting_down", Message: "서버가 종료 중입니다."})
@@ -2270,7 +2270,7 @@ func (h *handler) pgRevokeToken(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) pgRevokeCurrentToken(w http.ResponseWriter, r *http.Request) {
 	cred := credentialFrom(r.Context())
-	if cred.shared {
+	if cred.shared || cred.isUserSession {
 		writeError(w, errSharedToken)
 		return
 	}
