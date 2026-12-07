@@ -585,3 +585,70 @@ describe('이벤트 API 호출', () => {
     expect(isNotImplemented(new ApiError(500, 'internal', '오류'))).toBe(false)
   })
 })
+
+describe('메시지 API 호출', () => {
+  it('listMessages는 프로젝트 경로와 필터 질의로 GET /v1/projects/{project}/messages를 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    const ctrl = new AbortController()
+
+    const res = await client.listMessages(
+      'APP',
+      {
+        to: 'reviewer',
+        to_role: 'main',
+        unread_by: 'owner',
+        issue: 'APP-12',
+        all: true,
+        limit: 100,
+        offset: 20,
+      },
+      ctrl.signal,
+    )
+
+    expect(res.total).toBe(0)
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].init.signal).toBe(ctrl.signal)
+    expect(calls[0].url).toBe(
+      '/api/staging/v1/projects/APP/messages?to=reviewer&to_role=main&unread_by=owner&issue=APP-12&all=true&limit=100&offset=20',
+    )
+  })
+
+  it('listMessages는 매개변수가 없으면 질의 없이 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    await client.listMessages('PROJ')
+    expect(calls[0].url).toBe('/api/staging/v1/projects/PROJ/messages')
+  })
+
+  it('getMessage는 GET /v1/messages/{id}를 호출하고 AbortSignal을 전달한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { id: 42, project: 'APP', title: '안내', state: 'active' })
+    const client = new ApiClient(config, fetchFn)
+    const ctrl = new AbortController()
+
+    const msg = await client.getMessage(42, ctrl.signal)
+    expect(msg.id).toBe(42)
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].init.signal).toBe(ctrl.signal)
+    expect(calls[0].url).toBe('/api/staging/v1/messages/42')
+  })
+
+  it('ackMessage는 POST /v1/messages/{id}/ack에 reader 본문을 보낸다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, {
+      message_id: 42,
+      reader: 'owner',
+      read_at: '2026-12-07T09:00:00.000Z',
+      read_by: 'owner',
+      read_session: 'web-0123456789abcdef',
+      read_host: 'web',
+    })
+    const client = new ApiClient(config, fetchFn)
+
+    const read = await client.ackMessage(42, 'owner')
+    expect(read.message_id).toBe(42)
+    expect(read.reader).toBe('owner')
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].url).toBe('/api/staging/v1/messages/42/ack')
+    expect(calls[0].init.body).toBe('{"reader":"owner"}')
+  })
+})
