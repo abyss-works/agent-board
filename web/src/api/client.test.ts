@@ -4,8 +4,12 @@ import {
   ApiError,
   NetworkError,
   ServerUnavailableError,
+  beginPasskeyLogin,
   buildQuery,
+  consumeAuthLink,
+  fetchAuthSession,
   fetchUserActorIds,
+  finishPasskeyLogin,
   headersFor,
   isActorInactive,
   isActorNotRegistered,
@@ -20,6 +24,9 @@ import {
   isUnauthorized,
   isValidationFailed,
   issueListQuery,
+  loginLocalSession,
+  logoutWebSession,
+  upgradeLegacyTokenSession,
   type ClientConfig,
 } from './client'
 
@@ -650,5 +657,196 @@ describe('메시지 API 호출', () => {
     expect(calls[0].init.method).toBe('POST')
     expect(calls[0].url).toBe('/api/staging/v1/messages/42/ack')
     expect(calls[0].init.body).toBe('{"reader":"owner"}')
+  })
+})
+
+describe('쿠키 세션과 웹 인증 API 호출', () => {
+  const cookieConfig: ClientConfig = {
+    baseUrl: '/api',
+    actor: 'owner',
+    sessionId: 'web-0123456789abcdef',
+    clientHost: 'web',
+  }
+
+  const sessionFixture = {
+    authenticated: true,
+    actor: 'owner',
+    session_id: 7,
+    expires_at: '2027-03-07T00:00:00Z',
+    has_passkey: true,
+    passkey_count: 1,
+    local_mode: false,
+    needs_setup: false,
+    passkey_available: true,
+  }
+
+  it('쿠키 모드에서 token이 비어 있으면 Authorization 헤더를 빼고 same-origin credentials를 보낸다', async () => {
+    expect(headersFor(cookieConfig)).toEqual({
+      'X-Actor': 'owner',
+      'X-Session-Id': 'web-0123456789abcdef',
+      'X-Client-Host': 'web',
+    })
+    expect(headersFor({ ...cookieConfig, token: null })).not.toHaveProperty('Authorization')
+    expect(headersFor({ ...cookieConfig, token: '' })).not.toHaveProperty('Authorization')
+
+    const { calls, fetchFn } = fakeFetch(200, { items: [] })
+    const client = new ApiClient(cookieConfig, fetchFn)
+    await client.get('/projects')
+    expect(calls[0].init.credentials).toBe('same-origin')
+    expect(calls[0].init.headers as Record<string, string>).not.toHaveProperty('Authorization')
+
+    const streamCalls: Captured[] = []
+    const streamClient = new ApiClient(cookieConfig, async (input, init) => {
+      streamCalls.push({ url: String(input), init: init ?? {} })
+      return new Response(new ReadableStream(), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    await streamClient.openEventStream()
+    expect(streamCalls[0].init.credentials).toBe('same-origin')
+    expect(streamCalls[0].init.headers as Record<string, string>).not.toHaveProperty('Authorization')
+  })
+
+  it('사전 인증 독립 함수는 same-origin 쿠키와 X-Client-Host 헤더로 요청한다', async () => {
+    const sessionFake = fakeFetch(200, sessionFixture)
+    const session = await fetchAuthSession('/api', sessionFake.fetchFn)
+    expect(session.actor).toBe('owner')
+    expect(sessionFake.calls[0].url).toBe('/api/v1/auth/session')
+    expect(sessionFake.calls[0].init.method).toBe('GET')
+    expect(sessionFake.calls[0].init.credentials).toBe('same-origin')
+
+    const localFake = fakeFetch(200, { ...sessionFixture, local_mode: true })
+    await loginLocalSession('/api', 'web', localFake.fetchFn)
+    expect(localFake.calls[0].url).toBe('/api/v1/auth/local')
+    expect(localFake.calls[0].init.method).toBe('POST')
+    expect(localFake.calls[0].init.credentials).toBe('same-origin')
+    expect((localFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const consumeFake = fakeFetch(200, sessionFixture)
+    await consumeAuthLink('/api', 'web', 'agbl_code123', consumeFake.fetchFn)
+    expect(consumeFake.calls[0].url).toBe('/api/v1/auth/links/consume')
+    expect(consumeFake.calls[0].init.method).toBe('POST')
+    expect(consumeFake.calls[0].init.credentials).toBe('same-origin')
+    expect((consumeFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+    expect(consumeFake.calls[0].init.body).toBe('{"code":"agbl_code123"}')
+
+    const beginFake = fakeFetch(200, { challenge_id: 'ch-1', publicKey: { challenge: 'YWJj' } })
+    await beginPasskeyLogin('/api', 'web', 'owner', beginFake.fetchFn)
+    expect(beginFake.calls[0].url).toBe('/api/v1/auth/passkey/login/begin')
+    expect(beginFake.calls[0].init.body).toBe('{"actor":"owner"}')
+    expect(beginFake.calls[0].init.credentials).toBe('same-origin')
+
+    const finishFake = fakeFetch(200, sessionFixture)
+    await finishPasskeyLogin(
+      '/api',
+      'web',
+      {
+        challenge_id: 'ch-1',
+        credential: {
+          id: 'c1',
+          rawId: 'c1',
+          type: 'public-key',
+          response: { clientDataJSON: 'YQ', authenticatorData: 'Yg', signature: 'Yw' },
+        },
+      },
+      finishFake.fetchFn,
+    )
+    expect(finishFake.calls[0].url).toBe('/api/v1/auth/passkey/login/finish')
+    expect(finishFake.calls[0].init.credentials).toBe('same-origin')
+    expect((finishFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const logoutFake = fakeFetch(204, null)
+    await logoutWebSession('/api', 'web', logoutFake.fetchFn)
+    expect(logoutFake.calls[0].url).toBe('/api/v1/auth/logout')
+    expect(logoutFake.calls[0].init.method).toBe('POST')
+    expect(logoutFake.calls[0].init.credentials).toBe('same-origin')
+    expect((logoutFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const upgradeFake = fakeFetch(200, sessionFixture)
+    await upgradeLegacyTokenSession(config, upgradeFake.fetchFn)
+    expect(upgradeFake.calls[0].url).toBe('/api/staging/v1/auth/session/upgrade')
+    expect(upgradeFake.calls[0].init.method).toBe('POST')
+    expect(upgradeFake.calls[0].init.credentials).toBe('same-origin')
+    expect((upgradeFake.calls[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${config.token}`)
+  })
+
+  it('ApiClient의 패스키·1회용 링크 관리 메서드가 올바른 경로와 본문을 보낸다', async () => {
+    const listFake = fakeFetch(200, {
+      items: [
+        {
+          id: 1,
+          actor: 'owner',
+          credential_id: 'cred-1',
+          name: 'Workstation',
+          transports: ['internal'],
+          created_at: '2026-12-07T00:00:00Z',
+          last_used_at: null,
+        },
+      ],
+    })
+    const passkeys = await new ApiClient(cookieConfig, listFake.fetchFn).listPasskeys()
+    expect(passkeys.items).toHaveLength(1)
+    expect(listFake.calls[0].url).toBe('/api/v1/auth/passkeys')
+    expect(listFake.calls[0].init.method).toBe('GET')
+    expect(listFake.calls[0].init.credentials).toBe('same-origin')
+
+    const regBeginFake = fakeFetch(200, {
+      challenge_id: 'reg-1',
+      publicKey: {
+        challenge: 'YWJj',
+        rp: { name: 'agent-board' },
+        user: { id: 'dXNlcg', name: 'owner', displayName: 'owner' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    })
+    await new ApiClient(cookieConfig, regBeginFake.fetchFn).beginPasskeyRegister('Laptop')
+    expect(regBeginFake.calls[0].url).toBe('/api/v1/auth/passkey/register/begin')
+    expect(regBeginFake.calls[0].init.body).toBe('{"name":"Laptop"}')
+
+    const regFinishFake = fakeFetch(201, {
+      id: 2,
+      actor: 'owner',
+      credential_id: 'cred-2',
+      name: 'Laptop',
+      transports: ['internal'],
+      created_at: '2026-12-07T00:00:00Z',
+      last_used_at: null,
+    })
+    await new ApiClient(cookieConfig, regFinishFake.fetchFn).finishPasskeyRegister({
+      challenge_id: 'reg-1',
+      name: 'Laptop',
+      credential: {
+        id: 'cred-2',
+        rawId: 'cred-2',
+        type: 'public-key',
+        transports: ['internal'],
+        response: { clientDataJSON: 'YQ', attestationObject: 'Yg' },
+      },
+    })
+    expect(regFinishFake.calls[0].url).toBe('/api/v1/auth/passkey/register/finish')
+
+    const deleteFake = fakeFetch(204, null)
+    await new ApiClient(cookieConfig, deleteFake.fetchFn).deletePasskey(1)
+    expect(deleteFake.calls[0].url).toBe('/api/v1/auth/passkeys/1')
+    expect(deleteFake.calls[0].init.method).toBe('DELETE')
+
+    const linkFake = fakeFetch(201, {
+      id: 9,
+      actor: 'alice',
+      kind: 'invite',
+      code: 'agbl_invite1',
+      path: '/?login=agbl_invite1',
+      expires_at: '2026-12-07T00:15:00Z',
+      created_by: 'owner',
+    })
+    const created = await new ApiClient(cookieConfig, linkFake.fetchFn).createAuthLink({
+      actor: 'alice',
+      ttl_seconds: 900,
+    })
+    expect(created.code).toBe('agbl_invite1')
+    expect(linkFake.calls[0].url).toBe('/api/v1/auth/links')
+    expect(linkFake.calls[0].init.method).toBe('POST')
+    expect(linkFake.calls[0].init.body).toBe('{"actor":"alice","ttl_seconds":900}')
   })
 })
