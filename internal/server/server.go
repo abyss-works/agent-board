@@ -4,6 +4,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +24,7 @@ import (
 	"github.com/wsk0715/agent-board/internal/embed"
 	"github.com/wsk0715/agent-board/internal/graph"
 	"github.com/wsk0715/agent-board/internal/ingest"
+	"github.com/wsk0715/agent-board/internal/model"
 	"github.com/wsk0715/agent-board/internal/search"
 	"github.com/wsk0715/agent-board/internal/store"
 	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
@@ -117,6 +120,12 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	for i := range persisted {
 		persisted[i].Active = true
 	}
+	if !cfg.LocalMode {
+		if err := ensureInitialSetupLink(context.Background(), st, persisted, opts.Logger); err != nil {
+			st.Close()
+			return nil, fmt.Errorf("ensure initial setup link: %w", err)
+		}
+	}
 	var embedder *embed.Runner
 	var searcher *embed.Searcher
 	if cfg.Embedding.Enabled() {
@@ -135,7 +144,7 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	if cfg.WebDir != "" {
 		web = os.DirFS(cfg.WebDir)
 	}
-	apiOpts := api.Options{Token: cfg.Token, Actors: persisted, Version: opts.Version, Release: opts.Release, Logger: opts.Logger, Store: st, Web: web}
+	apiOpts := api.Options{Token: cfg.Token, Actors: persisted, Version: opts.Version, Release: opts.Release, Logger: opts.Logger, Store: st, Web: web, LocalMode: cfg.LocalMode}
 	if searcher != nil {
 		apiOpts.Semantic = searcher
 		apiOpts.SimilarModel = cfg.Embedding.Model
@@ -180,6 +189,12 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 	if err != nil {
 		_ = pgs.Close()
 		return nil, fmt.Errorf("list actors: %w", err)
+	}
+	if !cfg.LocalMode {
+		if err := ensureInitialSetupLink(ctx, pgs, persisted, opts.Logger); err != nil {
+			_ = pgs.Close()
+			return nil, fmt.Errorf("ensure initial setup link: %w", err)
+		}
 	}
 	var web fs.FS
 	if cfg.WebDir != "" {
@@ -255,6 +270,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 		IngestQueue:   ingestQueue,
 		ContextEngine: contextEngine,
 		Web:           web,
+		LocalMode:     cfg.LocalMode,
 	})
 	return &Server{
 		cfg:          cfg,
@@ -377,4 +393,77 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		err = cerr
 	}
 	return err
+}
+
+type setupLinkStore interface {
+	HasAnyWebAuth(ctx context.Context, now time.Time) (hasPasskey bool, hasSession bool, err error)
+	HasActiveSetupLink(ctx context.Context, now time.Time) (bool, error)
+	CreateAuthLink(ctx context.Context, in model.AuthLinkInput) (*model.AuthLink, error)
+}
+
+func ensureInitialSetupLink(ctx context.Context, st setupLinkStore, actors []model.Actor, logger *slog.Logger) error {
+	now := time.Now().UTC()
+	hasPasskey, hasSession, err := st.HasAnyWebAuth(ctx, now)
+	if err != nil {
+		return fmt.Errorf("check web auth state: %w", err)
+	}
+	if hasPasskey || hasSession {
+		return nil
+	}
+	hasSetup, err := st.HasActiveSetupLink(ctx, now)
+	if err != nil {
+		return fmt.Errorf("check active setup link: %w", err)
+	}
+	if hasSetup {
+		return nil
+	}
+	primaryUser := primaryActiveUser(actors)
+	if primaryUser == "" {
+		return nil
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate setup link secret: %w", err)
+	}
+	createdBy := primaryUser
+	for _, a := range actors {
+		if a.ID == "system" {
+			createdBy = "system"
+			break
+		}
+	}
+	secret := model.AuthLinkPrefix + base64.RawURLEncoding.EncodeToString(raw[:])
+	link, err := st.CreateAuthLink(ctx, model.AuthLinkInput{
+		Actor:     primaryUser,
+		Secret:    secret,
+		Kind:      model.AuthLinkSetup,
+		CreatedBy: createdBy,
+		Now:       now,
+		ExpiresAt: now.Add(model.SetupAuthLinkTTL),
+	})
+	if err != nil {
+		return fmt.Errorf("create initial setup link: %w", err)
+	}
+	logger.Info("initial web setup link ready",
+		"actor", primaryUser,
+		"path", "/?login="+secret,
+		"expires_at", link.ExpiresAt.String(),
+	)
+	return nil
+}
+
+func primaryActiveUser(actors []model.Actor) string {
+	first := ""
+	for _, a := range actors {
+		if !a.Active || a.Kind != model.ActorUser || a.ID == "system" {
+			continue
+		}
+		if a.ID == "owner" {
+			return a.ID
+		}
+		if first == "" {
+			first = a.ID
+		}
+	}
+	return first
 }

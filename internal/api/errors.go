@@ -72,6 +72,12 @@ var (
 		Detail{Reason: "user_only", Message: "행위자 토큰으로는 호출할 수 없는 경로입니다."})
 	errSharedToken = forbidden("공용 토큰으로는 자기 토큰을 폐기할 수 없습니다.",
 		Detail{Reason: "shared_token", Message: "행위자 토큰으로 호출하거나 DELETE /v1/tokens/{id}를 쓰세요."})
+	errCrossOrigin = forbidden("교차 출처 요청은 허용되지 않습니다.",
+		Detail{Reason: "cross_origin", Message: "같은 출처에서만 요청할 수 있습니다."})
+	errLocalModeOnly = forbidden("로컬 모드 루프백에서만 사용할 수 있습니다.",
+		Detail{Reason: "local_mode_only", Message: "--local 모드와 루프백 접속에서만 자동 진입할 수 있습니다."})
+	errInvalidAuthLink   = &apiError{Status: http.StatusUnauthorized, Code: "invalid_auth_link", Message: "유효하지 않거나 만료된 로그인 링크입니다."}
+	errPasskeyAuthFailed = &apiError{Status: http.StatusUnauthorized, Code: "unauthorized", Message: "패스키 인증에 실패했습니다. 다시 시도하거나 1회용 로그인 링크를 사용해 주세요."}
 
 	errActorNotRegistered = validationFailed([]Detail{{
 		Field:   "actor",

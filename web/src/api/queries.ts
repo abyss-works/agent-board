@@ -700,3 +700,32 @@ export function useRevokeActorToken() {
     onSuccess: () => invalidate(),
   })
 }
+
+export const PASSKEYS_QUERY_KEY = [QUERY_ROOT, 'passkeys'] as const
+
+/** 현재 로그인한 사용자의 등록된 패스키 목록을 조회한다. */
+export function usePasskeys() {
+  const api = useApi()
+  return useQuery({
+    queryKey: PASSKEYS_QUERY_KEY,
+    queryFn: ({ signal }) => api.listPasskeys(signal),
+  })
+}
+
+/** 등록된 패스키를 삭제하고 패스키 목록 캐시를 무효화한다. */
+export function useDeletePasskey() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => api.deletePasskey(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: PASSKEYS_QUERY_KEY }),
+  })
+}
+
+/** 새 기기 진입 또는 다른 사용자 초대를 위한 1회용 로그인 링크를 발급한다. */
+export function useCreateAuthLink() {
+  const api = useApi()
+  return useMutation({
+    mutationFn: (body?: { actor?: string; ttl_seconds?: number }) => api.createAuthLink(body),
+  })
+}

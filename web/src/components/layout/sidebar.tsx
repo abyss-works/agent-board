@@ -21,7 +21,7 @@ import {
   UsersIcon,
 } from 'lucide-react'
 import { useState, type ComponentType, type SVGProps } from 'react'
-import { NavLink } from 'react-router'
+import { Link, NavLink } from 'react-router'
 import { useActors, useProjects } from '@/api/queries'
 import type { Project } from '@/api/types'
 import { useConnection } from '@/app/connection'
@@ -169,12 +169,18 @@ function ProjectSwitcher({
   )
 }
 
-/** 현재 행위자. 사용자 행위자가 둘 이상이면 눌러서 바꿀 수 있다. */
+/** 현재 행위자. 쿠키 세션 인증에서는 본인 사용자로 고정되고, 레거시 모드에서 사용자 행위자가 둘 이상이면 눌러서 바꿀 수 있다. */
 function ActorSwitcher() {
-  const { actor, selectActor } = useAppState()
+  const { actor, authStatus, selectActor } = useAppState()
   const actors = useActors()
   const users = actors.data ? userActorIds(actors.data.items) : []
   const name = <span className="font-mono text-foreground/80">{actor}</span>
+  if (authStatus === 'authenticated')
+    return (
+      <span className="flex min-w-0 items-center gap-1">
+        <span className="truncate">사용자 {name}</span>
+      </span>
+    )
   // 목록이 도착해도 폭이 바뀌지 않도록, 바꿀 수 없을 때도 아이콘 자리를 비워 둔다.
   if (!actor || !canSwitchActor(users))
     return (
@@ -232,11 +238,14 @@ export function ConnectionStatus() {
 }
 
 export function Sidebar() {
-  const { logout, project, selectProject } = useAppState()
+  const { authStatus, authSession, logout, project, selectProject } = useAppState()
   const [newIssue, setNewIssue] = useState(false)
   const [createProject, setCreateProject] = useState(false)
   const [editProject, setEditProject] = useState<Project | null>(null)
   const [deleteProject, setDeleteProject] = useState<Project | null>(null)
+  const showPasskeyPrompt =
+    authStatus === 'authenticated' && authSession != null && !authSession.local_mode && !authSession.has_passkey
+  const isLocalMode = authSession?.local_mode === true
 
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
@@ -302,13 +311,34 @@ export function Sidebar() {
 
       <div className="mt-auto space-y-2 border-t border-sidebar-border p-3">
         <ConnectionStatus />
+        {showPasskeyPrompt ? (
+          <Link
+            to="/actors"
+            className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[0.6875rem] font-medium text-amber-300 transition-colors hover:bg-amber-500/15"
+          >
+            <KeyRoundIcon className="size-3 shrink-0" />
+            <span className="truncate">패스키 등록하기</span>
+          </Link>
+        ) : null}
         <div className="flex items-center gap-2 text-[0.6875rem] text-muted-foreground">
-          <span className="size-2 rounded-full bg-sky-400" />
+          <span className="size-2 shrink-0 rounded-full bg-sky-400" />
           <ActorSwitcher />
-          <Button variant="ghost" size="xs" className="ml-auto" onClick={logout} title="토큰을 지우고 로그인 화면으로">
-            <LogOutIcon />
-            로그아웃
-          </Button>
+          {isLocalMode ? (
+            <span className="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
+              로컬 자동 접속
+            </span>
+          ) : (
+            <Button
+              variant="ghost"
+              size="xs"
+              className="ml-auto"
+              onClick={logout}
+              title={authStatus === 'authenticated' ? '로그아웃하고 로그인 화면으로' : '토큰을 지우고 로그인 화면으로'}
+            >
+              <LogOutIcon />
+              로그아웃
+            </Button>
+          )}
         </div>
       </div>
 

@@ -196,6 +196,8 @@ const Usage = `사용법: agb <명령> [옵션]
   config            설정 파일 경로, 표시, 수정 (url, actor, session_id, client_host, 토큰)
   login             기기 승인으로 이 행위자의 토큰 받기 (--actor)
   logout            이 행위자의 토큰 폐기와 로컬 삭제
+  auth              웹 1회용 로그인·초대 링크 발급 (auth link)
+  web               웹 화면을 브라우저로 열기 (자동 로그인 링크 지원)
   skill             내장 에이전트 스킬 출력, 설치, 점검 (~/.agents/skills/tool-agb)
   setup             에이전트 도구에 agb 연결: 플러그인과 스킬 설치 (setup claude)
   hook              에이전트 도구의 훅이 부르는 명령 (session-start, pre-commit)
@@ -305,7 +307,7 @@ SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이
 `
 
 var root = &command{name: "agb", subs: []*command{
-	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, spanCmd, commitCmd, releaseCmd, docCmd, msgCmd, initCmd,
+	configCmd, loginCmd, logoutCmd, authCmd, webCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, spanCmd, commitCmd, releaseCmd, docCmd, msgCmd, initCmd,
 	agendaCmd, digestCmd, activityCmd, watchCmd, boardCmd, queueCmd, labelsCmd, searchCmd, findCmd, graphCmd, recallCmd, contextCmd, readyCmd, edgeCmd, specCmd, recordCmd, epicCmd, mcpCmd,
 }}
 
