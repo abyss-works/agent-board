@@ -9,6 +9,8 @@ import type {
   ErrorDetail,
   EventListResponse,
   Issue,
+  Message,
+  MessageRead,
   Page,
   RecordSummary,
   Session,
@@ -261,6 +263,16 @@ export interface CommitLookupParams {
   repo?: string
 }
 
+export interface MessageListParams {
+  to?: string
+  to_role?: string
+  unread_by?: string
+  issue?: string
+  all?: boolean
+  limit?: number
+  offset?: number
+}
+
 export interface RequestOptions {
   query?: QueryParams
   body?: unknown
@@ -375,6 +387,22 @@ export class ApiClient {
       params?.repo ? { repo: params.repo } : undefined,
       signal,
     )
+  }
+
+  listMessages(project: string, params?: MessageListParams, signal?: AbortSignal): Promise<Page<Message>> {
+    return this.get<Page<Message>>(
+      `/projects/${encodeURIComponent(project)}/messages`,
+      params ? { ...params } : undefined,
+      signal,
+    )
+  }
+
+  getMessage(id: number, signal?: AbortSignal): Promise<Message> {
+    return this.get<Message>(`/messages/${id}`, undefined, signal)
+  }
+
+  ackMessage(id: number, reader: string): Promise<MessageRead> {
+    return this.post<MessageRead>(`/messages/${id}/ack`, { reader })
   }
 
   async openEventStream(params?: EventStreamParams, signal?: AbortSignal): Promise<Response> {

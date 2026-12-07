@@ -21,6 +21,7 @@ export type SessionRole = 'main' | 'subagent' | 'runner'
 export type SessionState = 'waiting_approval' | 'waiting_input' | 'waiting_external'
 export type SpanOutcome = 'completed' | 'handed_off' | 'abandoned' | 'expired' | 'taken_over'
 export type SpanGitKind = 'work' | 'merged'
+export type MessageState = 'active' | 'expired' | 'deleted'
 
 export const ISSUE_TYPES: IssueType[] = ['feature', 'bug', 'design', 'idea', 'observation']
 export const ISSUE_STATUSES: IssueStatus[] = ['backlog', 'doing', 'review', 'done', 'cancelled', 'deleted']
@@ -37,6 +38,7 @@ export const SESSION_ROLES: SessionRole[] = ['main', 'subagent', 'runner']
 export const SESSION_STATES: SessionState[] = ['waiting_approval', 'waiting_input', 'waiting_external']
 export const SPAN_OUTCOMES: SpanOutcome[] = ['completed', 'handed_off', 'abandoned', 'expired', 'taken_over']
 export const SPAN_GIT_KINDS: SpanGitKind[] = ['work', 'merged']
+export const MESSAGE_STATES: MessageState[] = ['active', 'expired', 'deleted']
 
 export interface SessionSummary {
   id: number
@@ -462,6 +464,7 @@ export interface Health {
   status: string
   version: string
   api_version: number
+  milestone_target_dates?: boolean
 }
 
 export interface ErrorDetail {
@@ -649,4 +652,43 @@ export interface CommitLookupResponse {
   sha: string
   items: CommitAttribution[]
   total: number
+}
+
+/** 메시지 확인(읽음) 기록. */
+export interface MessageRead {
+  message_id: number
+  reader: string
+  read_at: string
+  read_by: string
+  read_session: string
+  read_host: string
+  user_id?: string | null
+}
+
+/** 프로젝트 메시지 공간의 단건 메시지. 목록에서는 body, reads, replies가 생략된다. */
+export interface Message {
+  id: number
+  project: string
+  to: string | null
+  to_session: SessionRef | null
+  to_role: string | null
+  issue: string | null
+  reply_to: number | null
+  reply_count: number
+  title: string
+  body?: string
+  state: MessageState
+  age: string
+  created_at: string
+  created_by: string
+  created_session: string
+  created_host: string
+  user_id?: string | null
+  expires_at: string
+  deleted_at: string | null
+  deleted_by: string | null
+  deleted_session?: SessionSummary | null
+  deleted_host?: string | null
+  reads?: MessageRead[]
+  replies?: Message[]
 }

@@ -1,7 +1,14 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BASE_URL, useApi } from '@/app/state'
 import { milestoneListParams, normalizeMilestone } from '@/lib/milestones'
-import { issueListQuery, type IssueListFilters, type RecordListParams, type SessionListParams, type WorkSpanListParams } from './client'
+import {
+  issueListQuery,
+  type IssueListFilters,
+  type MessageListParams,
+  type RecordListParams,
+  type SessionListParams,
+  type WorkSpanListParams,
+} from './client'
 import type {
   Activity,
   ActorCreate,
@@ -20,6 +27,8 @@ import type {
   IssuePatch,
   IssueSummary,
   LabelCount,
+  Message,
+  MessageRead,
   Milestone,
   MilestoneCreate,
   MilestonePatch,
@@ -47,7 +56,7 @@ export const QUERY_ROOT = 'agb'
 export function useHealth(poll = false) {
   return useQuery({
     queryKey: [QUERY_ROOT, 'health'],
-    queryFn: async ({ signal }): Promise<Health & { milestone_target_dates?: boolean }> => {
+    queryFn: async ({ signal }): Promise<Health> => {
       const res = await fetch(`${BASE_URL}/v1/health`, { signal })
       if (!res.ok || !(res.headers.get('content-type') ?? '').includes('application/json')) throw new Error(`HTTP ${res.status}`)
       return await res.json()
@@ -170,18 +179,71 @@ export function useSessionSpans(
   })
 }
 
+const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/
+
 export function commitLookupQueryKey(sha: string | null, repo?: string | null) {
   return [QUERY_ROOT, 'commit-lookup', sha, repo ?? null] as const
 }
 
-/** 커밋 SHA 접두사(7~40자) 역조회. */
+/** 커밋 SHA 접두사(7~40자 16진수) 역조회. */
 export function useCommitLookup(sha: string | null, repo?: string | null, options?: { enabled?: boolean }) {
   const api = useApi()
   const trimmed = sha?.trim() ?? ''
+  const trimmedRepo = repo?.trim() || null
   return useQuery<CommitLookupResponse>({
-    queryKey: commitLookupQueryKey(trimmed || null, repo),
-    queryFn: ({ signal }) => api.lookupCommit(trimmed, repo ? { repo } : undefined, signal),
-    enabled: trimmed.length >= 7 && (options?.enabled ?? true),
+    queryKey: commitLookupQueryKey(trimmed || null, trimmedRepo),
+    queryFn: ({ signal }) => api.lookupCommit(trimmed, trimmedRepo ? { repo: trimmedRepo } : undefined, signal),
+    enabled: COMMIT_SHA_RE.test(trimmed) && (options?.enabled ?? true),
+  })
+}
+
+export function messagesQueryKey(project: string | null, params?: MessageListParams) {
+  return [
+    QUERY_ROOT,
+    'messages',
+    project,
+    params?.to?.trim() || null,
+    params?.to_role?.trim() || null,
+    params?.unread_by?.trim() || null,
+    params?.issue?.trim() || null,
+    params?.all ?? null,
+    params?.limit ?? null,
+    params?.offset ?? null,
+  ] as const
+}
+
+/** 프로젝트 메시지 목록 조회. 프로젝트를 고르지 않으면 부르지 않는다. */
+export function useMessages(project: string | null, params?: MessageListParams) {
+  const api = useApi()
+  return useQuery<Page<Message>>({
+    queryKey: messagesQueryKey(project, params),
+    queryFn: ({ signal }) => api.listMessages(project!, params, signal),
+    placeholderData: keepPreviousData,
+    enabled: project !== null,
+  })
+}
+
+export function messageQueryKey(id: number | null) {
+  return [QUERY_ROOT, 'message', id] as const
+}
+
+/** 메시지 단건 조회(본문·읽음 목록·답글 포함). */
+export function useMessage(id: number | null) {
+  const api = useApi()
+  return useQuery<Message>({
+    queryKey: messageQueryKey(id),
+    queryFn: ({ signal }) => api.getMessage(id!, signal),
+    enabled: id !== null,
+  })
+}
+
+/** 메시지 확인 표시. 성공 시 전체 조회 캐시를 무효화한다. */
+export function useAckMessage() {
+  const api = useApi()
+  const invalidate = useInvalidateAll()
+  return useMutation<MessageRead, unknown, { id: number; reader: string }>({
+    mutationFn: ({ id, reader }) => api.ackMessage(id, reader),
+    onSuccess: () => invalidate(),
   })
 }
 

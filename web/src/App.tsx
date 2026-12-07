@@ -9,6 +9,7 @@ import { ActivityPage } from '@/pages/activity-page'
 import { ActorPage } from '@/pages/actor-page'
 import { ActorsPage } from '@/pages/actors-page'
 import { BoardPage } from '@/pages/board-page'
+import { CommitsPage } from '@/pages/commits-page'
 import { ContextPage } from '@/pages/context-page'
 import { DevicePage } from '@/pages/device-page'
 import { DocumentPage } from '@/pages/document-page'
@@ -17,7 +18,7 @@ import { EpicDetailPage } from '@/pages/epic-detail-page'
 import { IssueDetailPage } from '@/pages/issue-detail-page'
 import { IssuesPage } from '@/pages/issues-page'
 import { LoginPage } from '@/pages/login-page'
-import { MilestonesPage } from '@/pages/milestones-page'
+import { MessagesPage } from '@/pages/messages-page'
 import { OverviewPage } from '@/pages/overview-page'
 import { ReviewPage } from '@/pages/review-page'
 import { SessionsPage } from '@/pages/sessions-page'
@@ -59,11 +60,13 @@ function Root() {
           <Route path="/board" element={<BoardPage />} />
           <Route path="/issues" element={<IssuesPage />} />
           <Route path="/activity" element={<ActivityPage />} />
-          <Route path="/milestones" element={<MilestonesPage />} />
+          <Route path="/milestones" element={<Navigate to="/stages" replace />} />
           <Route path="/sessions" element={<SessionsPage />} />
+          <Route path="/messages" element={<MessagesPage />} />
           <Route path="/documents" element={<DocumentsPage />} />
           <Route path="/documents/:project/:name" element={<DocumentPage />} />
           <Route path="/context" element={<ContextPage />} />
+          <Route path="/commits" element={<CommitsPage />} />
           <Route path="/review" element={<ReviewPage />} />
           <Route path="/stages" element={<StagesPage />} />
           <Route path="/epics/:key" element={<EpicDetailPage />} />
