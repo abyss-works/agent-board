@@ -72,14 +72,16 @@ func setTokenID(r *http.Request, id int64) {
 	}
 }
 
-// credential is how a request authenticated: with the shared token, or with
-// the actor token tokenID, which belongs to actor and was issued/approved by
-// createdBy.
+// credential is how a request authenticated: with the shared token, a browser
+// web session cookie, or an actor token tokenID belonging to actor and
+// issued/approved by createdBy.
 type credential struct {
-	shared    bool
-	tokenID   int64
-	actor     string
-	createdBy string
+	shared        bool
+	isUserSession bool
+	webSessionID  int64
+	tokenID       int64
+	actor         string
+	createdBy     string
 }
 
 func credentialFrom(ctx context.Context) credential {
@@ -169,62 +171,126 @@ func logging(logger *slog.Logger, stats *statsCollector, next http.Handler) http
 	})
 }
 
-// auth rejects requests whose bearer token is neither the shared token nor an
-// active actor token. The shared token is compared first, in constant time;
-// any other string is looked up by its hash among the actor tokens.
+// auth authenticates requests via either an Authorization Bearer token (shared
+// token or active actor token) or an active agb_session cookie.
 func (h *handler) auth(next http.Handler) http.Handler {
 	want := []byte(h.opts.Token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok {
+		if authHeader := r.Header.Get("Authorization"); authHeader != "" {
+			got, ok := strings.CutPrefix(authHeader, "Bearer ")
+			if !ok {
+				setReject(r, "unauthorized")
+				writeError(w, errUnauthorized)
+				return
+			}
+			var cred credential
+			if len(want) > 0 && subtle.ConstantTimeCompare([]byte(got), want) == 1 {
+				cred = credential{shared: true}
+			} else {
+				if got == "" {
+					setReject(r, "unauthorized")
+					writeError(w, errUnauthorized)
+					return
+				}
+				var (
+					tok *model.Token
+					err error
+				)
+				if h.pgStore != nil {
+					tok, err = h.pgStore.AuthenticateToken(r.Context(), got)
+					if errors.Is(err, pgstore.ErrNotFound) {
+						setReject(r, "unauthorized")
+						writeError(w, errUnauthorized)
+						return
+					}
+					if err != nil {
+						writeError(w, h.pgStoreError(r, err))
+						return
+					}
+				} else if h.store != nil {
+					tok, err = h.store.AuthenticateToken(r.Context(), got)
+					if errors.Is(err, store.ErrNotFound) {
+						setReject(r, "unauthorized")
+						writeError(w, errUnauthorized)
+						return
+					}
+					if err != nil {
+						writeError(w, h.storeError(r, err))
+						return
+					}
+				} else {
+					setReject(r, "unauthorized")
+					writeError(w, errUnauthorized)
+					return
+				}
+				cred = credential{tokenID: tok.ID, actor: tok.Actor, createdBy: tok.CreatedBy}
+				setTokenID(r, tok.ID)
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxCredential, cred)))
+			return
+		}
+
+		c, err := r.Cookie(webSessionCookieName)
+		if err != nil || strings.TrimSpace(c.Value) == "" {
 			setReject(r, "unauthorized")
 			writeError(w, errUnauthorized)
 			return
 		}
-		cred := credential{shared: true}
-		if subtle.ConstantTimeCompare([]byte(got), want) != 1 {
-			var (
-				tok *model.Token
-				err error
-			)
-			if h.pgStore != nil {
-				tok, err = h.pgStore.AuthenticateToken(r.Context(), got)
-				if errors.Is(err, pgstore.ErrNotFound) {
-					setReject(r, "unauthorized")
-					writeError(w, errUnauthorized)
-					return
-				}
-				if err != nil {
-					writeError(w, h.pgStoreError(r, err))
-					return
-				}
-			} else {
-				tok, err = h.store.AuthenticateToken(r.Context(), got)
-				if errors.Is(err, store.ErrNotFound) {
-					setReject(r, "unauthorized")
-					writeError(w, errUnauthorized)
-					return
-				}
-				if err != nil {
-					writeError(w, h.storeError(r, err))
-					return
-				}
+		if isStateChangingMethod(r.Method) {
+			if aerr := checkSameOriginCSRF(r); aerr != nil {
+				setReject(r, "cross_origin")
+				writeError(w, aerr)
+				return
 			}
-			cred = credential{tokenID: tok.ID, actor: tok.Actor, createdBy: tok.CreatedBy}
-			setTokenID(r, tok.ID)
 		}
+		as := h.authStore()
+		if as == nil {
+			setReject(r, "unauthorized")
+			writeError(w, errUnauthorized)
+			return
+		}
+		now := h.opts.Now()
+		ws, renewed, err := as.AuthenticateWebSession(
+			r.Context(),
+			c.Value,
+			now,
+			now.Add(model.WebSessionTTL),
+			now.Add(model.WebSessionRenewBefore),
+		)
+		if isStoreNotFound(err) {
+			setReject(r, "unauthorized")
+			writeError(w, errUnauthorized)
+			return
+		}
+		if err != nil {
+			writeError(w, h.webAuthStoreError(r, err))
+			return
+		}
+		if renewed {
+			setWebSessionCookie(w, r, c.Value, ws.ExpiresAt.Time())
+		}
+		cred := credential{isUserSession: true, webSessionID: ws.ID, actor: ws.Actor}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxCredential, cred)))
 	})
 }
 
-// bind ties the token to the actor named in X-Actor. The shared token is for
-// the actors of kind user and an actor token for its own actor. It runs after
-// trace, so the actor is declared and the headers are well formed.
+// bind ties the credential to the actor named in X-Actor. The shared token is
+// for actors of kind user, a web session is locked to its own user actor, and
+// an actor token is locked to its own actor.
 func (h *handler) bind(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cred, actor := credentialFrom(r.Context()), TraceFrom(r.Context()).Actor
 		a, ok := h.actor(actor)
-		if (cred.shared && (!ok || a.Kind != model.ActorUser)) || (!cred.shared && cred.actor != actor) {
+		var allowed bool
+		switch {
+		case cred.shared:
+			allowed = ok && a.Kind == model.ActorUser
+		case cred.isUserSession:
+			allowed = ok && a.Kind == model.ActorUser && cred.actor == actor
+		default:
+			allowed = cred.actor == actor
+		}
+		if !allowed {
 			setReject(r, "actor_mismatch")
 			writeError(w, errActorMismatch)
 			return
@@ -233,14 +299,14 @@ func (h *handler) bind(next http.Handler) http.Handler {
 	})
 }
 
-// listActorsUnnamed answers GET /v1/actors for the shared token when the
-// request sends no X-Actor. A client learns which actors of kind user exist
-// before it can name one. X-Session-Id and X-Client-Host are still required.
-// An actor token, any other path, and a request that sends X-Actor continue to
-// trace and bind.
+// listActorsUnnamed answers GET /v1/actors for the shared token or a user web
+// session when the request sends no X-Actor. X-Session-Id and X-Client-Host are
+// still required. An actor token, any other path, and a request that sends
+// X-Actor continue to trace and bind.
 func (h *handler) listActorsUnnamed(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/v1/actors" && len(r.Header.Values(headerActor)) == 0 && credentialFrom(r.Context()).shared {
+		cred := credentialFrom(r.Context())
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/actors" && len(r.Header.Values(headerActor)) == 0 && (cred.shared || cred.isUserSession) {
 			if _, ok := readTrace(w, r, false); !ok {
 				return
 			}
@@ -253,10 +319,11 @@ func (h *handler) listActorsUnnamed(next http.Handler) http.Handler {
 }
 
 // userOnly lets a request through only when it authenticated with the shared
-// token, which bind has tied to an actor of kind user.
+// token or a user web session, which bind has tied to an actor of kind user.
 func (h *handler) userOnly(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !credentialFrom(r.Context()).shared {
+		cred := credentialFrom(r.Context())
+		if !cred.shared && !cred.isUserSession {
 			writeError(w, errUserOnly)
 			return
 		}
@@ -264,14 +331,20 @@ func (h *handler) userOnly(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// trace requires the three tracking headers, each exactly once and well
-// formed, and the actor to be registered and active. It also resolves
-// Trace.UserID from the authenticated credential.
+// trace requires the tracking headers, each exactly once and well formed, and
+// the actor to be registered and active. For a web session, an omitted X-Actor
+// defaults to the session's actor. It also resolves Trace.UserID from the
+// authenticated credential.
 func (h *handler) trace(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t, ok := readTrace(w, r, true)
+		cred := credentialFrom(r.Context())
+		withActor := !(cred.isUserSession && len(r.Header.Values(headerActor)) == 0)
+		t, ok := readTrace(w, r, withActor)
 		if !ok {
 			return
+		}
+		if !withActor {
+			t.Actor = cred.actor
 		}
 		a, ok := h.actor(t.Actor)
 		if !ok {
@@ -284,18 +357,19 @@ func (h *handler) trace(next http.Handler) http.Handler {
 			writeError(w, errActorInactive)
 			return
 		}
-		cred := credentialFrom(r.Context())
 		switch {
-		case !cred.shared:
+		case cred.isUserSession:
+			t.UserID = cred.actor
+		case cred.shared && a.Kind == model.ActorUser:
+			t.UserID = t.Actor
+		case cred.shared:
+			t.UserID = "system"
+		default:
 			if cred.createdBy != "" {
 				t.UserID = cred.createdBy
 			} else {
 				t.UserID = "system"
 			}
-		case a.Kind == model.ActorUser:
-			t.UserID = t.Actor
-		default:
-			t.UserID = "system"
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTrace, t)))
 	})
