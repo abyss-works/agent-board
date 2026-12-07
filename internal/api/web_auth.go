@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	webSessionCookieName  = "agb_session"
-	webAuthnChallengeTTL  = 5 * time.Minute
-	maxWebAuthnChallenges = 64
-	maxPasskeyNameRunes   = 128
+	webSessionCookieName          = "agb_session"
+	webAuthnChallengeTTL          = 5 * time.Minute
+	maxWebAuthnRegisterChallenges = 64
+	maxWebAuthnLoginChallenges    = 256
+	maxPasskeyNameRunes           = 128
 )
 
 var errTooManyChallenges = errors.New("too many pending webauthn challenges")
@@ -84,29 +85,50 @@ type webAuthnChallenge struct {
 	origin    string
 	challenge string
 	name      string
+	createdAt time.Time
+	seq       uint64
 	expiresAt time.Time
 }
 
 type webAuthnChallengeStore struct {
-	mu    sync.Mutex
-	now   func() time.Time
-	rand  io.Reader
-	items map[string]webAuthnChallenge
+	mu            sync.Mutex
+	now           func() time.Time
+	rand          io.Reader
+	nextSeq       uint64
+	registerItems map[string]webAuthnChallenge
+	loginItems    map[string]webAuthnChallenge
 }
 
 func newWebAuthnChallengeStore(now func() time.Time, rand io.Reader) *webAuthnChallengeStore {
 	return &webAuthnChallengeStore{
-		now:   now,
-		rand:  rand,
-		items: map[string]webAuthnChallenge{},
+		now:           now,
+		rand:          rand,
+		registerItems: map[string]webAuthnChallenge{},
+		loginItems:    map[string]webAuthnChallenge{},
 	}
 }
 
-func (s *webAuthnChallengeStore) sweepLocked(now time.Time) {
-	for id, c := range s.items {
+func sweepChallengeMap(items map[string]webAuthnChallenge, now time.Time) {
+	for id, c := range items {
 		if !now.Before(c.expiresAt) {
-			delete(s.items, id)
+			delete(items, id)
 		}
+	}
+}
+
+func evictOldestChallenge(items map[string]webAuthnChallenge) {
+	var (
+		oldestID string
+		oldest   webAuthnChallenge
+	)
+	for id, c := range items {
+		if oldestID == "" || c.createdAt.Before(oldest.createdAt) || (c.createdAt.Equal(oldest.createdAt) && c.seq < oldest.seq) {
+			oldestID = id
+			oldest = c
+		}
+	}
+	if oldestID != "" {
+		delete(items, oldestID)
 	}
 }
 
@@ -122,9 +144,19 @@ func (s *webAuthnChallengeStore) create(kind, actor, rpID, origin, name string) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	s.sweepLocked(now)
-	if len(s.items) >= maxWebAuthnChallenges {
-		return webAuthnChallenge{}, errTooManyChallenges
+	var pool map[string]webAuthnChallenge
+	if kind == "login" {
+		pool = s.loginItems
+		sweepChallengeMap(pool, now)
+		for len(pool) >= maxWebAuthnLoginChallenges {
+			evictOldestChallenge(pool)
+		}
+	} else {
+		pool = s.registerItems
+		sweepChallengeMap(pool, now)
+		if len(pool) >= maxWebAuthnRegisterChallenges {
+			return webAuthnChallenge{}, errTooManyChallenges
+		}
 	}
 	id, err := s.randomToken()
 	if err != nil {
@@ -134,6 +166,7 @@ func (s *webAuthnChallengeStore) create(kind, actor, rpID, origin, name string) 
 	if err != nil {
 		return webAuthnChallenge{}, err
 	}
+	s.nextSeq++
 	c := webAuthnChallenge{
 		id:        id,
 		kind:      kind,
@@ -142,33 +175,39 @@ func (s *webAuthnChallengeStore) create(kind, actor, rpID, origin, name string) 
 		origin:    origin,
 		challenge: challenge,
 		name:      name,
+		createdAt: now,
+		seq:       s.nextSeq,
 		expiresAt: now.Add(webAuthnChallengeTTL),
 	}
-	s.items[id] = c
+	pool[id] = c
 	return c, nil
 }
 
 func (s *webAuthnChallengeStore) take(id string) (webAuthnChallenge, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sweepLocked(s.now())
-	c, ok := s.items[id]
+	sweepChallengeMap(s.loginItems, s.now())
+	c, ok := s.loginItems[id]
 	if !ok {
 		return webAuthnChallenge{}, false
 	}
-	delete(s.items, id)
+	delete(s.loginItems, id)
 	return c, true
 }
 
 func (s *webAuthnChallengeStore) takeForActor(id, kind, actor string) (webAuthnChallenge, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sweepLocked(s.now())
-	c, ok := s.items[id]
+	pool := s.registerItems
+	if kind == "login" {
+		pool = s.loginItems
+	}
+	sweepChallengeMap(pool, s.now())
+	c, ok := pool[id]
 	if !ok || c.kind != kind || c.actor != actor {
 		return webAuthnChallenge{}, false
 	}
-	delete(s.items, id)
+	delete(pool, id)
 	return c, true
 }
 
@@ -244,6 +283,31 @@ func isLoopbackRemote(remoteAddr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func isLoopbackHost(hostHeader string) bool {
+	host := strings.TrimSpace(hostHeader)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func hasProxyForwardHeaders(r *http.Request) bool {
+	for _, name := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Host"} {
+		for _, v := range r.Header.Values(name) {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func requireClientHostHeader(w http.ResponseWriter, r *http.Request) bool {
@@ -403,7 +467,7 @@ func (h *handler) getAuthSession(w http.ResponseWriter, r *http.Request) {
 				now.Add(model.WebSessionTTL),
 				now.Add(model.WebSessionRenewBefore),
 			); authErr == nil {
-				if a, ok := h.actor(found.Actor); ok && a.Active && a.Kind == model.ActorUser {
+				if h.isActiveHumanUser(found.Actor) {
 					if renewed {
 						setWebSessionCookie(w, r, c.Value, found.ExpiresAt.Time())
 					}
@@ -422,7 +486,7 @@ func (h *handler) loginLocal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, aerr)
 		return
 	}
-	if !h.opts.LocalMode || !isLoopbackRemote(r.RemoteAddr) {
+	if !h.opts.LocalMode || !isLoopbackRemote(r.RemoteAddr) || !isLoopbackHost(r.Host) || hasProxyForwardHeaders(r) {
 		setReject(r, "local_mode_only")
 		writeError(w, errLocalModeOnly)
 		return
@@ -627,18 +691,18 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(challengeID) == "" || !present || null {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	if credReq.Type != "" && credReq.Type != "public-key" {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	ch, ok := h.webAuthn.take(strings.TrimSpace(challengeID))
 	if !ok || ch.kind != "login" {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 
@@ -650,14 +714,14 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	credIDBytes, err := decodeBase64URL(credIDStr)
 	if err != nil {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	if rawIDStr != "" {
 		rawBytes, err := decodeBase64URL(rawIDStr)
 		if err != nil || !bytes.Equal(rawBytes, credIDBytes) {
 			setReject(r, "unauthorized")
-			writeError(w, errUnauthorized)
+			writeError(w, errPasskeyAuthFailed)
 			return
 		}
 	}
@@ -671,7 +735,7 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	pk, err := as.GetActivePasskeyByCredentialID(r.Context(), canonicalCredID)
 	if isStoreNotFound(err) {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	if err != nil {
@@ -680,19 +744,19 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if ch.actor != "" && pk.Actor != ch.actor {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	if !h.isActiveHumanUser(pk.Actor) {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	if uhStr := strings.TrimSpace(credReq.Response.UserHandle); uhStr != "" {
 		uh, err := decodeBase64URL(uhStr)
 		if err != nil || string(uh) != pk.Actor {
 			setReject(r, "unauthorized")
-			writeError(w, errUnauthorized)
+			writeError(w, errPasskeyAuthFailed)
 			return
 		}
 	}
@@ -700,19 +764,19 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	clientDataJSON, err := decodeBase64URL(credReq.Response.ClientDataJSON)
 	if err != nil {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	authData, err := decodeBase64URL(credReq.Response.AuthenticatorData)
 	if err != nil {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 	sig, err := decodeBase64URL(credReq.Response.Signature)
 	if err != nil {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 
@@ -729,14 +793,14 @@ func (h *handler) finishPasskeyLogin(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		setReject(r, "unauthorized")
-		writeError(w, errUnauthorized)
+		writeError(w, errPasskeyAuthFailed)
 		return
 	}
 
 	if err := as.UpdatePasskeyUsage(r.Context(), pk.ID, newCount, h.opts.Now()); err != nil {
 		if isStoreNotFound(err) {
 			setReject(r, "unauthorized")
-			writeError(w, errUnauthorized)
+			writeError(w, errPasskeyAuthFailed)
 			return
 		}
 		writeError(w, h.webAuthStoreError(r, err))
@@ -839,6 +903,28 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	as := h.authStore()
+	if as == nil {
+		writeError(w, errInternal)
+		return
+	}
+	cred := credentialFrom(r.Context())
+	if !cred.shared && target != caller {
+		passkeys, err := as.ListActivePasskeys(r.Context(), target)
+		if err != nil {
+			writeError(w, h.webAuthStoreError(r, err))
+			return
+		}
+		if len(passkeys) > 0 {
+			writeError(w, forbidden("이미 패스키가 등록된 다른 사용자의 로그인 링크는 발급할 수 없습니다.", Detail{
+				Field:   "actor",
+				Reason:  "target_already_onboarded",
+				Message: "이미 패스키가 등록된 다른 사용자의 로그인 링크는 발급할 수 없습니다.",
+			}))
+			return
+		}
+	}
+
 	kind := model.AuthLinkInvite
 	if target == caller {
 		kind = model.AuthLinkLogin
@@ -846,11 +932,6 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 	secret, err := h.newRandomSecret(model.AuthLinkPrefix)
 	if err != nil {
 		writeError(w, h.webAuthStoreError(r, err))
-		return
-	}
-	as := h.authStore()
-	if as == nil {
-		writeError(w, errInternal)
 		return
 	}
 	now := h.opts.Now()

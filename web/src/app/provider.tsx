@@ -4,6 +4,7 @@ import {
   ApiClient,
   consumeAuthLink,
   fetchAuthSession,
+  fetchUserActorIds,
   isActorRejected,
   isUnauthorized,
   loginLocalSession,
@@ -12,6 +13,7 @@ import {
 } from '@/api/client'
 import { queryKeysForEvent, subscribeEventStream } from '@/api/events'
 import type { AuthSession } from '@/api/types'
+import { LEGACY_ACTOR, resolveActor } from '@/lib/actors'
 import { AppStorage, browserStore } from '@/lib/storage'
 import { connection } from './connection'
 import { createQueryClient, invalidateOnReconnect, LOGIN_ACTORS_KEY, refreshForActor } from './query-client'
@@ -45,13 +47,14 @@ async function bootstrapAuthSession(sessionId: string): Promise<BootstrapResult>
     try {
       const res = await consumeAuthLink(BASE_URL, CLIENT_HOST, loginCode)
       if (res.authenticated && res.actor) {
-        storage.clearToken()
         return { session: res, authenticated: true, notice: null }
       }
       return { session: res, authenticated: false, notice: LINK_CONSUME_FAILED_NOTICE }
     } catch {
       const fallback = await fetchAuthSession(BASE_URL).catch(() => null)
       return { session: fallback, authenticated: false, notice: LINK_CONSUME_FAILED_NOTICE }
+    } finally {
+      storage.clearToken()
     }
   }
 
@@ -83,15 +86,32 @@ async function bootstrapAuthSession(sessionId: string): Promise<BootstrapResult>
   const legacyToken = storage.getToken()
   if (legacyToken) {
     try {
-      const upgraded = await upgradeLegacyTokenSession({
-        baseUrl: BASE_URL,
-        token: legacyToken,
-        actor: storage.getActor() ?? undefined,
-        sessionId,
-        clientHost: CLIENT_HOST,
-      })
-      if (upgraded.authenticated && upgraded.actor) {
-        return { session: upgraded, authenticated: true, notice: null }
+      let legacyActor = storage.getActor()
+      if (!legacyActor) {
+        const users = await fetchUserActorIds({
+          baseUrl: BASE_URL,
+          token: legacyToken,
+          sessionId,
+          clientHost: CLIENT_HOST,
+        })
+        const resolution = resolveActor(users, [LEGACY_ACTOR])
+        if (resolution.kind === 'use') {
+          legacyActor = resolution.actor
+        } else if (resolution.kind === 'choose') {
+          legacyActor = resolution.users[0] ?? null
+        }
+      }
+      if (legacyActor) {
+        const upgraded = await upgradeLegacyTokenSession({
+          baseUrl: BASE_URL,
+          token: legacyToken,
+          actor: legacyActor,
+          sessionId,
+          clientHost: CLIENT_HOST,
+        })
+        if (upgraded.authenticated && upgraded.actor) {
+          return { session: upgraded, authenticated: true, notice: null }
+        }
       }
     } catch {
       // 승격 실패 시 로그인 화면으로 내려간다.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -129,6 +130,40 @@ func truncate(s string) string {
 	return s
 }
 
+// sanitizeQueryForLog masks sensitive one-time login query parameters while
+// preserving other query parameters for access logs.
+func sanitizeQueryForLog(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	vals, err := url.ParseQuery(raw)
+	if err != nil {
+		if strings.Contains(strings.ToLower(raw), "login=") {
+			return "[REDACTED]"
+		}
+		return raw
+	}
+	hasLogin := false
+	for k := range vals {
+		if strings.EqualFold(k, "login") {
+			hasLogin = true
+			break
+		}
+	}
+	if !hasLogin {
+		return raw
+	}
+	parts := strings.Split(raw, "&")
+	for i, part := range parts {
+		k, _, _ := strings.Cut(part, "=")
+		unescaped, uerr := url.QueryUnescape(k)
+		if uerr == nil && strings.EqualFold(unescaped, "login") {
+			parts[i] = "login=[REDACTED]"
+		}
+	}
+	return strings.Join(parts, "&")
+}
+
 // logging writes one JSON line per request, rejected or not, and records the
 // request in stats. The Authorization header is never logged.
 func logging(logger *slog.Logger, stats *statsCollector, next http.Handler) http.Handler {
@@ -153,7 +188,7 @@ func logging(logger *slog.Logger, stats *statsCollector, next http.Handler) http
 		attrs := []slog.Attr{
 			slog.String("method", r.Method),
 			slog.String("path", r.URL.Path),
-			slog.String("query", r.URL.RawQuery),
+			slog.String("query", sanitizeQueryForLog(r.URL.RawQuery)),
 			slog.Int("status", sw.status),
 			slog.String("actor", truncate(r.Header.Get(headerActor))),
 			slog.String("session_id", truncate(r.Header.Get(headerSessionID))),
@@ -264,6 +299,11 @@ func (h *handler) auth(next http.Handler) http.Handler {
 		}
 		if err != nil {
 			writeError(w, h.webAuthStoreError(r, err))
+			return
+		}
+		if !h.isActiveHumanUser(ws.Actor) {
+			setReject(r, "unauthorized")
+			writeError(w, errUnauthorized)
 			return
 		}
 		if renewed {

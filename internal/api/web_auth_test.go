@@ -249,6 +249,37 @@ func TestWebAuthLocalLoginAndSecurityGuards(t *testing.T) {
 		t.Fatalf("non-loopback reason = %+v", eb)
 	}
 
+	// Non-loopback Host header (DNS rebinding) rejected with 403 local_mode_only.
+	rec = doRaw(eLocal.h, "POST", "http://rebind.evil:8420/v1/auth/local", "", map[string]string{
+		"X-Client-Host": "browser",
+		"Origin":        "http://rebind.evil:8420",
+	}, nil, "127.0.0.1:41234")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("rebind Host status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if eb := decodeErr(t, rec); eb.Error.Code != "forbidden" || len(eb.Error.Details) == 0 || eb.Error.Details[0].Reason != "local_mode_only" {
+		t.Fatalf("rebind Host err = %+v", eb)
+	}
+
+	// Reverse-proxy / tunnel forwarding headers rejected with 403 local_mode_only.
+	for _, hdr := range [][2]string{
+		{"X-Forwarded-For", "203.0.113.10"},
+		{"Forwarded", "for=203.0.113.10"},
+		{"X-Real-IP", "203.0.113.10"},
+		{"X-Forwarded-Host", "board.example.com"},
+	} {
+		rec = doRaw(eLocal.h, "POST", "http://localhost:8420/v1/auth/local", "", map[string]string{
+			"X-Client-Host": "browser",
+			hdr[0]:          hdr[1],
+		}, nil, "127.0.0.1:41234")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("proxy header %s status = %d, want 403: %s", hdr[0], rec.Code, rec.Body.String())
+		}
+		if eb := decodeErr(t, rec); eb.Error.Code != "forbidden" || len(eb.Error.Details) == 0 || eb.Error.Details[0].Reason != "local_mode_only" {
+			t.Fatalf("proxy header %s err = %+v", hdr[0], eb)
+		}
+	}
+
 	// Cross-origin Origin header rejected with 403 cross_origin.
 	rec = doRaw(eLocal.h, "POST", "http://localhost:8420/v1/auth/local", "", map[string]string{
 		"X-Client-Host": "browser",
@@ -280,6 +311,25 @@ func TestWebAuthLocalLoginAndSecurityGuards(t *testing.T) {
 	}
 	if eb := decodeErr(t, rec); eb.Error.Code != "bad_request" {
 		t.Fatalf("missing X-Client-Host err = %+v", eb)
+	}
+
+	// Valid loopback hosts (127.0.0.1, [::1], LOCALHOST) succeed in local mode.
+	for _, tc := range []struct {
+		url    string
+		origin string
+		remote string
+	}{
+		{"http://127.0.0.1:8420/v1/auth/local", "http://127.0.0.1:8420", "127.0.0.1:41234"},
+		{"http://[::1]:8420/v1/auth/local", "http://[::1]:8420", "[::1]:41234"},
+		{"http://LOCALHOST:8420/v1/auth/local", "http://LOCALHOST:8420", "127.0.0.1:41234"},
+	} {
+		okRec := doRaw(eLocal.h, "POST", tc.url, "", map[string]string{
+			"X-Client-Host": "browser",
+			"Origin":        tc.origin,
+		}, nil, tc.remote)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("valid loopback %s status = %d, want 200: %s", tc.url, okRec.Code, okRec.Body.String())
+		}
 	}
 
 	// Valid loopback local login succeeds and sets HttpOnly cookie.
@@ -592,19 +642,28 @@ func TestWebAuthPasskeyRegisterLoginCloneAndRevoke(t *testing.T) {
 		t.Fatalf("login session = %+v", sess)
 	}
 
-	// Cloned authenticator (signCount 2 <= stored 2) fails with 401.
+	// Cloned authenticator (signCount 2 <= stored 2) fails with 401 without mentioning Bearer.
 	cloneRec := doLogin(2, "owner")
 	if cloneRec.Code != http.StatusUnauthorized {
 		t.Fatalf("cloned login status = %d, want 401: %s", cloneRec.Code, cloneRec.Body.String())
 	}
+	if strings.Contains(cloneRec.Body.String(), "Bearer") {
+		t.Fatalf("cloned login 401 leaked Bearer term: %s", cloneRec.Body.String())
+	}
+	if eb := decodeErr(t, cloneRec); eb.Error.Code != "unauthorized" || !strings.Contains(eb.Error.Message, "패스키 인증에 실패했습니다") {
+		t.Fatalf("cloned login err = %+v", eb)
+	}
 
-	// Mismatched userHandle fails with 401.
+	// Mismatched userHandle fails with 401 without mentioning Bearer.
 	badHandleRec := doLogin(3, "other")
 	if badHandleRec.Code != http.StatusUnauthorized {
 		t.Fatalf("bad userHandle status = %d, want 401: %s", badHandleRec.Code, badHandleRec.Body.String())
 	}
+	if strings.Contains(badHandleRec.Body.String(), "Bearer") {
+		t.Fatalf("bad userHandle 401 leaked Bearer term: %s", badHandleRec.Body.String())
+	}
 
-	// Revoke passkey -> 204, then login with incremented signCount fails with 401.
+	// Revoke passkey -> 204, then login with incremented signCount fails with 401 without mentioning Bearer.
 	delRec := doRaw(e.h, "DELETE", "http://"+host+"/v1/auth/passkeys/"+strconv.FormatInt(pkSummary.ID, 10), "", map[string]string{
 		"X-Session-Id":  "s-del",
 		"X-Client-Host": "browser",
@@ -617,6 +676,14 @@ func TestWebAuthPasskeyRegisterLoginCloneAndRevoke(t *testing.T) {
 	afterRevokeRec := doLogin(4, "owner")
 	if afterRevokeRec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked passkey login status = %d, want 401: %s", afterRevokeRec.Code, afterRevokeRec.Body.String())
+	}
+	if strings.Contains(afterRevokeRec.Body.String(), "Bearer") {
+		t.Fatalf("revoked passkey 401 leaked Bearer term: %s", afterRevokeRec.Body.String())
+	}
+
+	// ResolveOrigin normalizes uppercase Host headers to lowercase.
+	if got := webauthn.ResolveOrigin("HTTPS", "Board.Example.COM:8443"); got != "https://board.example.com:8443" {
+		t.Fatalf("ResolveOrigin uppercase host = %q, want https://board.example.com:8443", got)
 	}
 }
 
@@ -1077,5 +1144,277 @@ func TestWebAuthPGSessionAttributionIfAvailable(t *testing.T) {
 	decodeJSON(t, sessRec, &sess)
 	if sess.UserID == nil || *sess.UserID != "boss" {
 		t.Fatalf("PG session.UserID = %v, want boss", sess.UserID)
+	}
+}
+
+func TestWebAuthChallengePoolIsolationAndLoginFIFOEviction(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	e := newEnvWith(t, testActors, func(o *Options) {
+		o.Now = func() time.Time { return now }
+	})
+
+	// Issue a register challenge before the login flood.
+	preRegRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/passkey/register/begin", `{"name":"PreFlood"}`, map[string]string{
+		"Authorization": "Bearer " + testToken,
+		"X-Actor":       "owner",
+		"X-Session-Id":  "s1",
+		"X-Client-Host": "browser",
+	}, nil, "")
+	if preRegRec.Code != http.StatusOK {
+		t.Fatalf("pre-flood register/begin = %d: %s", preRegRec.Code, preRegRec.Body.String())
+	}
+
+	// Flood login challenges well beyond the 256 cap; every request must succeed (FIFO eviction, never 429).
+	var firstLoginID string
+	for i := 0; i < 270; i++ {
+		rec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/passkey/login/begin", `{}`, map[string]string{
+			"X-Client-Host": "browser",
+			"Origin":        "http://localhost:8420",
+		}, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login/begin #%d status = %d, want 200: %s", i, rec.Code, rec.Body.String())
+		}
+		if i == 0 {
+			var body struct {
+				ChallengeID string `json:"challenge_id"`
+			}
+			decodeJSON(t, rec, &body)
+			firstLoginID = body.ChallengeID
+		}
+	}
+
+	// Authenticated passkey registration challenge still succeeds after login flood.
+	postRegRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/passkey/register/begin", `{"name":"PostFlood"}`, map[string]string{
+		"Authorization": "Bearer " + testToken,
+		"X-Actor":       "owner",
+		"X-Session-Id":  "s1",
+		"X-Client-Host": "browser",
+	}, nil, "")
+	if postRegRec.Code != http.StatusOK {
+		t.Fatalf("post-flood register/begin = %d, want 200: %s", postRegRec.Code, postRegRec.Body.String())
+	}
+
+	// The oldest login challenge was evicted and fails with 401 without Bearer wording.
+	evictedRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/passkey/login/finish",
+		`{"challenge_id":"`+firstLoginID+`","credential":{"id":"YQ","type":"public-key","response":{"clientDataJSON":"YQ","authenticatorData":"YQ","signature":"YQ"}}}`,
+		map[string]string{
+			"X-Client-Host": "browser",
+			"Origin":        "http://localhost:8420",
+		}, nil, "")
+	if evictedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("evicted login/finish status = %d, want 401: %s", evictedRec.Code, evictedRec.Body.String())
+	}
+	if strings.Contains(evictedRec.Body.String(), "Bearer") {
+		t.Fatalf("evicted login/finish 401 leaked Bearer: %s", evictedRec.Body.String())
+	}
+}
+
+func TestWebAuthAccessLogRedactsLoginQueryAndSetsReferrerPolicy(t *testing.T) {
+	e := newWebEnv(t, testWebFS())
+	rec := e.plain("GET", "/?login=agbl_secret123&tab=board")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?login=... status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
+	}
+	logged := e.log.String()
+	if strings.Contains(logged, "agbl_secret123") {
+		t.Fatalf("access log leaked login token: %s", logged)
+	}
+	if !strings.Contains(logged, "login=[REDACTED]") || !strings.Contains(logged, "tab=board") {
+		t.Fatalf("access log missing redacted login or preserved query: %s", logged)
+	}
+
+	// Direct edge cases for sanitizeQueryForLog.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"x=1&y=2", "x=1&y=2"},
+		{"login=agbl_secret", "login=[REDACTED]"},
+		{"a=1&login=agbl_secret&b=2", "a=1&login=[REDACTED]&b=2"},
+		{"login=one&login=two", "login=[REDACTED]&login=[REDACTED]"},
+		{"%6cogin=agbl_secret&x=1", "login=[REDACTED]&x=1"},
+		{"bad=%ZZ&login=agbl_secret", "[REDACTED]"},
+		{"a=1;login=agbl_secret", "[REDACTED]"},
+		{"bad=%ZZ&a=1", "bad=%ZZ&a=1"},
+	} {
+		if got := sanitizeQueryForLog(tc.in); got != tc.want {
+			t.Errorf("sanitizeQueryForLog(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestWebAuthInactiveAndSystemUserRejectedOnUnnamedActors(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	actors := []model.Actor{
+		{ID: "system", Kind: model.ActorUser},
+		{ID: "owner", Kind: model.ActorUser},
+		{ID: "bob", Kind: model.ActorUser},
+	}
+	e := newEnvWith(t, actors, func(o *Options) {
+		o.Now = func() time.Time { return now }
+	})
+
+	// Upgrade bob to web session cookie.
+	upRec := e.do(t, "POST", "/v1/auth/session/upgrade", "", map[string]string{"X-Actor": "bob"})
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("upgrade bob = %d: %s", upRec.Code, upRec.Body.String())
+	}
+	bobCookie := findCookie(upRec, "agb_session")
+	if bobCookie == nil {
+		t.Fatal("missing bob cookie")
+	}
+
+	// Deactivate bob.
+	deactRec := e.do(t, "PATCH", "/v1/actors/bob", `{"active":false}`, map[string]string{"X-Actor": "owner"})
+	if deactRec.Code != http.StatusOK {
+		t.Fatalf("deactivate bob = %d: %s", deactRec.Code, deactRec.Body.String())
+	}
+
+	// Deactivated bob calling GET /v1/actors without X-Actor must be rejected with 401.
+	rec := doRaw(e.h, "GET", "http://localhost:8420/v1/actors", "", map[string]string{
+		"X-Session-Id":  "web-bob",
+		"X-Client-Host": "browser",
+	}, []*http.Cookie{bobCookie}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("deactivated bob GET /v1/actors = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+
+	// Defense in depth: even if an unrevoked web_session row exists in the store for an inactive user or system,
+	// h.auth must reject with 401 without renewing Set-Cookie, and GET /v1/auth/session must report authenticated=false.
+	staleSecret := model.WebSessionPrefix + "unrevoked-inactive-bob"
+	if _, err := e.st.CreateWebSession(t.Context(), model.WebSessionInput{
+		Actor:     "bob",
+		Secret:    staleSecret,
+		Label:     "stale",
+		Now:       now,
+		ExpiresAt: now.Add(10 * 24 * time.Hour), // within WebSessionRenewBefore
+	}); err != nil {
+		t.Fatalf("create stale bob session: %v", err)
+	}
+	staleBobCookie := &http.Cookie{Name: "agb_session", Value: staleSecret}
+
+	rec = doRaw(e.h, "GET", "http://localhost:8420/v1/actors", "", map[string]string{
+		"X-Session-Id":  "web-bob",
+		"X-Client-Host": "browser",
+	}, []*http.Cookie{staleBobCookie}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unrevoked inactive bob GET /v1/actors = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	if findCookie(rec, "agb_session") != nil {
+		t.Fatalf("inactive bob received renewed Set-Cookie on 401")
+	}
+
+	sysSecret := model.WebSessionPrefix + "system-session"
+	if _, err := e.st.CreateWebSession(t.Context(), model.WebSessionInput{
+		Actor:     "system",
+		Secret:    sysSecret,
+		Label:     "sys",
+		Now:       now,
+		ExpiresAt: now.Add(10 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("create system session: %v", err)
+	}
+	sysCookie := &http.Cookie{Name: "agb_session", Value: sysSecret}
+
+	rec = doRaw(e.h, "GET", "http://localhost:8420/v1/actors", "", map[string]string{
+		"X-Session-Id":  "web-sys",
+		"X-Client-Host": "browser",
+	}, []*http.Cookie{sysCookie}, "")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("system cookie GET /v1/actors = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	if findCookie(rec, "agb_session") != nil {
+		t.Fatalf("system cookie received renewed Set-Cookie on 401")
+	}
+
+	sessRec := doRaw(e.h, "GET", "http://localhost:8420/v1/auth/session", "", nil, []*http.Cookie{sysCookie}, "")
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/auth/session with system cookie = %d", sessRec.Code)
+	}
+	var sess map[string]any
+	decodeJSON(t, sessRec, &sess)
+	if sess["authenticated"] != false {
+		t.Fatalf("system cookie session = %+v, want authenticated=false", sess)
+	}
+	if findCookie(sessRec, "agb_session") != nil {
+		t.Fatalf("system cookie received renewed Set-Cookie on /v1/auth/session")
+	}
+}
+
+func TestWebAuthCreateLinkIsolatesOnboardedUsers(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	actors := []model.Actor{
+		{ID: "owner", Kind: model.ActorUser},
+		{ID: "bob", Kind: model.ActorUser},
+		{ID: "charlie", Kind: model.ActorUser},
+	}
+	e := newEnvWith(t, actors, func(o *Options) {
+		o.Now = func() time.Time { return now }
+	})
+
+	// Seed an active passkey for owner so owner is already onboarded.
+	if _, err := e.st.CreatePasskey(t.Context(), model.PasskeyInput{
+		Actor:        "owner",
+		CredentialID: "owner-cred-1",
+		Alg:          webauthn.AlgES256,
+		PublicKeyDER: []byte{0x01, 0x02, 0x03},
+		SignCount:    1,
+		Name:         "Owner Key",
+		Now:          now,
+	}); err != nil {
+		t.Fatalf("seed owner passkey: %v", err)
+	}
+
+	// Issue a cookie session for bob.
+	upRec := e.do(t, "POST", "/v1/auth/session/upgrade", "", map[string]string{"X-Actor": "bob"})
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("upgrade bob = %d: %s", upRec.Code, upRec.Body.String())
+	}
+	bobCookie := findCookie(upRec, "agb_session")
+	if bobCookie == nil {
+		t.Fatal("missing bob cookie")
+	}
+
+	// bob's cookie MUST NOT issue a login link for onboarded owner -> 403 target_already_onboarded.
+	blockedRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/links", `{"actor":"owner"}`, map[string]string{
+		"X-Session-Id":  "web-bob",
+		"X-Client-Host": "browser",
+		"Origin":        "http://localhost:8420",
+	}, []*http.Cookie{bobCookie}, "")
+	if blockedRec.Code != http.StatusForbidden {
+		t.Fatalf("bob link for onboarded owner = %d, want 403: %s", blockedRec.Code, blockedRec.Body.String())
+	}
+	if eb := decodeErr(t, blockedRec); eb.Error.Code != "forbidden" || len(eb.Error.Details) == 0 || eb.Error.Details[0].Field != "actor" || eb.Error.Details[0].Reason != "target_already_onboarded" {
+		t.Fatalf("bob link for onboarded owner err = %+v", eb)
+	}
+
+	// bob's cookie CAN invite charlie who has no passkey yet -> 201.
+	inviteRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/links", `{"actor":"charlie"}`, map[string]string{
+		"X-Session-Id":  "web-bob",
+		"X-Client-Host": "browser",
+		"Origin":        "http://localhost:8420",
+	}, []*http.Cookie{bobCookie}, "")
+	if inviteRec.Code != http.StatusCreated {
+		t.Fatalf("bob invite charlie = %d, want 201: %s", inviteRec.Code, inviteRec.Body.String())
+	}
+
+	// bob's cookie CAN issue a self login link -> 201.
+	selfRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/links", `{"actor":"bob"}`, map[string]string{
+		"X-Session-Id":  "web-bob",
+		"X-Client-Host": "browser",
+		"Origin":        "http://localhost:8420",
+	}, []*http.Cookie{bobCookie}, "")
+	if selfRec.Code != http.StatusCreated {
+		t.Fatalf("bob self link = %d, want 201: %s", selfRec.Code, selfRec.Body.String())
+	}
+
+	// Shared admin token CAN still issue a recovery link for onboarded owner -> 201.
+	sharedRec := e.do(t, "POST", "/v1/auth/links", `{"actor":"owner"}`, map[string]string{"X-Actor": "bob"})
+	if sharedRec.Code != http.StatusCreated {
+		t.Fatalf("shared token link for owner = %d, want 201: %s", sharedRec.Code, sharedRec.Body.String())
 	}
 }

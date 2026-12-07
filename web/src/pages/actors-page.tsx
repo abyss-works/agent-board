@@ -3,7 +3,7 @@ import { AlertCircleIcon, CopyIcon, KeyRoundIcon, Link2Icon, LockIcon, PlusIcon,
 import { useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router'
 import { toast } from 'sonner'
-import { errorMessage, type ApiClient } from '@/api/client'
+import { ApiError, errorMessage, type ApiClient } from '@/api/client'
 import {
   PASSKEYS_QUERY_KEY,
   useActors,
@@ -457,7 +457,8 @@ export function ActorsPage() {
   }
 
   const handlePasskeyRegisterError = (err: unknown) => {
-    const message = webauthnErrorMessage(err)
+    const message =
+      err instanceof ApiError ? (err.details[0]?.message || err.message) : webauthnErrorMessage(err)
     setPasskeyError(message)
     toast.error('패스키를 등록하지 못했습니다', { description: message })
   }
@@ -471,7 +472,7 @@ export function ActorsPage() {
         toast.success('패스키를 폐기했습니다')
       },
       onError: (err) => {
-        const message = errorMessage(err)
+        const message = err instanceof ApiError ? (err.details[0]?.message || err.message) : errorMessage(err)
         setPasskeyError(message)
         toast.error('패스키를 폐기하지 못했습니다', { description: message })
       },

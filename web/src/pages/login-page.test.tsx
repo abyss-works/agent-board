@@ -1,6 +1,7 @@
 import { isValidElement, type ChangeEvent, type FormEvent, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 import type { AuthSession, PasskeyBeginLoginResponse, PasskeyLoginCredentialPayload } from '@/api/types'
 import { AppStateContext, BASE_URL, CLIENT_HOST, type AppState } from '@/app/state'
 
@@ -441,6 +442,36 @@ describe('LoginPage', () => {
     )
     expect(html).toContain('초대 링크 또는 1회용 코드를 붙여 넣으세요')
     expect(html).toContain('링크로 로그인')
+  })
+
+  it('패스키 로그인에서 422 ApiError가 반환되면 세부 안내 문구(details[0].message)를 우선 표시한다', async () => {
+    const applyAuthSession = vi.fn()
+    mockBeginPasskeyLogin.mockRejectedValue(
+      new ApiError(422, 'validation_failed', '요청 값이 규칙에 맞지 않습니다.', [
+        {
+          field: 'host',
+          reason: 'passkey_requires_domain_or_localhost',
+          message: '패스키는 도메인 또는 localhost 주소에서만 사용할 수 있습니다.',
+        },
+      ]),
+    )
+
+    const { render } = mountLoginPage(appStateFixture({ applyAuthSession }))
+    const tree = render()
+    const passkeyBtn = findElements(
+      tree,
+      (el) => typeof el.props.onClick === 'function' && textContent(el).includes('패스키로 로그인'),
+    )[0]
+
+    ;(passkeyBtn.props.onClick as () => void)()
+
+    await vi.waitFor(() => {
+      const afterTree = render()
+      const alerts = findElements(afterTree, (el) => el.props.role === 'alert')
+      expect(alerts).toHaveLength(1)
+      expect(textContent(alerts[0])).toContain('패스키는 도메인 또는 localhost 주소에서만 사용할 수 있습니다.')
+    })
+    expect(applyAuthSession).not.toHaveBeenCalled()
   })
 
   it('서버 연결 상태와 authNotice를 적절히 표시한다', () => {

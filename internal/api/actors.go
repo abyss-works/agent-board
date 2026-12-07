@@ -241,14 +241,14 @@ func (h *handler) patchActor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !active {
+		if h.broker != nil {
+			h.broker.DisconnectActor(id)
+		}
 		if as := h.authStore(); as != nil {
 			if _, err := as.RevokeWebSessionsByActor(r.Context(), id, h.opts.Now()); err != nil {
 				writeError(w, h.webAuthStoreError(r, err))
 				return
 			}
-		}
-		if h.broker != nil {
-			h.broker.DisconnectActor(id)
 		}
 	}
 	writeJSON(w, http.StatusOK, updated)

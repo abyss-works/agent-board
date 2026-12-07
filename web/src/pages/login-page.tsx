@@ -17,8 +17,15 @@ import { Label } from '@/components/ui/label'
 import { cn } from '@/lib/utils'
 import { getPasskeyAssertion, isPasskeySupported, parseAuthLinkCode, webauthnErrorMessage } from '@/lib/webauthn'
 
+function formatApiError(err: ApiError): string {
+  return err.details[0]?.message || err.message
+}
+
 function formatPasskeyError(err: unknown): string {
-  if (err instanceof ApiError || err instanceof NetworkError || err instanceof ServerUnavailableError) {
+  if (err instanceof ApiError) {
+    return formatApiError(err)
+  }
+  if (err instanceof NetworkError || err instanceof ServerUnavailableError) {
     return errorMessage(err)
   }
   return webauthnErrorMessage(err)
@@ -83,7 +90,7 @@ export function LoginPage() {
         setError('1회용 로그인 링크가 만료되었거나 이미 사용되었습니다.')
       }
     } catch (err) {
-      setError(errorMessage(err))
+      setError(err instanceof ApiError ? formatApiError(err) : errorMessage(err))
     } finally {
       setLinkPending(false)
     }

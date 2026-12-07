@@ -133,7 +133,7 @@ func validDNSName(host string) bool {
 
 // ResolveOrigin constructs a WebAuthn origin string from scheme and Host header.
 func ResolveOrigin(scheme, hostHeader string) string {
-	return strings.ToLower(strings.TrimSpace(scheme)) + "://" + strings.TrimSpace(hostHeader)
+	return strings.ToLower(strings.TrimSpace(scheme)) + "://" + strings.ToLower(strings.TrimSpace(hostHeader))
 }
 
 type collectedClientData struct {
