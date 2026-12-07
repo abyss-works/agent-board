@@ -18,7 +18,7 @@ func TestHelpTopics(t *testing.T) {
 		{[]string{"doc", "--help"}, []string{"agb help repo-config", "agb help doc-format"}},
 		{[]string{"help", "doc"}, []string{"agb help repo-config", "agb help doc-format"}},
 		{[]string{"doc", "put", "--help"}, []string{"agb help doc-format"}},
-		{[]string{"--help"}, []string{"주제 (agb help <주제>):", "repo-config", "doc-format", "migrate-v0.8", "agb help <주제> 로 주제별 명세"}},
+		{[]string{"--help"}, []string{"주제 (agb help <주제>):", "repo-config", "doc-format", "agb help <주제> 로 주제별 명세"}},
 		{[]string{"help"}, []string{"주제 (agb help <주제>):", "repo-config"}},
 	} {
 		h.stdout.Reset()
@@ -37,10 +37,15 @@ func TestHelpTopics(t *testing.T) {
 	}
 }
 
-// The top-level help lists every topic with its summary.
+// The top-level help lists every non-hidden topic with its summary and omits
+// hidden compatibility topics.
 func TestUsageListsEveryTopic(t *testing.T) {
 	for _, tp := range helpTopics {
-		if !strings.Contains(Usage, "  "+tp.name) || !strings.Contains(Usage, tp.summary) {
+		if tp.hidden {
+			if strings.Contains(Usage, tp.name) {
+				t.Errorf("Usage lists hidden topic %s", tp.name)
+			}
+		} else if !strings.Contains(Usage, "  "+tp.name) || !strings.Contains(Usage, tp.summary) {
 			t.Errorf("Usage lacks the topic %s: %s", tp.name, tp.summary)
 		}
 		if root.find(tp.name) != nil {
