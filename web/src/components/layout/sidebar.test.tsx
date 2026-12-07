@@ -5,9 +5,9 @@ import { MemoryRouter } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiClient, NetworkError } from '@/api/client'
 import { QUERY_ROOT } from '@/api/queries'
-import type { Actor, Page, Project } from '@/api/types'
+import type { Actor, AuthSession, Page, Project } from '@/api/types'
 import { connection } from '@/app/connection'
-import { ApiContext, AppStateContext, type AppState } from '@/app/state'
+import { ApiContext, AppStateContext, type AppState, type AuthStatus } from '@/app/state'
 import { ConnectionStatus, ProjectMenuActions, Sidebar } from './sidebar'
 
 const defaultState: AppState = {
@@ -26,7 +26,18 @@ const api = new ApiClient({ baseUrl: '', token: 'token', actor: 'owner', session
   throw new Error('사이드바 테스트가 실제 HTTP 요청을 보냈습니다.')
 })
 
-function renderSidebar(project: string | null = 'DEMO'): string {
+interface RenderSidebarOptions {
+  project?: string | null
+  actor?: string
+  authStatus?: AuthStatus
+  authSession?: AuthSession | null
+  actors?: Actor[]
+}
+
+function renderSidebar(projectOrOpts: string | null | RenderSidebarOptions = 'DEMO'): string {
+  const opts: RenderSidebarOptions =
+    typeof projectOrOpts === 'object' && projectOrOpts !== null ? projectOrOpts : { project: projectOrOpts }
+  const project = opts.project === undefined ? 'DEMO' : opts.project
   vi.stubGlobal('window', { location: { host: 'localhost:8420' } })
   const client = new QueryClient()
   const projects: Page<Project> = {
@@ -45,9 +56,10 @@ function renderSidebar(project: string | null = 'DEMO'): string {
     limit: 200,
     offset: 0,
   }
+  const actorItems = opts.actors ?? []
   const actors: Page<Actor> = {
-    items: [],
-    total: 0,
+    items: actorItems,
+    total: actorItems.length,
     limit: 200,
     offset: 0,
   }
@@ -56,7 +68,15 @@ function renderSidebar(project: string | null = 'DEMO'): string {
 
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <AppStateContext.Provider value={{ ...defaultState, project }}>
+      <AppStateContext.Provider
+        value={{
+          ...defaultState,
+          project,
+          actor: opts.actor ?? defaultState.actor,
+          authStatus: opts.authStatus,
+          authSession: opts.authSession,
+        }}
+      >
         <ApiContext.Provider value={api}>
           <MemoryRouter initialEntries={['/overview']}>
             <Sidebar />
@@ -164,5 +184,85 @@ describe('Sidebar', () => {
     expect(joined).toContain('설정')
     expect(joined).toContain('삭제')
     expect(joined).not.toContain('주제 관리')
+  })
+
+  it('쿠키 세션 모드에서는 사용자 전환 드롭다운을 숨기고 본인 사용자와 패스키 등록 유도 링크를 표시한다', () => {
+    const twoUsers: Actor[] = [
+      { id: 'owner', kind: 'user', active: true },
+      { id: 'alice', kind: 'user', active: true },
+    ]
+    const sessionWithoutPasskey: AuthSession = {
+      authenticated: true,
+      actor: 'owner',
+      session_id: 1,
+      expires_at: '2026-12-31T00:00:00Z',
+      has_passkey: false,
+      passkey_count: 0,
+      local_mode: false,
+      needs_setup: false,
+      passkey_available: false,
+    }
+
+    const html = renderSidebar({
+      authStatus: 'authenticated',
+      authSession: sessionWithoutPasskey,
+      actors: twoUsers,
+    })
+
+    expect(html).not.toContain('title="행위자 바꾸기"')
+    expect(html).toContain('사용자 ')
+    expect(html).toContain('owner')
+    expect(html).toContain('패스키 등록하기')
+    expect(html).toContain('href="/actors"')
+    expect(html).toContain('로그아웃')
+    expect(html).not.toContain('로컬 자동 접속')
+
+    const htmlWithPasskey = renderSidebar({
+      authStatus: 'authenticated',
+      authSession: { ...sessionWithoutPasskey, has_passkey: true, passkey_count: 1, passkey_available: true },
+      actors: twoUsers,
+    })
+    expect(htmlWithPasskey).not.toContain('패스키 등록하기')
+    expect(htmlWithPasskey).toContain('로그아웃')
+  })
+
+  it('authStatus가 없는 기존 모드에서는 사용자 행위자가 둘 이상일 때 전환 드롭다운을 유지한다', () => {
+    const html = renderSidebar({
+      actors: [
+        { id: 'owner', kind: 'user', active: true },
+        { id: 'alice', kind: 'user', active: true },
+      ],
+    })
+
+    expect(html).toContain('title="행위자 바꾸기"')
+    expect(html).toContain('행위자 ')
+    expect(html).toContain('로그아웃')
+    expect(html).not.toContain('패스키 등록하기')
+  })
+
+  it('local_mode 세션에서는 로그아웃 버튼을 숨기고 로컬 자동 접속 표시를 보여 주며 패스키 등록 유도를 숨긴다', () => {
+    const html = renderSidebar({
+      authStatus: 'authenticated',
+      authSession: {
+        authenticated: true,
+        actor: 'owner',
+        session_id: 2,
+        expires_at: '2026-12-31T00:00:00Z',
+        has_passkey: false,
+        passkey_count: 0,
+        local_mode: true,
+        needs_setup: false,
+        passkey_available: false,
+      },
+      actors: [
+        { id: 'owner', kind: 'user', active: true },
+        { id: 'alice', kind: 'user', active: true },
+      ],
+    })
+
+    expect(html).not.toContain('title="행위자 바꾸기"')
+    expect(html).not.toContain('로그아웃')
+    expect(html).toContain('로컬 자동 접속')
+    expect(html).not.toContain('패스키 등록하기')
   })
 })
