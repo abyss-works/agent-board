@@ -1,4 +1,25 @@
-import { ActivityIcon, BookOpenIcon, FileTextIcon, GitPullRequestIcon, LayersIcon, SearchIcon, ChevronsUpDownIcon, FolderIcon, FolderTreeIcon, KanbanIcon, KeyRoundIcon, LayoutDashboardIcon, ListIcon, LogOutIcon, MilestoneIcon, PlusIcon, SettingsIcon, TerminalIcon, Trash2Icon, UsersIcon } from 'lucide-react'
+import {
+  ActivityIcon,
+  BookOpenIcon,
+  ChevronsUpDownIcon,
+  FileTextIcon,
+  FolderIcon,
+  GitCommitHorizontalIcon,
+  GitPullRequestIcon,
+  KanbanIcon,
+  KeyRoundIcon,
+  LayersIcon,
+  LayoutDashboardIcon,
+  ListIcon,
+  LogOutIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+  TerminalIcon,
+  Trash2Icon,
+  UsersIcon,
+} from 'lucide-react'
 import { useState, type ComponentType, type SVGProps } from 'react'
 import { NavLink } from 'react-router'
 import { useActors, useProjects } from '@/api/queries'
@@ -8,7 +29,6 @@ import { useAppState } from '@/app/state'
 import { IssueCreateDialog } from '@/components/issue/issue-create-dialog'
 import { ProjectDeleteDialog } from '@/components/project/project-delete-dialog'
 import { ProjectDialog } from '@/components/project/project-dialog'
-import { TopicManageDialog } from '@/components/project/topic-manage-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -33,7 +53,7 @@ const MENU_ICON: Record<string, ComponentType<SVGProps<SVGSVGElement>>> = {
   '/board': KanbanIcon,
   '/issues': ListIcon,
   '/activity': ActivityIcon,
-  '/milestones': MilestoneIcon,
+  '/stages': LayersIcon,
 }
 
 const menuLinkClass = ({ isActive }: { isActive: boolean }) =>
@@ -54,15 +74,47 @@ function Brand() {
   )
 }
 
+export function ProjectMenuActions({
+  current,
+  onCreate,
+  onEdit,
+  onDelete,
+}: {
+  current: Project | null
+  onCreate: () => void
+  onEdit: (p: Project) => void
+  onDelete: (p: Project) => void
+}) {
+  return (
+    <>
+      <DropdownMenuItem onSelect={onCreate}>
+        <PlusIcon />새 프로젝트
+      </DropdownMenuItem>
+      {current ? (
+        <>
+          <DropdownMenuItem onSelect={() => onEdit(current)}>
+            <SettingsIcon />
+            {current.key} 설정
+          </DropdownMenuItem>
+          {current.status !== 'deleted' ? (
+            <DropdownMenuItem variant="destructive" onSelect={() => onDelete(current)}>
+              <Trash2Icon />
+              {current.key} 삭제
+            </DropdownMenuItem>
+          ) : null}
+        </>
+      ) : null}
+    </>
+  )
+}
+
 function ProjectSwitcher({
   onCreate,
   onEdit,
-  onTopics,
   onDelete,
 }: {
   onCreate: () => void
   onEdit: (p: Project) => void
-  onTopics: (p: Project) => void
   onDelete: (p: Project) => void
 }) {
   const { project, selectProject } = useAppState()
@@ -111,27 +163,7 @@ function ProjectSwitcher({
         </DropdownMenuRadioGroup>
         {projects.isError ? <div className="px-2 py-1.5 text-[0.6875rem] text-destructive">프로젝트 목록을 불러오지 못했습니다.</div> : null}
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={onCreate}>
-          <PlusIcon />새 프로젝트
-        </DropdownMenuItem>
-        {current ? (
-          <>
-            <DropdownMenuItem onSelect={() => onEdit(current)}>
-              <SettingsIcon />
-              {current.key} 설정
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => onTopics(current)}>
-              <FolderTreeIcon />
-              {current.key} 주제 관리
-            </DropdownMenuItem>
-            {current.status !== 'deleted' ? (
-              <DropdownMenuItem variant="destructive" onSelect={() => onDelete(current)}>
-                <Trash2Icon />
-                {current.key} 삭제
-              </DropdownMenuItem>
-            ) : null}
-          </>
-        ) : null}
+        <ProjectMenuActions current={current} onCreate={onCreate} onEdit={onEdit} onDelete={onDelete} />
       </DropdownMenuContent>
     </DropdownMenu>
   )
@@ -204,7 +236,6 @@ export function Sidebar() {
   const [newIssue, setNewIssue] = useState(false)
   const [createProject, setCreateProject] = useState(false)
   const [editProject, setEditProject] = useState<Project | null>(null)
-  const [topicProject, setTopicProject] = useState<Project | null>(null)
   const [deleteProject, setDeleteProject] = useState<Project | null>(null)
 
   return (
@@ -213,7 +244,7 @@ export function Sidebar() {
         <Brand />
       </div>
       <div className="space-y-2 px-3">
-        <ProjectSwitcher onCreate={() => setCreateProject(true)} onEdit={setEditProject} onTopics={setTopicProject} onDelete={setDeleteProject} />
+        <ProjectSwitcher onCreate={() => setCreateProject(true)} onEdit={setEditProject} onDelete={setDeleteProject} />
         <Button variant="secondary" size="sm" className="w-full justify-start" onClick={() => setNewIssue(true)}>
           <PlusIcon />새 이슈
         </Button>
@@ -235,6 +266,10 @@ export function Sidebar() {
           <TerminalIcon className="size-4" />
           <span className="flex-1">세션</span>
         </NavLink>
+        <NavLink to="/messages" className={menuLinkClass}>
+          <MessageSquareIcon className="size-4" />
+          <span className="flex-1">메시지</span>
+        </NavLink>
         <NavLink to="/documents" className={menuLinkClass}>
           <BookOpenIcon className="size-4" />
           <span className="flex-1">기록</span>
@@ -243,9 +278,9 @@ export function Sidebar() {
           <SearchIcon className="size-4" />
           <span className="flex-1">통합 조회</span>
         </NavLink>
-        <NavLink to="/stages" className={menuLinkClass}>
-          <LayersIcon className="size-4" />
-          <span className="flex-1">에픽·마일스톤</span>
+        <NavLink to="/commits" className={menuLinkClass}>
+          <GitCommitHorizontalIcon className="size-4" />
+          <span className="flex-1">커밋 조회</span>
         </NavLink>
         <NavLink to="/specs" className={menuLinkClass}>
           <FileTextIcon className="size-4" />
@@ -280,7 +315,6 @@ export function Sidebar() {
       <IssueCreateDialog open={newIssue} onOpenChange={setNewIssue} />
       <ProjectDialog open={createProject} onOpenChange={setCreateProject} onCreated={(p) => selectProject(p.key)} />
       <ProjectDialog open={editProject !== null} onOpenChange={(o) => !o && setEditProject(null)} project={editProject ?? undefined} />
-      <TopicManageDialog open={topicProject !== null} onOpenChange={(o) => !o && setTopicProject(null)} project={topicProject} />
       <ProjectDeleteDialog
         open={deleteProject !== null}
         onOpenChange={(o) => !o && setDeleteProject(null)}
