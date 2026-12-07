@@ -1,3 +1,4 @@
+import { Loader2Icon } from 'lucide-react'
 import type { CSSProperties } from 'react'
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router'
 import { Toaster } from 'sonner'
@@ -6,7 +7,6 @@ import { useAppState } from '@/app/state'
 import { AppShell } from '@/components/layout/app-shell'
 import { backgroundOf } from '@/lib/overlay'
 import { ActivityPage } from '@/pages/activity-page'
-import { ActorPage } from '@/pages/actor-page'
 import { ActorsPage } from '@/pages/actors-page'
 import { BoardPage } from '@/pages/board-page'
 import { CommitsPage } from '@/pages/commits-page'
@@ -44,10 +44,20 @@ const TOAST_CLASS_NAMES = {
 }
 
 function Root() {
-  const { token, actor } = useAppState()
+  const { token, actor, authStatus } = useAppState()
   const location = useLocation()
-  if (!token) return <LoginPage />
-  if (!actor) return <ActorPage />
+  if (authStatus === 'checking') {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background p-6">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground" role="status" aria-live="polite">
+          <Loader2Icon className="size-3.5 animate-spin" />
+          <span>연결 확인 중</span>
+        </div>
+      </div>
+    )
+  }
+  const isAuthenticated = authStatus !== undefined ? authStatus === 'authenticated' : Boolean(token)
+  if (!isAuthenticated || !actor) return <LoginPage />
   // 이슈 주소이면 그 밑에 그릴 화면의 위치. 이슈를 열어도 아래 화면이 다시 만들어지지 않도록,
   // 오버레이가 없을 때도 같은 방식(location 지정)으로 그린다.
   const background = backgroundOf(location)
