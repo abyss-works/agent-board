@@ -26,7 +26,7 @@ import (
 
 // ExpectedSQLiteSchemaVersion is the SQLite PRAGMA user_version expected by
 // the migrator (all 24 tables present).
-const ExpectedSQLiteSchemaVersion = 26
+const ExpectedSQLiteSchemaVersion = 27
 
 // TableAction describes how a SQLite table is handled during migration.
 type TableAction string
@@ -142,7 +142,7 @@ func openSQLiteReadOnly(ctx context.Context, sqlitePath string) (*sql.DB, int, e
 		_ = db.Close()
 		return nil, 0, fmt.Errorf("read SQLite user_version: %w", err)
 	}
-	if userVer != ExpectedSQLiteSchemaVersion {
+	if userVer != 26 && userVer != ExpectedSQLiteSchemaVersion {
 		_ = db.Close()
 		return nil, userVer, fmt.Errorf("unsupported SQLite schema version %d (expected %d)", userVer, ExpectedSQLiteSchemaVersion)
 	}
