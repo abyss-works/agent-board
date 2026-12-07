@@ -64,6 +64,8 @@ type Options struct {
 	// MaxSSEConnectionsPerActor caps concurrent SSE event streams per actor.
 	// Zero uses the default (16).
 	MaxSSEConnectionsPerActor int
+	// LocalMode enables loopback automatic web login via POST /v1/auth/local.
+	LocalMode bool
 }
 
 type handler struct {
@@ -79,6 +81,7 @@ type handler struct {
 	ingestQueue   *ingest.Queue
 	contextEngine pgstore.ContextEngine
 	devices       *deviceStore
+	webAuthn      *webAuthnChallengeStore
 	stats         *statsCollector
 	broker        *eventBroker
 	started       time.Time
@@ -163,11 +166,13 @@ func New(o Options) http.Handler {
 		h.opts.Rand = crand.Reader
 	}
 	h.devices = newDeviceStore(h.opts.Now, h.opts.Rand)
+	h.webAuthn = newWebAuthnChallengeStore(h.opts.Now, h.opts.Rand)
 	h.started = h.opts.Now()
 
 	// Routes behind authentication and trace headers.
 	protected := http.NewServeMux()
 	h.registerActors(protected)
+	h.registerProtectedWebAuth(protected)
 	route(protected, "/v1/stats", methods{"GET": h.serverStats})
 	if h.pgStore != nil {
 		h.registerPGRoutes(protected)
@@ -194,6 +199,7 @@ func New(o Options) http.Handler {
 
 	root := http.NewServeMux()
 	route(root, "/v1/health", methods{"GET": h.health})
+	h.registerPublicWebAuth(root)
 	// A request that passed authentication and the trace headers records the
 	// call of its session before the route handles it.
 	authenticated := h.auth(h.listActorsUnnamed(h.trace(h.bind(h.touchSession(protected)))))

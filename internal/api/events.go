@@ -31,10 +31,11 @@ var (
 )
 
 type eventSub struct {
-	notify  chan struct{}
-	closed  chan struct{}
-	actor   string
-	tokenID int64
+	notify       chan struct{}
+	closed       chan struct{}
+	actor        string
+	tokenID      int64
+	webSessionID int64
 }
 
 // eventBroker fans out commit notifications from Store.SetEventHook to active
@@ -81,7 +82,7 @@ func (b *eventBroker) removeLocked(sub *eventSub) {
 	close(sub.closed)
 }
 
-func (b *eventBroker) Subscribe(actor string, tokenID int64) (*eventSub, func(), error) {
+func (b *eventBroker) Subscribe(actor string, tokenID int64, webSessionID ...int64) (*eventSub, func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
@@ -93,11 +94,16 @@ func (b *eventBroker) Subscribe(actor string, tokenID int64) (*eventSub, func(),
 	if actor != "" && b.perActor[actor] >= b.maxPerActor {
 		return nil, func() {}, errTooManyByActor
 	}
+	var wsID int64
+	if len(webSessionID) > 0 {
+		wsID = webSessionID[0]
+	}
 	sub := &eventSub{
-		notify:  make(chan struct{}, 1),
-		closed:  make(chan struct{}),
-		actor:   actor,
-		tokenID: tokenID,
+		notify:       make(chan struct{}, 1),
+		closed:       make(chan struct{}),
+		actor:        actor,
+		tokenID:      tokenID,
+		webSessionID: wsID,
 	}
 	b.subs[sub] = struct{}{}
 	if actor != "" {
@@ -120,6 +126,21 @@ func (b *eventBroker) DisconnectToken(tokenID int64) {
 	b.mu.Lock()
 	for sub := range b.subs {
 		if sub.tokenID == tokenID {
+			b.removeLocked(sub)
+		}
+	}
+	b.mu.Unlock()
+}
+
+// DisconnectWebSession immediately cancels and removes all active SSE
+// subscribers authenticated with webSessionID. A non-positive ID is ignored.
+func (b *eventBroker) DisconnectWebSession(id int64) {
+	if id <= 0 {
+		return
+	}
+	b.mu.Lock()
+	for sub := range b.subs {
+		if sub.webSessionID == id {
 			b.removeLocked(sub)
 		}
 	}
@@ -267,7 +288,7 @@ func (h *handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	// during setup can be missed.
 	actor := TraceFrom(r.Context()).Actor
 	cred := credentialFrom(r.Context())
-	sub, unsub, err := h.broker.Subscribe(actor, cred.tokenID)
+	sub, unsub, err := h.broker.Subscribe(actor, cred.tokenID, cred.webSessionID)
 	if err != nil {
 		switch {
 		case errors.Is(err, errBrokerClosed):
@@ -314,7 +335,7 @@ func (h *handler) streamEvents(w http.ResponseWriter, r *http.Request) {
 	case <-sub.closed:
 		if a, ok := h.actor(actor); !ok || !a.Active {
 			writeError(w, errActorInactive)
-		} else if cred.tokenID > 0 {
+		} else if cred.tokenID > 0 || cred.webSessionID > 0 {
 			writeError(w, errUnauthorized)
 		} else {
 			writeError(w, &apiError{Status: http.StatusServiceUnavailable, Code: "shutting_down", Message: "서버가 종료 중입니다."})
