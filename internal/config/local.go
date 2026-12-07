@@ -25,10 +25,9 @@ type LocalOptions struct {
 // context.
 type SeedTokens map[string]string
 
-// LoadLocal reads the configuration for "agb serve --local". Unlike Load it
-// does not require AGB_TOKEN or AGB_ACTORS: credentials and actors are seeded
-// from <data dir>/local-auth.json, so a local server is isolated from the
-// remote credentials that may exist in the shell.
+// LoadLocal reads the configuration for "agb serve --local". Credentials and
+// actors are seeded from <data dir>/local-auth.json, so a local server is
+// isolated from the remote credentials that may exist in the shell.
 func LoadLocal(getenv func(string) string, opts LocalOptions) (*Config, error) {
 	addr := "127.0.0.1:8420"
 	if v := getenv("AGB_ADDR"); v != "" {
@@ -82,6 +81,7 @@ func LoadLocal(getenv func(string) string, opts LocalOptions) (*Config, error) {
 		return nil, err
 	}
 	cfg.SeedTokens = map[string]string(auth.Tokens)
+	cfg.LocalMode = true
 	return cfg, nil
 }
 
@@ -132,14 +132,6 @@ type LocalAuth struct {
 	Tokens map[string]string `json:"tokens,omitempty"`
 }
 
-var defaultLocalActors = []model.Actor{
-	{ID: "owner", Kind: model.ActorUser},
-	{ID: "claude", Kind: model.ActorAgent},
-	{ID: "codex", Kind: model.ActorAgent},
-	{ID: "gemini", Kind: model.ActorAgent},
-	{ID: "system", Kind: model.ActorUser},
-}
-
 // LoadLocalAuth reads the seed file, or creates it with fresh random secrets
 // when it does not exist. A corrupt file is never overwritten: LoadLocalAuth
 // returns an error instead.
@@ -173,12 +165,13 @@ func newLocalAuth() (*LocalAuth, error) {
 	if err != nil {
 		return nil, err
 	}
+	actors := DefaultActors()
 	auth := &LocalAuth{
 		Token:  token,
-		Actors: defaultLocalActors,
+		Actors: actors,
 		Tokens: map[string]string{},
 	}
-	for _, a := range defaultLocalActors {
+	for _, a := range actors {
 		if a.Kind == model.ActorUser {
 			continue
 		}
