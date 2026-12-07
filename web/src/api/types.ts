@@ -692,3 +692,108 @@ export interface Message {
   reads?: MessageRead[]
   replies?: Message[]
 }
+
+/** 현재 브라우저의 웹 인증 세션과 서버 인증 상태. */
+export interface AuthSession {
+  authenticated: boolean
+  actor: string | null
+  session_id: number | null
+  expires_at: string | null
+  has_passkey: boolean
+  passkey_count: number
+  local_mode: boolean
+  needs_setup: boolean
+  passkey_available: boolean
+}
+
+export type AuthLinkKind = 'setup' | 'invite' | 'login'
+
+/** 발급된 1회용 개통·초대·로그인 링크. */
+export interface AuthLinkCreated {
+  id: number
+  actor: string
+  kind: AuthLinkKind
+  code: string
+  path: string
+  expires_at: string
+  created_by: string
+}
+
+/** 등록된 패스키의 공개 메타데이터 요약. */
+export interface PasskeySummary {
+  id: number
+  actor: string
+  credential_id: string
+  name: string
+  transports: string[]
+  created_at: string
+  last_used_at: string | null
+}
+
+export interface PasskeyCredentialDescriptor {
+  type: 'public-key'
+  id: string
+  transports?: string[]
+}
+
+export interface PasskeyLoginOptions {
+  challenge: string
+  rpId?: string
+  timeout?: number
+  userVerification?: UserVerificationRequirement
+  allowCredentials?: PasskeyCredentialDescriptor[]
+}
+
+export interface PasskeyBeginLoginResponse {
+  challenge_id: string
+  publicKey: PasskeyLoginOptions
+}
+
+export interface PasskeyLoginCredentialPayload {
+  id: string
+  rawId: string
+  type: string
+  response: {
+    clientDataJSON: string
+    authenticatorData: string
+    signature: string
+    userHandle?: string
+  }
+}
+
+export interface PasskeyRegisterOptions {
+  challenge: string
+  rp: {
+    id?: string
+    name: string
+  }
+  user: {
+    id: string
+    name: string
+    displayName: string
+  }
+  pubKeyCredParams: Array<{
+    type: 'public-key'
+    alg: number
+  }>
+  timeout?: number
+  attestation?: AttestationConveyancePreference
+  authenticatorSelection?: AuthenticatorSelectionCriteria
+  excludeCredentials?: PasskeyCredentialDescriptor[]
+}
+
+export interface PasskeyBeginRegisterResponse {
+  challenge_id: string
+  publicKey: PasskeyRegisterOptions
+}
+
+export interface PasskeyRegisterCredentialPayload {
+  id: string
+  rawId: string
+  type: string
+  transports?: string[]
+  response: {
+    clientDataJSON: string
+    attestationObject: string
+  }
+}

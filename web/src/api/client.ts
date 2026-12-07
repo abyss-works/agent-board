@@ -4,6 +4,8 @@ import type {
   ActorCreate,
   ActorPatch,
   Agenda,
+  AuthLinkCreated,
+  AuthSession,
   CommitLookupResponse,
   EpicWorkSpan,
   ErrorDetail,
@@ -12,6 +14,11 @@ import type {
   Message,
   MessageRead,
   Page,
+  PasskeyBeginLoginResponse,
+  PasskeyBeginRegisterResponse,
+  PasskeyLoginCredentialPayload,
+  PasskeyRegisterCredentialPayload,
+  PasskeySummary,
   RecordSummary,
   Session,
   VerificationState,
@@ -21,7 +28,8 @@ import type {
 export interface ClientConfig {
   /** 인스턴스 기준 경로. 개발은 '/api/local' 같은 프록시 접두어, 운영은 '' (같은 출처). */
   baseUrl: string
-  token: string
+  /** 쿠키 세션 모드에서는 생략하거나 null로 둔다. 값이 있을 때만 Authorization 헤더를 보낸다. */
+  token?: string | null
   /** 없으면 X-Actor를 보내지 않는다. 사용자 행위자를 알기 전 목록을 받을 때만 비운다. */
   actor?: string
   sessionId: string
@@ -204,11 +212,15 @@ export function issueListQuery(f: IssueListFilters): string {
 
 export function headersFor(config: ClientConfig): Record<string, string> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${config.token}`,
     'X-Session-Id': config.sessionId,
     'X-Client-Host': config.clientHost,
   }
-  if (config.actor !== undefined) headers['X-Actor'] = config.actor
+  if (config.token && config.token.trim() !== '') {
+    headers.Authorization = `Bearer ${config.token}`
+  }
+  if (config.actor !== undefined && config.actor !== '') {
+    headers['X-Actor'] = config.actor
+  }
   return headers
 }
 
@@ -405,6 +417,30 @@ export class ApiClient {
     return this.post<MessageRead>(`/messages/${id}/ack`, { reader })
   }
 
+  listPasskeys(signal?: AbortSignal): Promise<{ items: PasskeySummary[] }> {
+    return this.get<{ items: PasskeySummary[] }>('/auth/passkeys', undefined, signal)
+  }
+
+  beginPasskeyRegister(name?: string): Promise<PasskeyBeginRegisterResponse> {
+    return this.post<PasskeyBeginRegisterResponse>('/auth/passkey/register/begin', name !== undefined ? { name } : {})
+  }
+
+  finishPasskeyRegister(body: {
+    challenge_id: string
+    name?: string
+    credential: PasskeyRegisterCredentialPayload
+  }): Promise<PasskeySummary> {
+    return this.post<PasskeySummary>('/auth/passkey/register/finish', body)
+  }
+
+  deletePasskey(id: number): Promise<void> {
+    return this.delete<void>(`/auth/passkeys/${id}`)
+  }
+
+  createAuthLink(body?: { actor?: string; ttl_seconds?: number }): Promise<AuthLinkCreated> {
+    return this.post<AuthLinkCreated>('/auth/links', body ?? {})
+  }
+
   async openEventStream(params?: EventStreamParams, signal?: AbortSignal): Promise<Response> {
     const query = buildQuery({
       after: params?.after,
@@ -420,7 +456,7 @@ export class ApiClient {
 
     let res: Response
     try {
-      res = await this.fetchFn(url, { method: 'GET', headers, signal })
+      res = await this.fetchFn(url, { method: 'GET', headers, credentials: 'same-origin', signal })
     } catch (e) {
       if (isAbortError(e)) throw e
       throw new NetworkError(e)
@@ -441,6 +477,7 @@ export class ApiClient {
       res = await this.fetchFn(url, {
         method,
         headers,
+        credentials: 'same-origin',
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
         signal: opts.signal,
       })
@@ -467,6 +504,92 @@ async function parseResponse<T>(res: Response): Promise<T> {
   const contentType = res.headers.get('content-type') ?? ''
   if (!contentType.includes('application/json')) return undefined as T
   return (await res.json()) as T
+}
+
+const defaultFetch: FetchFn = (input, init) => fetch(input, init)
+
+async function requestAuth<T>(
+  url: string,
+  method: 'GET' | 'POST',
+  opts: { clientHost?: string; body?: unknown } = {},
+  fetchFn: FetchFn = defaultFetch,
+): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (opts.clientHost !== undefined) {
+    headers['X-Client-Host'] = opts.clientHost
+  }
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json; charset=utf-8'
+  }
+
+  let res: Response
+  try {
+    res = await fetchFn(url, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    })
+  } catch (e) {
+    if (isAbortError(e)) throw e
+    throw new NetworkError(e)
+  }
+  return parseResponse<T>(res)
+}
+
+/** 현재 브라우저의 웹 인증 세션과 서버 인증 상태를 조회한다. */
+export function fetchAuthSession(baseUrl: string, fetchFn?: FetchFn): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/session`, 'GET', {}, fetchFn)
+}
+
+/** 로컬 실행 모드에서 루프백 자동 로그인으로 웹 세션 쿠키를 발급받는다. */
+export function loginLocalSession(baseUrl: string, clientHost: string, fetchFn?: FetchFn): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/local`, 'POST', { clientHost }, fetchFn)
+}
+
+/** 1회용 개통·초대·로그인 코드를 소비해 웹 세션 쿠키를 발급받는다. */
+export function consumeAuthLink(
+  baseUrl: string,
+  clientHost: string,
+  code: string,
+  fetchFn?: FetchFn,
+): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/links/consume`, 'POST', { clientHost, body: { code } }, fetchFn)
+}
+
+/** 패스키 로그인 챌린지와 옵션을 요청한다. */
+export function beginPasskeyLogin(
+  baseUrl: string,
+  clientHost: string,
+  actor?: string,
+  fetchFn?: FetchFn,
+): Promise<PasskeyBeginLoginResponse> {
+  return requestAuth<PasskeyBeginLoginResponse>(
+    `${baseUrl}/v1/auth/passkey/login/begin`,
+    'POST',
+    { clientHost, body: actor ? { actor } : {} },
+    fetchFn,
+  )
+}
+
+/** 브라우저 패스키 서명 응답을 서버에 검증해 웹 세션 쿠키를 발급받는다. */
+export function finishPasskeyLogin(
+  baseUrl: string,
+  clientHost: string,
+  body: { challenge_id: string; credential: PasskeyLoginCredentialPayload },
+  fetchFn?: FetchFn,
+): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/passkey/login/finish`, 'POST', { clientHost, body }, fetchFn)
+}
+
+/** 현재 브라우저의 웹 세션 쿠키를 폐기하고 로그아웃한다. */
+export function logoutWebSession(baseUrl: string, clientHost: string, fetchFn?: FetchFn): Promise<void> {
+  return requestAuth<void>(`${baseUrl}/v1/auth/logout`, 'POST', { clientHost }, fetchFn)
+}
+
+/** 레거시 Bearer 토큰을 HttpOnly 웹 세션 쿠키로 승격한다. */
+export function upgradeLegacyTokenSession(config: ClientConfig, fetchFn?: FetchFn): Promise<AuthSession> {
+  return new ApiClient(config, fetchFn).post<AuthSession>('/auth/session/upgrade', {})
 }
 
 /** 공용 토큰으로 서버에 선언된 사용자 행위자의 ID를 받는다. 행위자를 정하기 전이라 X-Actor를 보내지 않는다. */
