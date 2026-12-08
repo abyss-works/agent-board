@@ -122,7 +122,7 @@ func TestRejectedAndUnauthenticatedRequestsRegisterNoSession(t *testing.T) {
 		status  int
 	}{
 		{"bad token", "GET", "/v1/actors/me", map[string]string{"Authorization": "Bearer nope"}, 401},
-		{"actor mismatch", "GET", "/v1/actors/me", map[string]string{"Authorization": "Bearer " + testToken}, 403},
+		{"bad actor", "GET", "/v1/actors/me", map[string]string{"X-Actor": "Bad_Actor"}, 400},
 		{"bad host", "GET", "/v1/actors/me", map[string]string{"X-Client-Host": "bad host!"}, 400},
 		{"health", "GET", "/v1/health", nil, 200},
 		{"shared actor list", "GET", "/v1/actors", map[string]string{"X-Actor": "-", "Authorization": "Bearer " + testToken}, 200},

@@ -66,10 +66,6 @@ var (
 	errDocumentTooLarge   = &apiError{Status: 413, Code: "payload_too_large", Message: "요청 본문이 문서 한도를 넘었습니다."}
 	errInternal           = &apiError{Status: 500, Code: "internal", Message: "서버 오류입니다."}
 
-	errActorMismatch = forbidden("토큰과 X-Actor가 맞지 않습니다.",
-		Detail{Field: headerActor, Reason: "actor_mismatch", Message: "공용 토큰은 사용자 행위자만, 행위자 토큰은 그 토큰의 행위자만 쓸 수 있습니다."})
-	errUserOnly = forbidden("사용자 행위자만 호출할 수 있습니다.",
-		Detail{Reason: "user_only", Message: "행위자 토큰으로는 호출할 수 없는 경로입니다."})
 	errSharedToken = forbidden("공용 토큰으로는 자기 토큰을 폐기할 수 없습니다.",
 		Detail{Reason: "shared_token", Message: "행위자 토큰으로 호출하거나 DELETE /v1/tokens/{id}를 쓰세요."})
 	errCrossOrigin = forbidden("교차 출처 요청은 허용되지 않습니다.",
@@ -79,11 +75,6 @@ var (
 	errInvalidAuthLink   = &apiError{Status: http.StatusUnauthorized, Code: "invalid_auth_link", Message: "유효하지 않거나 만료된 로그인 링크입니다."}
 	errPasskeyAuthFailed = &apiError{Status: http.StatusUnauthorized, Code: "unauthorized", Message: "패스키 인증에 실패했습니다. 다시 시도하거나 1회용 로그인 링크를 사용해 주세요."}
 
-	errActorNotRegistered = validationFailed([]Detail{{
-		Field:   "actor",
-		Reason:  model.ReasonActorNotRegistered,
-		Message: "사전 등록되지 않은 행위자입니다.",
-	}})
 	errActorInactive = forbidden("비활성화된 행위자입니다.", Detail{
 		Field:   "actor",
 		Reason:  model.ReasonActorInactive,
