@@ -147,6 +147,9 @@ describe('queryKeysForEvent', () => {
       ['agb', 'agenda'],
       ['agb', 'labels'],
       ['agb', 'milestones'],
+      ['agb', 'stage-milestones'],
+      ['agb', 'epics'],
+      ['agb', 'epic'],
       ['agb', 'sessions'],
       ['agb', 'session'],
     ])
@@ -178,8 +181,9 @@ describe('queryKeysForEvent', () => {
   })
 
   it('milestone.* 이벤트의 무효화 키 목록을 돌려준다', () => {
-    expect(queryKeysForEvent(eventFixture({ kind: 'milestone.created', subject: '3' }))).toEqual([
+    const expected = [
       ['agb', 'milestones'],
+      ['agb', 'stage-milestones'],
       ['agb', 'issues'],
       ['agb', 'issue'],
       ['agb', 'overview'],
@@ -188,7 +192,9 @@ describe('queryKeysForEvent', () => {
       ['agb', 'agenda'],
       ['agb', 'sessions'],
       ['agb', 'session'],
-    ])
+    ]
+    expect(queryKeysForEvent(eventFixture({ kind: 'milestone.created', subject: '3' }))).toEqual(expected)
+    expect(queryKeysForEvent(eventFixture({ kind: 'milestone.updated', subject: '3' }))).toEqual(expected)
   })
 
   it('document.* 이벤트의 무효화 키 목록을 돌려준다', () => {
@@ -286,8 +292,49 @@ describe('queryKeysForEvent', () => {
     ])
   })
 
-  it('message.* 및 알 수 없는 접두사는 빈 배열을 돌려준다', () => {
-    expect(queryKeysForEvent(eventFixture({ kind: 'message.created', subject: '1' }))).toEqual([])
+  it('message.* 이벤트의 무효화 키 목록을 돌려준다', () => {
+    const expected = [
+      ['agb', 'messages'],
+      ['agb', 'message'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+    ]
+    expect(queryKeysForEvent(eventFixture({ kind: 'message.created', subject: '1' }))).toEqual(expected)
+    expect(queryKeysForEvent(eventFixture({ kind: 'message.deleted', subject: '2' }))).toEqual(expected)
+    expect(queryKeysForEvent(eventFixture({ kind: 'message.read', subject: '3' }))).toEqual(expected)
+  })
+
+  it('epic.* 이벤트의 무효화 키 목록을 돌려준다', () => {
+    const expectedWithSubject = [
+      ['agb', 'epics'],
+      ['agb', 'epic', 'APP-E1'],
+      ['agb', 'epic-spans', 'APP-E1'],
+      ['agb', 'issues'],
+      ['agb', 'issue'],
+      ['agb', 'board'],
+      ['agb', 'overview'],
+      ['agb', 'agenda'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+    ]
+    expect(queryKeysForEvent(eventFixture({ kind: 'epic.created', subject: 'APP-E1' }))).toEqual(expectedWithSubject)
+    expect(queryKeysForEvent(eventFixture({ kind: 'epic.updated', subject: 'APP-E1' }))).toEqual(expectedWithSubject)
+
+    expect(queryKeysForEvent(eventFixture({ kind: 'epic.updated', subject: '' }))).toEqual([
+      ['agb', 'epics'],
+      ['agb', 'epic'],
+      ['agb', 'epic-spans'],
+      ['agb', 'issues'],
+      ['agb', 'issue'],
+      ['agb', 'board'],
+      ['agb', 'overview'],
+      ['agb', 'agenda'],
+      ['agb', 'sessions'],
+      ['agb', 'session'],
+    ])
+  })
+
+  it('알 수 없는 접두사나 구분자가 없는 이벤트는 빈 배열을 돌려준다', () => {
     expect(queryKeysForEvent(eventFixture({ kind: 'unknown.event', subject: 'x' }))).toEqual([])
     expect(queryKeysForEvent(eventFixture({ kind: 'issue', subject: 'AGB-1' }))).toEqual([])
   })
