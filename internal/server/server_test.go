@@ -348,7 +348,7 @@ func TestPostgresServerPersistsActorRegistryAndDeactivationAcrossRestart(t *test
 	}
 	base1 := "http://" + addr1
 
-	// Unregistered agent can start device authorization (boundary 4 removed).
+	// Unregistered agent can start device authorization (auto-registered agent).
 	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"autobot","client_host":"desk"}`))
 	if err != nil {
 		t.Fatal(err)

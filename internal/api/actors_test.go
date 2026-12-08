@@ -215,7 +215,7 @@ func TestActorRegistryCRUDAndFiltering(t *testing.T) {
 			wantErr(t, a.do(t, "POST", "/v1/actors", `{"id":"bot1","kind":"agent"}`, ownerHdr), http.StatusConflict, "conflict", "duplicate_key")
 			wantErr(t, a.do(t, "POST", "/v1/actors", `{"id":"claude","kind":"agent"}`, ownerHdr), http.StatusConflict, "conflict", "duplicate_key")
 
-			// 3. Agent caller can also register actors (boundary 5 removed).
+			// 3. Any authenticated credential can register actors.
 			rec = a.do(t, "POST", "/v1/actors", `{"id":"agentbot","kind":"agent"}`, agentHdr)
 			if rec.Code != http.StatusCreated {
 				t.Fatalf("agent POST /v1/actors = %d %s", rec.Code, rec.Body.String())
@@ -329,7 +329,7 @@ func TestActorRegistryCRUDAndFiltering(t *testing.T) {
 				t.Errorf("PATCH self active=true = %d %s", rec.Code, rec.Body.String())
 			}
 
-			// 7. Missing actor -> 404, agent PATCH succeeds (boundary 5 removed), bad payloads -> 422/400.
+			// 7. Missing actor -> 404, any authenticated credential can PATCH, bad payloads -> 422/400.
 			wantErr(t, a.do(t, "PATCH", "/v1/actors/ghost", `{"active":false}`, ownerHdr), http.StatusNotFound, "not_found", "")
 			if rec := a.do(t, "PATCH", "/v1/actors/agentbot", `{"active":false}`, agentHdr); rec.Code != http.StatusOK {
 				t.Fatalf("agent PATCH /v1/actors/agentbot = %d %s", rec.Code, rec.Body.String())
@@ -368,7 +368,7 @@ func TestUnregisteredAndInactiveActorBlocking(t *testing.T) {
 			a := b.make(t)
 			ownerHdr := map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "owner"}
 
-			// 1. Unregistered X-Actor is auto-registered as an active agent (boundary 4 removed).
+			// 1. Unregistered X-Actor is auto-registered as an active agent on first request.
 			rec := a.do(t, "GET", "/v1/actors/me", "", map[string]string{
 				"Authorization": "Bearer " + testToken,
 				"X-Actor":       "unregbot",
@@ -382,7 +382,7 @@ func TestUnregisteredAndInactiveActorBlocking(t *testing.T) {
 				t.Fatalf("auto-registered actor = %+v", autoAct)
 			}
 
-			// 2. Unregistered actor on POST /v1/device-authorizations succeeds (boundary 4 removed).
+			// 2. Unregistered actor on POST /v1/device-authorizations succeeds as an auto-registered agent.
 			if rec := a.do(t, "POST", "/v1/device-authorizations", `{"actor":"unregdev","client_host":"desk"}`, noCredentials); rec.Code != http.StatusCreated {
 				t.Fatalf("unregistered device auth = %d %s", rec.Code, rec.Body.String())
 			}

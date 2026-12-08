@@ -439,7 +439,7 @@ func TestLoginDefaultsActorToOwnerAndSharesToken(t *testing.T) {
 	e := newLoginEnv(t, false)
 	delete(e.env, "AGB_ACTOR")
 	e.answerAfter(1, canned{status: 201, body: `{"id":9,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + loginSecret + `"}`})
-	e.srv.on("GET", "/v1/actors/me", canned{body: `{"id":"agy","kind":"agent"}`})
+	e.srv.on("GET", "/v1/actors/me", canned{body: `{"id":"worker1","kind":"agent"}`})
 
 	if code := e.run("login"); code != 0 {
 		t.Fatalf("login default owner: code=%d stderr=%s", code, e.stderr)
@@ -454,7 +454,7 @@ func TestLoginDefaultsActorToOwnerAndSharesToken(t *testing.T) {
 	}
 
 	// After one login, any agent actor reuses the shared token without separate login.
-	for _, actor := range []string{"agy", "claude", "codex"} {
+	for _, actor := range []string{"worker1", "claude", "codex"} {
 		if code := e.run("--actor", actor, "whoami"); code != 0 {
 			t.Fatalf("--actor %s whoami: code=%d stderr=%s", actor, code, e.stderr)
 		}

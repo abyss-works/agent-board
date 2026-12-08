@@ -719,7 +719,7 @@ func TestWebAuthMultiUserIsolationAndDeviceAttribution(t *testing.T) {
 		t.Fatal("missing alice cookie")
 	}
 
-	// alice's cookie with explicit X-Actor: owner succeeds (boundary 3 removed).
+	// alice's cookie with explicit X-Actor: owner succeeds (shared credential across actors).
 	spoofRec := doRaw(e.h, "GET", "http://localhost:8420/v1/actors/me", "", map[string]string{
 		"X-Actor":       "owner",
 		"X-Session-Id":  "web-1",
@@ -895,9 +895,8 @@ func TestWebAuthSlidingRenewal405UserOnlyAndSSELogout(t *testing.T) {
 		t.Fatalf("405 body = %+v", eb)
 	}
 
-	// Boundary 5 removed: agent token is not blocked with 403 user_only;
-	// links default to primary user, passkey listing succeeds, while user-only
-	// web session/passkey registration keeps forbidden_actor for non-user actors.
+	// Any authenticated credential may issue links or list/revoke passkeys without 403 user_only,
+	// while user-only web session/passkey registration keeps forbidden_actor for non-user actors.
 	if rec := e.do(t, "POST", "/v1/auth/links", `{}`, map[string]string{"X-Actor": "claude"}); rec.Code != http.StatusCreated {
 		t.Fatalf("agent POST /v1/auth/links = %d, want 201: %s", rec.Code, rec.Body.String())
 	}
@@ -1350,7 +1349,7 @@ func TestWebAuthInactiveAndSystemUserRejectedOnUnnamedActors(t *testing.T) {
 	}
 }
 
-func TestWebAuthCreateLinkIsolatesOnboardedUsers(t *testing.T) {
+func TestWebAuthCreateLinkAllowsOnboardedUsers(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	actors := []model.Actor{
 		{ID: "owner", Kind: model.ActorUser},

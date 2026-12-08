@@ -335,9 +335,25 @@ func TestDirectAuthTokenIssuance(t *testing.T) {
 		t.Fatalf("direct token as anybot = %d: %s", meRec.Code, meRec.Body.String())
 	}
 
-	// 5. Invalid actor format -> 422; deactivated actor -> 403 actor_inactive.
+	// 5. Invalid actor/client_host format -> 422; deactivated actor -> 403 actor_inactive.
 	wantErr(t, e.do(t, "POST", "/v1/auth/tokens", `{"actor":"Bad_Actor"}`, map[string]string{"X-Actor": "owner"}),
 		http.StatusUnprocessableEntity, "validation_failed", "")
+	ebHost := wantErr(t, e.do(t, "POST", "/v1/auth/tokens", `{"actor":"badhostbot","client_host":"-bad-"}`, map[string]string{"X-Actor": "owner"}),
+		http.StatusUnprocessableEntity, "validation_failed", "invalid_value")
+	if ebHost.Error.Details[0].Field != "client_host" {
+		t.Fatalf("invalid client_host details = %+v, want field=client_host", ebHost.Error.Details)
+	}
+	wantErr(t, e.do(t, "POST", "/v1/auth/tokens", `{"client_host":"   "}`, map[string]string{"X-Actor": "owner"}),
+		http.StatusUnprocessableEntity, "validation_failed", "invalid_value")
+	persistedAfterBadHost, err := e.st.ListActors(t.Context())
+	if err != nil {
+		t.Fatalf("ListActors: %v", err)
+	}
+	for _, a := range persistedAfterBadHost {
+		if a.ID == "badhostbot" {
+			t.Fatalf("actor badhostbot must not be auto-registered when client_host validation fails")
+		}
+	}
 	if r := e.do(t, "PATCH", "/v1/actors/cibot", `{"active":false}`, map[string]string{"X-Actor": "owner"}); r.Code != http.StatusOK {
 		t.Fatalf("deactivate cibot = %d", r.Code)
 	}
@@ -358,7 +374,7 @@ func TestDirectAuthTokenIssuance(t *testing.T) {
 	}
 }
 
-func TestBoundary5RemovedAndDeviceApprovalForUserAndUnregistered(t *testing.T) {
+func TestNonUserCredentialsCanManageAndApproveDevice(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	e := newEnvWith(t, loginActors, func(o *Options) {
 		o.Now = func() time.Time { return now }
@@ -368,7 +384,7 @@ func TestBoundary5RemovedAndDeviceApprovalForUserAndUnregistered(t *testing.T) {
 	// Seed a passkey for owner so owner is already onboarded.
 	if _, err := e.st.CreatePasskey(t.Context(), model.PasskeyInput{
 		Actor:        "owner",
-		CredentialID: "owner-cred-b5",
+		CredentialID: "owner-cred-direct",
 		Alg:          webauthn.AlgES256,
 		PublicKeyDER: []byte{0x01, 0x02, 0x03},
 		SignCount:    1,

@@ -736,7 +736,7 @@ func TestRevokeToken(t *testing.T) {
 	claude := e.login(t, "claude", "desk", "owner")
 	path := fmt.Sprintf("/v1/tokens/%d", tok.ID)
 
-	// An authenticated agent token can revoke tokens by id (boundary 5 removed).
+	// Any authenticated credential can revoke tokens by id.
 	extra := e.login(t, "codex", "laptop", "owner")
 	if rec := e.do(t, "DELETE", fmt.Sprintf("/v1/tokens/%d", extra.ID), "", withToken(claude.Secret, "claude")); rec.Code != 200 {
 		t.Fatalf("agent revoke by id: %d %s", rec.Code, rec.Body.String())

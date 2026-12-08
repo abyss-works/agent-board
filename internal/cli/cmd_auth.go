@@ -207,6 +207,7 @@ var authTokenCmd = &command{
 				}
 				cc := cfg.Contexts[ctxName]
 				cc.Token = issued.Secret
+				cc.Tokens = nil
 				cfg.Contexts[ctxName] = cc
 				return nil
 			})
@@ -232,7 +233,8 @@ var authTokenCmd = &command{
 }
 
 type authSessionAPIResp struct {
-	LocalMode bool `json:"local_mode"`
+	LocalMode bool   `json:"local_mode"`
+	AuthMode  string `json:"auth_mode"`
 }
 
 type webOutput struct {
@@ -247,7 +249,7 @@ var webCmd = &command{
 	usage: `사용법: agb web [--for <사용자ID>] [--no-browser]
 
 현재 접속 대상의 웹 화면을 브라우저로 엽니다.
-- 서버가 --local 모드이면 로그인 링크 없이 웹 주소를 바로 엽니다.
+- 서버가 --local 또는 무인증(AGB_AUTH_MODE=none) 모드이면 로그인 링크 없이 웹 주소를 바로 엽니다.
 - 원격 서버이고 사용자 토큰이 있으면 1회용 로그인 링크를 발급해 바로 로그인되는 주소로 엽니다.
 - 토큰이 없거나 에이전트 토큰이면 패스키 로그인 화면(/)으로 엽니다.
 
@@ -290,15 +292,15 @@ var webCmd = &command{
 		targetURL := baseURL + "/"
 		authenticatedLink := false
 
-		localMode := false
+		skipAuthLink := false
 		if raw, err := a.newClient(s).GetAuthSession(ctx); err == nil {
 			var sess authSessionAPIResp
-			if json.Unmarshal(raw, &sess) == nil && sess.LocalMode {
-				localMode = true
+			if json.Unmarshal(raw, &sess) == nil && (sess.LocalMode || sess.AuthMode == "none") {
+				skipAuthLink = true
 			}
 		}
 
-		if !localMode && s.Token != "" {
+		if !skipAuthLink && s.Token != "" {
 			if s.Actor == "" {
 				s.Actor = "owner"
 			}

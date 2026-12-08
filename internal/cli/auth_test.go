@@ -201,7 +201,7 @@ func TestAuthTokenSaveStoresSharedTokenWithoutLeakingSecret(t *testing.T) {
 	const respJSON = `{"id":99,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + directSecret + `"}`
 	srv := newFakeServer(t)
 	srv.on("POST", "/v1/auth/tokens", canned{status: 201, body: respJSON})
-	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"agy","kind":"agent"}`})
+	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"worker1","kind":"agent"}`})
 
 	// TTY mode with --save: saves to cc.Token, prints ID, target, path, never prints secret.
 	h := newHarness(t, srv, true)
@@ -228,7 +228,7 @@ func TestAuthTokenSaveStoresSharedTokenWithoutLeakingSecret(t *testing.T) {
 	}
 
 	// Single saved cc.Token is shared across all agent actors without extra login.
-	for _, actor := range []string{"agy", "claude", "codex", "newagent"} {
+	for _, actor := range []string{"worker1", "claude", "codex", "newagent"} {
 		if code := h.run("--actor", actor, "whoami"); code != 0 {
 			t.Fatalf("--actor %s whoami: code=%d stderr=%s", actor, code, h.stderr)
 		}
@@ -255,6 +255,89 @@ func TestAuthTokenSaveStoresSharedTokenWithoutLeakingSecret(t *testing.T) {
 		t.Errorf("json output with --save must not include token: %+v", out)
 	}
 	if out["id"] != float64(99) || out["actor"] != "owner" || out["saved_path"] != hj.app.ConfigPath {
+		t.Errorf("json output = %+v", out)
+	}
+}
+
+func TestAuthTokenSaveClearsStaleActorTokens(t *testing.T) {
+	const directSecret = "agb_11223344556677889900aabbccddeeff1122334455667788"
+	const respJSON = `{"id":100,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + directSecret + `"}`
+	srv := newFakeServer(t)
+	srv.on("POST", "/v1/auth/tokens", canned{status: 201, body: respJSON})
+	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"owner","kind":"user"}`})
+
+	h := newHarness(t, srv, false)
+	delete(h.env, "AGB_TOKEN")
+	delete(h.env, "AGB_ACTOR")
+	if err := saveConfig(h.app.ConfigPath, Config{
+		CurrentContext: "default",
+		Contexts: map[string]ContextConfig{
+			"default": {
+				URL:   srv.srv.URL,
+				Token: "stale-shared-token",
+				Tokens: map[string]string{
+					"owner":  "stale-owner-token",
+					"claude": "stale-claude-token",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	if code := h.run("auth", "token", "--save"); code != 0 {
+		t.Fatalf("save code=%d stderr=%s", code, h.stderr)
+	}
+	cfg, err := loadConfig(h.app.ConfigPath)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	cc := cfg.Contexts["default"]
+	if cc.Token != directSecret {
+		t.Errorf("cc.Token = %q, want %q", cc.Token, directSecret)
+	}
+	if len(cc.Tokens) != 0 {
+		t.Errorf("cc.Tokens = %+v, want empty so new shared token is not shadowed", cc.Tokens)
+	}
+	for _, actor := range []string{"owner", "claude", "worker1"} {
+		if code := h.run("--actor", actor, "whoami"); code != 0 {
+			t.Fatalf("--actor %s whoami: code=%d stderr=%s", actor, code, h.stderr)
+		}
+		if got := srv.last().Header.Get("Authorization"); got != "Bearer "+directSecret {
+			t.Errorf("actor=%s Authorization=%q, want Bearer %s", actor, got, directSecret)
+		}
+	}
+}
+
+func TestWebAuthModeNoneSkipsAuthLink(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.on("GET", "/v1/auth/session", canned{status: 200, body: `{"authenticated":true,"actor":"owner","local_mode":false,"auth_mode":"none","needs_setup":false,"passkey_available":false}`})
+
+	h := newHarness(t, srv, false)
+	var opened []string
+	h.app.OpenBrowser = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+	if code := h.run("web"); code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, h.stderr)
+	}
+	wantURL := srv.srv.URL + "/"
+	if len(opened) != 1 || opened[0] != wantURL {
+		t.Errorf("opened = %v, want [%s]", opened, wantURL)
+	}
+	if len(srv.reqs) != 1 || srv.reqs[0].Method != "GET" || srv.reqs[0].Path != "/v1/auth/session" {
+		t.Fatalf("auth_mode=none should not issue auth link; requests = %+v", srv.reqs)
+	}
+	var out struct {
+		URL               string `json:"url"`
+		AuthenticatedLink bool   `json:"authenticated_link"`
+		Opened            bool   `json:"opened"`
+	}
+	if err := json.Unmarshal(h.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout json: %v (%s)", err, h.stdout.String())
+	}
+	if out.URL != wantURL || out.AuthenticatedLink || !out.Opened {
 		t.Errorf("json output = %+v", out)
 	}
 }

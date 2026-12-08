@@ -99,8 +99,8 @@ func TestResolveSettingsTokenOrder(t *testing.T) {
 		{"no actor tokens at all uses the shared token", &globals{actor: "codex"}, nil, Config{URL: "http://x", Token: "shared-file-token"}, "shared-file-token"},
 		{"AGB_TOKEN beats the shared token in a named context", &globals{context: "prod", actor: "gemini"}, map[string]string{"AGB_TOKEN": "env-token"}, Config{CurrentContext: "prod", Contexts: map[string]ContextConfig{"prod": {URL: "http://prod:1", Token: "prod-shared", Tokens: map[string]string{"claude": "prod-claude"}}}}, "env-token"},
 		{"the actor token in a named context beats AGB_TOKEN", &globals{context: "prod", actor: "claude"}, map[string]string{"AGB_TOKEN": "env-token"}, Config{CurrentContext: "prod", Contexts: map[string]ContextConfig{"prod": {URL: "http://prod:1", Token: "prod-shared", Tokens: map[string]string{"claude": "prod-claude"}}}}, "prod-claude"},
-		{"owner token in tokens map is shared with other agents", &globals{actor: "agy"}, nil, Config{URL: "http://x", Tokens: map[string]string{"claude": "claude-file-token", "owner": "owner-file-token"}}, "owner-file-token"},
-		{"deterministic first non-empty actor token is shared when owner and shared token are absent", &globals{actor: "agy"}, nil, Config{URL: "http://x", Tokens: map[string]string{"codex": "codex-file-token", "claude": "claude-file-token", "alpha": ""}}, "claude-file-token"},
+		{"owner token in tokens map is shared with other agents", &globals{actor: "worker1"}, nil, Config{URL: "http://x", Tokens: map[string]string{"claude": "claude-file-token", "owner": "owner-file-token"}}, "owner-file-token"},
+		{"deterministic first non-empty actor token is shared when owner and shared token are absent", &globals{actor: "worker1"}, nil, Config{URL: "http://x", Tokens: map[string]string{"codex": "codex-file-token", "claude": "claude-file-token", "alpha": ""}}, "claude-file-token"},
 		{"no token anywhere returns empty string", &globals{actor: "codex"}, nil, Config{URL: "http://x"}, ""},
 	}
 	for _, tc := range cases {

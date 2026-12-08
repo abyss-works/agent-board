@@ -70,7 +70,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 
 인증 모드(`AGB_AUTH_MODE`)에 따라 접속 방식이 다르다.
 
-- 로컬 무인증 서버(`AGB_AUTH_MODE=none` 또는 `agb serve --local`의 `local` 대상): 토큰 없이 바로 접속한다.
+- 로컬 서버: 로컬 Docker Compose(`compose.yaml`)·사설망용 명시적 무인증 모드(`AGB_AUTH_MODE=none`) 서버는 토큰 없이 바로 접속한다. `agb serve --local`은 루프백 시드 토큰(`local-auth.json`)과 웹 자동 진입을 사용하며, CLI가 `--context local`로 시드 토큰을 자동 로드하므로 별도 로그인 없이 바로 접속한다.
 - 원격 인증 서버(`AGB_AUTH_MODE=required`): 인증을 통과한 단일 토큰(`agb auth token` 직접 발급, `agb login` 기기 승인, 또는 공용 `AGB_TOKEN`·`agb config set-token`) 하나로 여러 에이전트가 함께 쓸 수 있다. 에이전트마다 개별 로그인할 필요가 없으며, 명령의 `--actor`/`AGB_ACTOR`와 `--session-id`/`AGB_SESSION_ID`로 행위자 명의와 세션을 분리 기록한다.
 
 서버가 여럿이면 이름 붙인 접속 대상(`--context <이름>`, `AGB_CONTEXT`, `agb config use-context <이름>`)으로 고른다. 자세한 것은 `references/setup.md`를 본다.
@@ -89,10 +89,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 
 ### 로그인이 필요할 때
 
-원격 인증 서버(`AGB_AUTH_MODE=required`)에서 다음 중 하나가 나오면 접속 토큰이 없거나 만료·폐기됐다.
-
-- 종료 코드 2와 "토큰이 없습니다"
-- 401 `unauthorized`
+원격 인증 서버(`AGB_AUTH_MODE=required`)에서 `401 unauthorized`가 나오면 접속 토큰이 없거나 만료·폐기됐다(CLI는 요청 전 토큰 유무로 선차단하지 않으며, 서버가 `AGB_AUTH_MODE=required`일 때만 `401`을 돌려준다).
 
 이미 인증된 다른 세션이나 관리자가 있으면 `agb auth token`으로 직접 토큰을 발급받아 `agb config set-token`으로 저장할 수 있고, 그렇지 않으면 기기 승인으로 토큰을 받는다.
 
@@ -132,7 +129,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
   | 기록 문서 동기화 요약 | `agb doc sync --fields uploaded,conflicts,rejected --text` |
   | 기록 문서 검사의 문제 | `agb doc check --fields files.name,files.problems --text` |
 - 종료 코드: 0 성공, 1 API·네트워크 오류, 2 사용법 오류. 1이면 stderr의 `error.code`와 `details`를 읽고 고친다.
-- 인증 오류(401, "토큰이 없습니다")는 고치려 하지 말고 "접속과 로그인"을 따른다.
+- 인증 오류(`401 unauthorized`)는 고치려 하지 말고 "접속과 로그인"을 따른다.
 - 긴 본문과 댓글은 `--body-file -`(표준 입력)이나 `--body-file <경로>`로 넘긴다. 셸 인용 때문에 내용이 바뀌지 않는다.
 
 ## 1. 세션을 시작할 때

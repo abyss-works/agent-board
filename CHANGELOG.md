@@ -6,7 +6,7 @@
 
 ### 운영자 확인 사항
 
-- `AGB_AUTH_MODE`(`required` | `none`) 환경변수를 도입한다. 운영·외부 공개 서버는 기본값 `required`로 외부 인증 경계를 유지하고, 로컬 Docker Compose(`compose.yaml`)와 `agb serve --local`은 루프백 전용 `none` 모드로 로그인·개통 링크·토큰 없이 즉시 진입한다. 루트 `compose.yaml`의 기본 바인딩을 `127.0.0.1`로 좁히며, 외부에 공개할 때는 `AGB_AUTH_MODE=required`로 전환한다.
+- `AGB_AUTH_MODE`(`required` | `none`) 환경변수를 도입한다. 운영·외부 공개 서버는 기본값 `required`로 외부 인증 경계를 유지하고, 로컬 Docker Compose(`compose.yaml`)나 사설망 환경에서는 명시적 무인증 모드(`AGB_AUTH_MODE=none`)로 로그인·개통 링크·토큰 없이 즉시 진입할 수 있다. `agb serve --local`은 루프백 시드 토큰(`local-auth.json`)과 웹 자동 진입을 사용한다. 루트 `compose.yaml`의 기본 바인딩을 `127.0.0.1`로 좁히며, 외부에 공개할 때는 `AGB_AUTH_MODE=required`로 전환한다.
 - 에이전트 인증을 단일 토큰 공유와 파라미터 기반 명의 분리로 단순화한다. 토큰-행위자 일치 강제(`403 actor_mismatch`), 미등록 행위자 사전 등록 강제(`422 actor_not_registered`), 관리 경로 `userOnly` 제한(`403 user_only`), `user` 행위자의 기기 승인 요청 제한을 제거한다. 명시적으로 비활성화한 행위자의 `403 actor_inactive` 차단은 그대로 유지한다.
 
 ### 배포

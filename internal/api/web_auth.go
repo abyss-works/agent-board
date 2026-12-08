@@ -990,7 +990,7 @@ func (h *handler) issueAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tr := TraceFrom(r.Context())
-	clientHost := strings.TrimSpace(req.ClientHost)
+	clientHost := req.ClientHost
 	if clientHost == "" {
 		if tr.ClientHost != "" {
 			clientHost = tr.ClientHost
