@@ -41,7 +41,7 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 
 | 엔티티 | 주요 필드 | 상태 | 관계 |
 |---|---|---|---|
-| 행위자 (actor) | `id`(`^[a-z0-9]{1,32}$`), `kind`(`user`/`agent`) | 없음. 서버 환경변수로 선언 | 모든 쓰기의 `created_by`, `updated_by` |
+| 행위자 (actor) | `id`(`^[a-z0-9]{1,32}$`), `kind`(`user`/`agent`) | 활성, 비활성. 환경변수·API 등록 또는 첫 요청 시 `agent` 자동 등록 | 모든 쓰기의 `created_by`, `updated_by` |
 | 프로젝트 (project) | `key`(`^[A-Z][A-Z0-9]{1,9}$`), `name` | `active`, `archived`, `deleted` | 이슈, 주제, 마일스톤, 문서, 메시지를 가짐 |
 | 주제 (topic) | `name`, `parent`, `path`(`대주제/주제`) | `active`, `deleted` | 프로젝트 안 두 단계 분류. 이슈가 하나를 가리킴 |
 | 마일스톤 (milestone) | `name`, `description`, `target_date`, `progress` | `open`, `closed`, `deleted` | 이슈가 하나를 가리킴. 진행률은 읽을 때 계산 |
@@ -50,7 +50,7 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 | 활동 (activity) | `kind`(`created`/`updated`/`commented`), `changes`, `summary`, `comment_kind`, `body` | 추가만 함 | 이슈 하나에 속함. 댓글도 활동 행 |
 | 기록 문서 (document) | `name`, `kind`, `date`, `title`, `tags`, `archived`, `imported`, `sha256`, 원문 | `current`, `superseded`, `archived`(계산값) | `supersedes`, `related`(문서), `about`(이슈) |
 | 메시지 (message) | `to`, `to_session`, `to_role`, `issue`, `reply_to`, `reply_count`, `replies`, `title`, `body`, `expires_at`, `reads`(읽은 쪽별 확인 표시) | `active`, `expired`, `deleted` | 프로젝트에 속함. 세션·이슈·상위 메시지를 가리킬 수 있음 |
-| 토큰 (token) | `actor`, `client_host`, `last_used_at`, `revoked_at` | 활성, 폐기 | 에이전트 행위자 하나 |
+| 토큰 (token) | `actor`, `client_host`, `last_used_at`, `revoked_at` | 활성, 폐기 | 발급된 접속 토큰. 단일 토큰으로 여러 `X-Actor` 공유 가능 |
 | 세션 (session) | `actor`, `session_id`, `named`, `first_seen_at`, `last_seen_at`, `last_host`, `last_project`, `parent`, `role`, `issue`, `location`, `location_conflicts`(계산값), `state`, `state_reason`, `state_at`, `stale` | 활성, 멈춤(계산값), 대기(`waiting_approval`/`waiting_input`/`waiting_external`) | 행위자 하나에 속함. 부모 세션과 이슈를 가리킴 |
 | 이벤트 (event) | `id`, `at`, `project`, `kind`, `subject`, `actor`, `session_id`, `data` | 추가만 함 | 프로젝트에 속하거나(`project`), 프로젝트 무관(`null`, 세션 이벤트) |
 | 임베딩, 유사 문서 | 청크별 벡터, 문서 쌍과 점수 | 파생 데이터 | 의미 검색과 `similar` 그래프 간선 |
@@ -87,13 +87,19 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 
 ### 인증
 
-- 웹 사용자 인증(내장): 패스키(WebAuthn), 1회용 개통·로그인·초대 링크(`agbl_` 접두어, `/?login=<코드>`), `HttpOnly` 장기 세션 쿠키(`agb_session`, 90일 유효·잔여 60일 미만 시 자동 연장)로 동작합니다.
+- 인증 모드(`AGB_AUTH_MODE`, 기본 `required`):
+  - `required`(원격·운영 기본): 웹(패스키·1회용 링크·장기 세션 쿠키)과 API(`Authorization: Bearer` 토큰 또는 웹 세션 쿠키) 외부 경계에서 인증을 요구합니다.
+  - `none`(로컬 실행, 루트 `compose.yaml` 기본): 로그인·개통 링크·토큰 없이 웹과 CLI에서 바로 접속할 수 있습니다. 반드시 루프백(`127.0.0.1`) 등 외부에 노출되지 않는 로컬 환경에서만 사용합니다.
+- 웹 사용자 인증(내장): `AGB_AUTH_MODE=required` 환경에서 패스키(WebAuthn), 1회용 개통·로그인·초대 링크(`agbl_` 접두어, `/?login=<코드>`), `HttpOnly` 장기 세션 쿠키(`agb_session`, 90일 유효·잔여 60일 미만 시 자동 연장)로 동작합니다.
   - 서버를 처음 실행해 등록된 패스키와 활성 웹 세션이 없으면, 서버가 표준 오류에 1회용 개통 링크(24시간 유효)를 출력합니다. 브라우저로 열어 진입한 뒤 패스키를 등록하면 다음부터 패스키로 바로 로그인할 수 있습니다.
-  - `agb serve --local` 로컬 서버는 루프백(`127.0.0.1`) 접속 시 별도 로그인 없이 자동으로 웹 세션을 발급해 진입합니다.
-  - 추가 기기 로그인이나 다른 사용자 초대 링크는 `agb auth link [--for <사용자ID>] [--ttl <기간>]`으로 발급하고, `agb web`으로 현재 접속 대상의 웹 화면을 브라우저로 바로 열 수 있습니다(로컬 모드면 로그인 링크 없이, 원격 모드에서 사용자 토큰이 있으면 1회용 로그인 링크를 발급해 열고, 토큰이 없거나 에이전트 토큰이면 패스키 화면으로 엽니다).
-- 공용 토큰(`AGB_TOKEN`, 선택, 지정 시 32자 이상): `kind=user` 행위자 전용입니다. CLI 관리나 자동화가 필요할 때 선택적으로 설정하며, 비워도 웹 인증과 에이전트 기기 승인으로 서버를 사용할 수 있습니다.
-- 행위자 토큰(`agb_` 접두어): 에이전트가 `agb login`으로 받습니다. 서버가 승인 요청을 만들고(코드 8자, 10분 유효), 사용자가 웹의 `/device` 화면에서 코드를 확인해 승인하면 CLI가 토큰으로 바꿉니다. 같은 기기에서 같은 행위자가 다시 로그인하면 이전 토큰은 폐기됩니다. 서버는 토큰의 해시만 저장합니다.
-- 인증이 필요한 모든 요청은 `X-Actor`, `X-Session-Id`, `X-Client-Host` 헤더가 정확히 하나씩 있어야 합니다. 토큰과 `X-Actor`가 맞지 않으면 403(`actor_mismatch`)입니다. 예외로, 공용 토큰의 `GET /v1/actors`는 `X-Actor` 없이 부를 수 있고(`X-Session-Id`와 `X-Client-Host`는 필요), 웹 세션 쿠키 인증 요청은 `X-Actor`를 생략하면 세션의 사용자 행위자로 해석됩니다.
+  - `agb serve --local` 로컬 서버와 `AGB_AUTH_MODE=none` 서버는 별도 로그인이나 개통 링크 없이 바로 웹 화면에 진입합니다.
+  - 추가 기기 로그인이나 다른 사용자 초대 링크는 `agb auth link [--for <사용자ID>] [--ttl <기간>]`으로 발급하고, `agb web`으로 현재 접속 대상의 웹 화면을 브라우저로 바로 열 수 있습니다.
+- API 토큰(`AGB_TOKEN`, `agb auth token`, `agb login`):
+  - 공용 토큰(`AGB_TOKEN`, 선택, 지정 시 32자 이상)이나 직접 발급 토큰(`POST /v1/auth/tokens` / `agb auth token`), 기기 승인 토큰(`agb login`, 코드 8자·10분 유효, `/device` 승인) 모두 `agb_` 접두어 또는 공용 Bearer 토큰으로 API에 접근할 수 있습니다. 서버는 발급 토큰의 해시만 저장합니다.
+  - 인증을 통과한 단일 토큰 하나로 여러 `--actor`/`X-Actor` 명의를 함께 쓸 수 있으며, 에이전트마다 개별 로그인하거나 별도 토큰을 발급할 필요가 없습니다. `POST /v1/actors`, `GET /v1/tokens` 같은 관리 경로도 발급된 토큰으로 호출할 수 있습니다.
+- 파라미터 기반 명의 분리와 자동 등록:
+  - 요청은 `X-Actor`, `X-Session-Id`, `X-Client-Host` 헤더(및 선택적 `X-User`)로 행위자·세션·기기를 분리해 기록합니다. 예외로 `GET /v1/actors`는 `X-Actor` 없이 부를 수 있고, 웹 세션 쿠키 인증 요청은 `X-Actor`를 생략하면 세션의 사용자 행위자로 해석됩니다.
+  - 유효한 형식(`^[a-z0-9]{1,32}$`)의 미등록 행위자 ID는 첫 API 요청 시 `kind=agent`, `active=true`로 자동 등록되므로 사전에 행위자를 등록할 필요가 없습니다. 명시적으로 비활성화한 행위자만 `403`(`actor_inactive`)으로 차단됩니다.
 
 ## 구성 요소
 
@@ -163,7 +169,7 @@ Claude Code를 쓰는 기기에서는 CLI를 설치한 뒤 한 명령으로 플�
 agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실행
 ```
 
-설치를 실행하는 행위자가 있어야 합니다. 행위자는 `--actor`, `AGB_ACTOR`, 설정 파일의 `actor` 순서로 정합니다. 훅은 이 명령을 실행한 셸의 환경변수 없이 실행되므로, 그 행위자가 쓸 토큰과 서버 주소가 설정 파일에 있어야 합니다. `AGB_TOKEN`, `AGB_URL`, `--url`로만 준 값은 세지 않습니다. 행위자, 토큰, 주소 중 하나가 없으면 아무 단계도 실행하지 않고 종료 코드 2로 끝납니다. 토큰은 `agb login --actor <ID>`로 먼저 받고, 주소는 `agb config set url <주소>`로 저장합니다. 훅은 기본 설정 파일만 읽으므로 `--config`를 주면 아무 단계도 실행하지 않고 종료 코드 2로 끝납니다.
+설치를 실행하는 행위자가 있어야 합니다. 행위자는 `--actor`, `AGB_ACTOR`, 설정 파일의 `actor` 순서로 정합니다. 훅은 이 명령을 실행한 셸의 환경변수 없이 실행되므로, 서버 주소와(인증 필요 서버이면) 접속 토큰이 설정 파일에 있어야 합니다. `AGB_TOKEN`, `AGB_URL`, `--url`로만 준 값은 세지 않습니다. 행위자나 주소, (인증 필요 시) 토큰이 없으면 아무 단계도 실행하지 않고 종료 코드 2로 끝납니다. 주소는 `agb config set url <주소>`로 저장하고, 토큰은 `agb config set-token`, `agb auth token`, `agb login` 중 하나로 한 번만 저장해 여러 에이전트가 공유할 수 있습니다. 훅은 기본 설정 파일만 읽으므로 `--config`를 주면 아무 단계도 실행하지 않고 종료 코드 2로 끝납니다.
 
 이 명령은 다음을 차례로 하고, 하나가 실패하면 그 단계 이름과 `claude`의 오류를 보이고 멈춥니다.
 
@@ -190,7 +196,7 @@ agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실�
 - `.agb.json`이 있는 저장소에서 서버 주소는 있으나 행위자가 비어 있으면(`hook_actors` 미설정 등), 미확인 메시지를 확인하지 못했다는 안내 1줄(`agb setup <도구> --actor <ID>` 안내 포함)을 출력합니다. `.agb.json`이 없거나, 서버 주소나 토큰이 없거나, 서버가 5초 안에 답하지 않거나 오류를 돌려주거나, 확인하지 않은 메시지가 없으면 아무것도 출력하지 않습니다. 세션 시작을 막지 않습니다.
 - 알림이 나오지 않으면 다음을 확인합니다.
   1. 세션의 작업 폴더에서 `agb setup claude --actor <ID>`를 다시 실행해 `훅 점검:` 줄을 봅니다.
-  2. `agb config show`의 `hook_actors`에 `claude=<ID>`가 있고 `actor_tokens`에 그 행위자가 있는지 봅니다.
+  2. `agb config show`의 `hook_actors`에 `claude=<ID>`가 있고(인증 필요 서버이면) 토큰이 설정되어 있는지 봅니다.
   3. 플러그인이 옛 판이면 훅이 `--tool claude` 없이 불려 훅 행위자를 쓰지 않습니다. 아래 순서로 플러그인을 갱신합니다.
 - Bash 도구를 호출하기 전에 `agb hook pre-commit --tool claude`를 부릅니다. 이 명령은 호출이 `git commit`일 때만 그 저장소의 기록 문서를 검사하고, 문제가 있으면 커밋을 사유와 함께 막습니다.
   - 커밋으로 보는 명령: 명령 줄을 `&&`, `||`, `;`, `|`, `&`, 줄바꿈으로 나눈 명령 가운데 `git`으로 시작하고 하위 명령이 `commit`인 것이 있을 때입니다. 앞의 환경변수 지정(`X=y`)과 `git`의 `-C <경로>`, `-c <설정>`은 건너뜁니다. 따옴표 안의 글, here-document의 본문, `#` 주석은 명령으로 보지 않습니다. `git commit --dry-run`, `git commit --help`, 다른 전역 옵션을 준 `git`, `$( )` 안의 명령, 스크립트 안의 커밋, 따옴표나 here-document가 닫히지 않은 명령 줄은 검사하지 않습니다.
@@ -232,43 +238,42 @@ AGB_WEB_DIR=web/dist ./agb serve
 
 `./agb`와 `web/`은 저장소를 clone한 폴더 기준입니다.
 
-- `AGB_TOKEN`과 `AGB_ACTORS`는 선택입니다. `AGB_ACTORS`를 생략하면 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent,system:user`)가 등록되고, `AGB_TOKEN`을 생략해도 내장 웹 인증(개통 링크·패스키·장기 세션 쿠키)으로 바로 쓸 수 있습니다.
-- 등록된 패스키와 활성 웹 세션이 없는 첫 기동에서는 서버가 표준 오류에 1회용 개통 링크(`/?login=...`, 24시간 유효)를 출력합니다. 브라우저로 열어 진입한 뒤 패스키를 등록하세요.
+- `AGB_TOKEN`과 `AGB_ACTORS`는 선택입니다. `AGB_ACTORS`를 생략하면 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent,system:user`)가 등록되며, 그 밖의 유효한 행위자 ID도 첫 요청 시 `agent`로 자동 등록됩니다. `AGB_TOKEN`을 생략해도 내장 웹 인증(개통 링크·패스키·장기 세션 쿠키)으로 바로 쓸 수 있습니다.
+- `AGB_AUTH_MODE=required`(기본값)에서 등록된 패스키와 활성 웹 세션이 없는 첫 기동에서는 서버가 표준 오류에 1회용 개통 링크(`/?login=...`, 24시간 유효)를 출력합니다. 브라우저로 열어 진입한 뒤 패스키를 등록하세요. 로컬 전용 실행이면 `AGB_AUTH_MODE=none`이나 `agb serve --local`로 로그인 없이 진입할 수 있습니다.
 - `AGB_WEB_DIR`을 지정하지 않으면 웹 화면이 없어서 개통 링크 진입과 에이전트 로그인(`/device`) 승인을 웹 화면으로 할 수 없습니다.
 - 기본 주소는 `127.0.0.1:8420`, 기본 데이터 폴더는 `./data`입니다. 로그는 표준 오류에 JSON 한 줄씩 남습니다. 웹 클라이언트는 서버에 등록된 활성 사용자 행위자(`kind=user`)를 씁니다.
 
 ### 로컬 서버
 
-`agb serve --local`은 이 기기만 쓰는 로컬 서버를 띄웁니다. `127.0.0.1` 외 주소로는 받지 않고 `AGB_TOKEN`, `AGB_ACTORS`를 묻지 않습니다. 기본 데이터 폴더는 OS 사용자 데이터 폴더(Windows `%LocalAppData%\agb`, macOS `~/Library/Application Support/agb`, Linux `$XDG_DATA_HOME/agb`)이고 `--data-dir`이나 `AGB_LOCAL_DATA_DIR`로 바꿀 수 있습니다.
+`agb serve --local`은 이 기기만 쓰는 로컬 서버를 띄웁니다. `127.0.0.1` 외 주소로는 받지 않고 `AGB_TOKEN`, `AGB_ACTORS`를 묻지 않으며 `AGB_AUTH_MODE=none`으로 동작합니다. 기본 데이터 폴더는 OS 사용자 데이터 폴더(Windows `%LocalAppData%\agb`, macOS `~/Library/Application Support/agb`, Linux `$XDG_DATA_HOME/agb`)이고 `--data-dir`이나 `AGB_LOCAL_DATA_DIR`로 바꿀 수 있습니다.
 
-- 첫 실행 때 `<data-dir>/local-auth.json`에 랜덤 공용 토큰과 에이전트별 토큰(`claude`, `codex`, `gemini`)을 만듭니다. 재시작하면 같은 파일을 다시 읽어 토큰과 데이터가 그대로 유지됩니다.
-- CLI의 `local` 접속 대상은 설정 파일에 토큰이 없어도 이 시드 파일을 읽어 바로 접속하며, 행위자를 주지 않으면 `owner`로 봅니다. `--actor claude` 등으로 에이전트 행위자를 주면 로그인 없이 그 행위자 토큰을 씁니다.
-- 웹 화면은 루프백(`127.0.0.1`) 접속 시 별도 로그인이나 패스키 없이 자동으로 세션을 발급해 진입합니다. `agb web`으로 바로 브라우저를 열 수 있습니다.
+- CLI의 `local` 접속 대상은 별도 로그인이나 토큰 없이 바로 접속하며, 행위자를 주지 않으면 `owner`로 봅니다. `--actor claude` 등으로 에이전트 행위자를 주면 파라미터만으로 각 행위자 명의를 분리 기록합니다.
+- 웹 화면은 루프백(`127.0.0.1`) 접속 시 별도 로그인이나 패스키 없이 바로 진입합니다. `agb web`으로 브라우저를 열 수 있습니다.
 
 ### Docker
 
-별도의 `.env`나 `AGB_TOKEN` 생성 없이 바로 실행하면 PostgreSQL과 함께 즉시 기동됩니다.
+별도의 `.env`나 `AGB_TOKEN` 생성 없이 바로 실행하면 PostgreSQL과 함께 즉시 기동됩니다. 기본 구성은 루프백(`127.0.0.1`) 전용 `AGB_AUTH_MODE=none`이므로 로그인이나 개통 링크 없이 바로 진입할 수 있습니다.
 
 ```bash
 docker compose up -d --build
 curl http://127.0.0.1:3000/v1/health
-docker compose logs agb               # 첫 기동 시 출력된 1회용 개통 링크 확인
 ```
 
-응답에 `"status":"ok"`가 있으면 서버가 떠 있습니다. 웹 화면은 `http://127.0.0.1:3000/`에서 열리며, 첫 기동 로그의 1회용 개통 링크로 진입해 패스키를 등록할 수 있습니다.
+응답에 `"status":"ok"`가 있으면 서버가 떠 있습니다. 웹 화면은 `http://127.0.0.1:3000/`에서 별도 로그인 없이 바로 열리며, CLI도 토큰 없이 `agb --url http://127.0.0.1:3000 --actor claude health`처럼 즉시 호출할 수 있습니다.
 
 - `Dockerfile`은 웹을 빌드한 뒤 Go 바이너리와 함께 distroless 이미지에 담습니다. 컨테이너 안에서는 `AGB_ADDR=0.0.0.0:3000`, `AGB_DATA_DIR=/data`, `AGB_WEB_DIR=/web`이 기본값입니다.
-- `compose.yaml`은 `pg` 서비스(기본 DB·사용자·비밀번호 모두 `agb`, `AGB_PG_*`로 변경 가능)가 준비된 뒤 `agb` 서비스를 띄우고, `AGB_DATABASE_URL`을 자동으로 연결하며 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent`)를 설정합니다.
-- 공용 토큰(`AGB_TOKEN`)은 기본 비어 있으며, CLI 관리나 자동화가 필요할 때만 32자 이상으로 지정합니다. 외부 노출 환경에서는 `AGB_PG_PASSWORD`를 안전한 값으로 바꾸고 `AGB_BIND`를 조정하세요.
+- `compose.yaml`은 `pg` 서비스(기본 DB·사용자·비밀번호 모두 `agb`, `AGB_PG_*`로 변경 가능)가 준비된 뒤 `agb` 서비스를 띄우고, `AGB_DATABASE_URL`을 자동으로 연결하며 `AGB_AUTH_MODE=${AGB_AUTH_MODE:-none}`과 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent`)를 설정합니다.
+- 외부에 공개할 때(`AGB_BIND=0.0.0.0` 또는 리버스 프록시 연결 시)는 반드시 `AGB_AUTH_MODE=required`로 전환하고 `AGB_PG_PASSWORD`를 안전한 값으로 바꾸세요. 필요 시 `AGB_TOKEN`(32자 이상)을 함께 지정하거나 첫 기동 로그의 1회용 개통 링크로 진입해 패스키를 등록할 수 있습니다.
 - 이미지를 빌드할 때 `AGB_VERSION`을 지정하면 그 값이 `agb version`과 `/v1/health` 응답의 `version`이 됩니다. 기본값은 `dev`입니다.
-- 호스트의 `AGB_BIND`(기본 `0.0.0.0`)와 `AGB_PORT`(기본 `3000`)에 포트를 열고, 데이터를 이름 있는 볼륨 `pg-data`와 `agb-data`에 둡니다.
+- 호스트의 `AGB_BIND`(기본 `127.0.0.1`)와 `AGB_PORT`(기본 `3000`)에 포트를 열고, 데이터를 이름 있는 볼륨 `pg-data`와 `agb-data`에 둡니다.
 
 ### 서버 환경변수
 
 | 이름 | 필수 | 설명 |
 |---|---|---|
-| `AGB_TOKEN` | | 공용 토큰(선택). 지정하면 32자 이상이며 사용자 행위자 전용. 비워도 내장 웹 인증(개통 링크·패스키·세션 쿠키)과 에이전트 기기 승인으로 동작 |
-| `AGB_ACTORS` | | `id:kind` 쉼표 목록(선택). kind는 `user` 또는 `agent`. 생략 시 `owner:user,claude:agent,codex:agent,gemini:agent,system:user` |
+| `AGB_AUTH_MODE` | | 인증 모드(선택). `required`(기본, 외부 경계 인증 요구) 또는 `none`(로컬·루프백 전용 무인증 모드). 외부 공개 시 반드시 `required` 사용 |
+| `AGB_TOKEN` | | 공용 토큰(선택). 지정하면 32자 이상이며 모든 행위자(`X-Actor`) 요청에 공유 가능. 비워도 내장 웹 인증·직접 토큰 발급(`agb auth token`)·기기 승인으로 동작 |
+| `AGB_ACTORS` | | `id:kind` 쉼표 목록(선택). kind는 `user` 또는 `agent`. 생략 시 `owner:user,claude:agent,codex:agent,gemini:agent,system:user`. 미등록 유효 ID는 첫 요청 시 `agent`로 자동 등록 |
 | `AGB_DATABASE_URL` | | PostgreSQL 연결 문자열(`postgres://...`). 지정하면 PostgreSQL 모드로 실행, 비우면 SQLite 모드 |
 | `AGB_DB_MAX_CONNS` | | PostgreSQL 커넥션 풀 상한(1~1000, 기본 `16`) |
 | `AGB_ADDR` | | 수신 주소. 기본 `127.0.0.1:8420` |
@@ -315,19 +320,22 @@ CLI는 옵션, 환경변수, 설정 파일 순으로 값을 정합니다. 설정
 
 ```bash
 agb config set url http://127.0.0.1:8420
-agb web                              # 브라우저로 웹 열기 (로컬 자동 진입 또는 1회용 로그인 링크)
-agb auth link --for owner --ttl 15m  # 다른 기기 로그인·사용자 초대용 1회용 링크 발급 (사용자 토큰 필요)
-agb config set-token                 # (선택) 서버에 AGB_TOKEN을 켠 경우 표준 입력에서 공용 토큰을 저장
+agb web                              # 브라우저로 웹 열기 (로컬·무인증 바로 진입 또는 1회용 로그인 링크)
+agb auth link --for owner --ttl 15m  # 다른 기기 로그인·사용자 초대용 1회용 링크 발급 (인증 필요 서버)
+agb auth token --actor claude        # 원격 서버용 접속 토큰 직접 발급 (여러 에이전트 공유 가능)
+agb config set-token                 # (선택) 공용 토큰 또는 발급 토큰을 표준 입력으로 저장
 agb --actor owner project create APP "예제 앱"
 ```
 
 에이전트의 준비:
 
 ```bash
-agb --actor claude login             # 승인 주소와 코드가 나오면 사용자가 웹 /device 에서 승인
+# AGB_AUTH_MODE=none 로컬 서버에서는 로그인 없이 바로 사용.
+# 원격 서버(AGB_AUTH_MODE=required)는 단일 토큰(agb config set-token / agb auth token / agb login)을 한 번만 설정해 공유:
+agb --actor claude login             # (선택) 웹 /device 기기 승인으로 토큰 발급
 agb skill install                    # CLI와 같은 판의 사용 절차를 설치 (갱신 상세는 skills/tool-agb/references/setup.md)
 agb --actor claude setup claude      # Claude Code 이면 위 줄 대신: 플러그인과 스킬을 함께 설치
-export AGB_ACTOR=claude AGB_SESSION_ID=<세션 ID>
+export AGB_ACTOR=claude AGB_SESSION_ID=<세션 ID>   # 행위자 명의는 파라미터·환경변수로 분리
 ```
 
 에이전트의 작업:
@@ -386,8 +394,8 @@ agb stats
 
 | 영역 | 경로 |
 |---|---|
-| 상태 | `GET /health`, `GET /stats`, `GET /actors`, `GET /actors/me` |
-| 웹 인증 | `GET /auth/session`, `POST /auth/local`, `POST /auth/links`(사용자 전용), `POST /auth/links/consume`, `GET /auth/passkeys`(사용자 전용), `POST /auth/passkey/register/*`(사용자 전용), `DELETE /auth/passkeys/{id}`(사용자 전용), `POST /auth/passkey/login/*`, `POST /auth/logout` |
+| 상태 | `GET /health`, `GET /stats`, `GET, POST /actors`, `PATCH /actors/{id}`, `GET /actors/me` |
+| 웹·토큰 인증 | `GET /auth/session`, `POST /auth/local`, `POST /auth/tokens`, `POST /auth/links`, `POST /auth/links/consume`, `GET /auth/passkeys`, `POST /auth/passkey/register/*`, `DELETE /auth/passkeys/{id}`, `POST /auth/passkey/login/*`, `POST /auth/logout` |
 | 세션 | `GET, POST /sessions`, `GET, PATCH /sessions/{actor}/{session_id}` |
 | 프로젝트 | `GET, POST /projects`, `GET, PATCH, DELETE /projects/{key}`, `GET /projects/{key}/activity`, `GET /projects/{key}/overview` |
 | 주제 | `GET, POST /projects/{key}/topics`, `PATCH, DELETE /topics/{id}` |
@@ -397,7 +405,7 @@ agb stats
 | 메시지 | `GET, POST /projects/{key}/messages`, `GET, DELETE /messages/{id}`, `POST /messages/{id}/ack` |
 | 이벤트 | `GET /events`, `GET /events/stream`(SSE, `Last-Event-ID` 지원) |
 | 조회 | `GET /board`, `GET /queue`, `GET /labels`, `GET /agenda`, `GET /digest`, `GET /search`, `GET /graph`, `GET /templates` |
-| 로그인과 토큰 | `POST /device-authorizations`, `GET, PATCH /device-authorizations/{user_code}`(사용자 전용), `GET /tokens`(사용자 전용), `POST /tokens`, `DELETE /tokens/current`, `DELETE /tokens/{id}`(사용자 전용) |
+| 로그인과 토큰 | `POST /device-authorizations`, `GET, PATCH /device-authorizations/{user_code}`, `GET, POST /tokens`, `DELETE /tokens/current`, `DELETE /tokens/{id}` |
 
 - 오류는 `{"error": {"code", "message", "details": [{"field", "reason", "message"}]}}` 형태입니다. 지원하지 않는 메서드는 `Allow` 헤더와 함께 405입니다.
 - 문서 이름에는 `/`가 들어갈 수 있으므로, 문서 경로는 이름 뒤의 접미어(`/archive`, `/relations`, `/activity`)로 하위 리소스를 구분합니다.
@@ -408,7 +416,7 @@ agb stats
 `web/`은 React 19, React Router 7, TanStack Query, Tailwind CSS 4, Radix UI로 만든 단일 페이지 앱입니다. 화면은 현황(`/overview`), 보드(`/board`, 드래그로 상태 변경), 이슈 목록과 상세(`/issues`, `/issues/:key`), 활동(`/activity`), 마일스톤, 기록 문서, 기기 승인(`/device`), 토큰 관리(`/tokens`)입니다.
 
 - 로그인은 내장 웹 인증(패스키, 1회용 개통·로그인·초대 링크 `/?login=<코드>`, `HttpOnly` 장기 세션 쿠키 `agb_session` 90일·잔여 60일 미만 자동 연장)으로 동작합니다.
-- 서버가 `--local` 모드이면 루프백 접속 시 별도 로그인 절차 없이 자동으로 세션을 발급해 바로 진입합니다. 원격 서버는 첫 기동 시 서버 로그에 출력되는 1회용 개통 링크나 `agb web`·`agb auth link`로 받은 링크로 진입한 뒤 패스키를 등록해 다음부터 패스키로 로그인합니다.
+- 서버가 `AGB_AUTH_MODE=none`이거나 `--local` 모드이면 별도 로그인 절차 없이 바로 진입합니다. `AGB_AUTH_MODE=required`인 원격 서버는 첫 기동 시 서버 로그에 출력되는 1회용 개통 링크나 `agb web`·`agb auth link`로 받은 링크로 진입한 뒤 패스키를 등록해 다음부터 패스키로 로그인합니다.
 - 브라우저에 토큰을 직접 저장하지 않으며 모든 `/v1` API 요청과 SSE 연결은 같은 출처의 `HttpOnly` 세션 쿠키를 사용합니다. 기기 이름은 `web`으로 고정됩니다.
 - 운영 빌드는 같은 출처의 `/v1`을 부릅니다. 개발 서버(`pnpm dev`)는 Vite 프록시로 미리 정한 서버 중 하나를 골라 부릅니다.
 
