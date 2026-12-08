@@ -181,14 +181,17 @@ func TestDeviceLoginAgainstRealHandler(t *testing.T) {
 	if me, err := agent.Me(ctx); err != nil || me.ID != "codex" {
 		t.Fatalf("me with the actor token = %+v, %v", me, err)
 	}
-	// The shared token does not serve an agent, and the agent token does not serve the user.
-	wrong := newClient(srv.URL)
-	wrong.Actor = "codex"
-	if _, err := wrong.Me(ctx); !errors.As(err, &apiErr) || apiErr.Status != 403 {
-		t.Errorf("shared token as an agent: %v", err)
+	// The shared token can act as an agent, and an issued token can list tokens.
+	sharedAsAgent := newClient(srv.URL)
+	sharedAsAgent.Actor = "codex"
+	if me, err := sharedAsAgent.Me(ctx); err != nil || me.ID != "codex" || me.Kind != model.ActorAgent {
+		t.Errorf("shared token as an agent = %+v, %v", me, err)
 	}
-	if _, err := agent.ListTokens(ctx, ""); !errors.As(err, &apiErr) || apiErr.Status != 403 || len(apiErr.Details) == 0 || apiErr.Details[0].Reason != "user_only" {
-		t.Errorf("an agent lists the tokens: %v", err)
+	var agentListed struct {
+		Items []model.Token `json:"items"`
+	}
+	if resp, err = agent.ListTokens(ctx, ""); err != nil || resp.Decode(&agentListed) != nil || len(agentListed.Items) != 1 || agentListed.Items[0].ID != issued.ID {
+		t.Errorf("agent lists tokens = %+v, %v", agentListed, err)
 	}
 
 	resp, err = user.ListTokens(ctx, "")
@@ -218,6 +221,26 @@ func TestDeviceLoginAgainstRealHandler(t *testing.T) {
 	}
 	if _, err := user.RevokeToken(ctx, 9999); !errors.As(err, &apiErr) || apiErr.Status != 404 {
 		t.Errorf("revoke a missing token: %v", err)
+	}
+
+	// Direct token issuance via POST /v1/auth/tokens works end-to-end against the real handler.
+	unauth := &Client{BaseURL: srv.URL, Actor: "codex", SessionID: "sess-unauth", ClientHost: "desk", Version: "t"}
+	if _, err := unauth.CreateAuthToken(ctx, "codex", "desk"); !errors.As(err, &apiErr) || apiErr.Status != 401 {
+		t.Errorf("unauthenticated CreateAuthToken = %v, want 401", err)
+	}
+	direct, err := user.CreateAuthToken(ctx, "directbot", "runner-1")
+	if err != nil || direct.ID == 0 || direct.Actor != "directbot" || direct.ClientHost != "runner-1" || direct.CreatedBy != "owner" || !strings.HasPrefix(direct.Secret, model.TokenPrefix) {
+		t.Fatalf("CreateAuthToken = %+v, %v", direct, err)
+	}
+	directClient := &Client{BaseURL: srv.URL, Token: direct.Secret, Actor: "directbot", SessionID: "sess-direct", ClientHost: "runner-1", Version: "t"}
+	if me, err := directClient.Me(ctx); err != nil || me.ID != "directbot" || me.Kind != model.ActorAgent {
+		t.Fatalf("me with direct token = %+v, %v", me, err)
+	}
+	var activeListed struct {
+		Items []model.Token `json:"items"`
+	}
+	if resp, err = directClient.ListTokens(ctx, "active"); err != nil || resp.Decode(&activeListed) != nil || len(activeListed.Items) != 1 || activeListed.Items[0].ID != direct.ID || activeListed.Items[0].LastUsedAt == nil {
+		t.Fatalf("list active tokens after CreateAuthToken = %+v, %v", activeListed, err)
 	}
 }
 
