@@ -116,10 +116,14 @@ func TestAuthLinkUsageErrors(t *testing.T) {
 		t.Errorf("usage errors sent %d requests", len(srv.reqs))
 	}
 
-	// Missing token -> exit 2.
+	// Missing token is allowed locally (sent without Authorization header for auth-none servers).
+	srv.on("POST", "/v1/auth/links", canned{status: 201, body: authLinkLoginRespJSON})
 	delete(h.env, "AGB_TOKEN")
-	if code := h.run("auth", "link"); code != 2 {
-		t.Errorf("no token: code=%d, want 2 (stderr=%s)", code, h.stderr)
+	if code := h.run("auth", "link"); code != 0 {
+		t.Errorf("no token: code=%d, want 0 (stderr=%s)", code, h.stderr)
+	}
+	if got := srv.last().Header.Get("Authorization"); got != "" {
+		t.Errorf("no token sent Authorization=%q, want empty", got)
 	}
 
 	// Missing URL -> exit 2.
@@ -127,6 +131,159 @@ func TestAuthLinkUsageErrors(t *testing.T) {
 	delete(h.env, "AGB_URL")
 	if code := h.run("auth", "link"); code != 2 {
 		t.Errorf("no url: code=%d, want 2 (stderr=%s)", code, h.stderr)
+	}
+}
+
+func TestAuthTokenDirectIssueJSONAndTTY(t *testing.T) {
+	const directSecret = "agb_0123456789abcdef0123456789abcdef0123456789abcdef"
+	const respJSON = `{"id":42,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + directSecret + `"}`
+	srv := newFakeServer(t)
+	srv.on("POST", "/v1/auth/tokens", canned{status: 201, body: respJSON})
+
+	// Without token and without AGB_ACTOR: defaults actor to "owner", omits Authorization header,
+	// and prints the secret on stdout in TTY mode.
+	h := newHarness(t, srv, true)
+	delete(h.env, "AGB_ACTOR")
+	delete(h.env, "AGB_TOKEN")
+	if code := h.run("auth", "token"); code != 0 {
+		t.Fatalf("tty code=%d stderr=%s", code, h.stderr)
+	}
+	if got := h.stdout.String(); got != directSecret+"\n" {
+		t.Errorf("tty stdout = %q, want %q", got, directSecret+"\n")
+	}
+	if !strings.Contains(h.stderr.String(), "owner") || !strings.Contains(h.stderr.String(), "42") {
+		t.Errorf("tty stderr = %q", h.stderr.String())
+	}
+	req := srv.last()
+	if req.Header.Get("Authorization") != "" {
+		t.Errorf("Authorization = %q, want empty", req.Header.Get("Authorization"))
+	}
+	if req.Header.Get("X-Actor") != "owner" {
+		t.Errorf("X-Actor = %q, want owner", req.Header.Get("X-Actor"))
+	}
+	var reqBody map[string]any
+	if err := json.Unmarshal([]byte(req.Body), &reqBody); err != nil {
+		t.Fatalf("req body: %v", err)
+	}
+	if reqBody["actor"] != "owner" || reqBody["client_host"] != "desk" {
+		t.Errorf("req body = %+v, want actor=owner client_host=desk", reqBody)
+	}
+
+	// JSON mode with --for and --client-host.
+	const agentRespJSON = `{"id":43,"actor":"claude","client_host":"buildbox","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + directSecret + `"}`
+	srv.on("POST", "/v1/auth/tokens", canned{status: 201, body: agentRespJSON})
+	hj := newHarness(t, srv, false)
+	if code := hj.run("auth", "token", "--for", "claude", "--client-host", "buildbox"); code != 0 {
+		t.Fatalf("json code=%d stderr=%s", code, hj.stderr)
+	}
+	if hj.stderr.Len() != 0 {
+		t.Errorf("json stderr = %q, want empty", hj.stderr.String())
+	}
+	req = srv.last()
+	reqBody = nil
+	if err := json.Unmarshal([]byte(req.Body), &reqBody); err != nil {
+		t.Fatalf("req body: %v", err)
+	}
+	if reqBody["actor"] != "claude" || reqBody["client_host"] != "buildbox" {
+		t.Errorf("req body = %+v, want actor=claude client_host=buildbox", reqBody)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(hj.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout json: %v (%s)", err, hj.stdout.String())
+	}
+	if out["id"] != float64(43) || out["actor"] != "claude" || out["client_host"] != "buildbox" || out["token"] != directSecret {
+		t.Errorf("json output = %+v", out)
+	}
+}
+
+func TestAuthTokenSaveStoresSharedTokenWithoutLeakingSecret(t *testing.T) {
+	const directSecret = "agb_fedcba9876543210fedcba9876543210fedcba9876543210"
+	const respJSON = `{"id":99,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + directSecret + `"}`
+	srv := newFakeServer(t)
+	srv.on("POST", "/v1/auth/tokens", canned{status: 201, body: respJSON})
+	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"agy","kind":"agent"}`})
+
+	// TTY mode with --save: saves to cc.Token, prints ID, target, path, never prints secret.
+	h := newHarness(t, srv, true)
+	delete(h.env, "AGB_TOKEN")
+	delete(h.env, "AGB_ACTOR")
+	if code := h.run("auth", "token", "--save"); code != 0 {
+		t.Fatalf("save tty code=%d stderr=%s", code, h.stderr)
+	}
+	combined := h.stdout.String() + h.stderr.String()
+	if strings.Contains(combined, directSecret) {
+		t.Fatalf("secret leaked in output:\n%s", combined)
+	}
+	for _, want := range []string{"99", "owner", h.app.ConfigPath} {
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("stdout lacks %q:\n%s", want, h.stdout.String())
+		}
+	}
+	cfg, err := loadConfig(h.app.ConfigPath)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if got := cfg.Contexts["default"].Token; got != directSecret {
+		t.Errorf("saved cc.Token = %q, want %q", got, directSecret)
+	}
+
+	// Single saved cc.Token is shared across all agent actors without extra login.
+	for _, actor := range []string{"agy", "claude", "codex", "newagent"} {
+		if code := h.run("--actor", actor, "whoami"); code != 0 {
+			t.Fatalf("--actor %s whoami: code=%d stderr=%s", actor, code, h.stderr)
+		}
+		req := srv.last()
+		if req.Header.Get("Authorization") != "Bearer "+directSecret || req.Header.Get("X-Actor") != actor {
+			t.Errorf("actor=%s headers=%v", actor, req.Header)
+		}
+	}
+
+	// JSON mode with --save: returns id, actor, client_host, saved_path without token field.
+	hj := newHarness(t, srv, false)
+	delete(hj.env, "AGB_TOKEN")
+	if code := hj.run("auth", "token", "--save"); code != 0 {
+		t.Fatalf("save json code=%d stderr=%s", code, hj.stderr)
+	}
+	if strings.Contains(hj.stdout.String()+hj.stderr.String(), directSecret) {
+		t.Fatalf("secret leaked in json output:\n%s%s", hj.stdout, hj.stderr)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(hj.stdout.Bytes(), &out); err != nil {
+		t.Fatalf("stdout json: %v (%s)", err, hj.stdout.String())
+	}
+	if _, hasToken := out["token"]; hasToken {
+		t.Errorf("json output with --save must not include token: %+v", out)
+	}
+	if out["id"] != float64(99) || out["actor"] != "owner" || out["saved_path"] != hj.app.ConfigPath {
+		t.Errorf("json output = %+v", out)
+	}
+}
+
+func TestAuthTokenUsageErrorsAndHelp(t *testing.T) {
+	srv := newFakeServer(t)
+	h := newHarness(t, srv, true)
+
+	for _, args := range [][]string{
+		{"auth", "token", "extra"},
+		{"auth", "token", "--for", ""},
+		{"auth", "token", "--for", "Bad_Actor"},
+		{"auth", "token", "--client-host", ""},
+		{"auth", "token", "--client-host", "-bad-"},
+	} {
+		if code := h.run(args...); code != 2 {
+			t.Errorf("%v: code=%d, want 2 (stderr=%s)", args, code, h.stderr)
+		}
+	}
+	if len(srv.reqs) != 0 {
+		t.Errorf("usage errors sent %d requests", len(srv.reqs))
+	}
+	if code := h.run("auth", "token", "--help"); code != 0 {
+		t.Errorf("auth token --help: code=%d stderr=%s", code, h.stderr)
+	}
+	for _, want := range []string{"--for", "--client-host", "--save"} {
+		if !strings.Contains(h.stdout.String(), want) {
+			t.Errorf("auth token --help lacks %q:\n%s", want, h.stdout.String())
+		}
 	}
 }
 

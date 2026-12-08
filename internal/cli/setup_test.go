@@ -287,33 +287,30 @@ func TestSetupClaudeNeedsAnActor(t *testing.T) {
 	}
 }
 
-// The hook runs without the environment of the shell that ran the setup, so
-// a token or an address that only the environment holds does not count.
-func TestSetupClaudeNeedsATokenInTheConfigFile(t *testing.T) {
+// setup claude allows missing token (for AGB_AUTH_MODE=none servers) and
+// supports single shared token across agents.
+func TestSetupClaudeAllowsNoTokenAndSharedToken(t *testing.T) {
 	h, f := newSetupHarness(t)
 	saveConfig(h.app.ConfigPath, Config{URL: "http://127.0.0.1:1"})
-	if code := h.run("setup", "claude"); code != 2 {
-		t.Fatalf("code=%d stderr=%s", code, h.stderr)
-	}
-	for _, want := range []string{"AGB_TOKEN", "agb login --actor claude"} {
-		if !strings.Contains(h.stderr.String(), want) {
-			t.Errorf("stderr lacks %q: %s", want, h.stderr)
-		}
-	}
-	if !ranNothing(h, f) {
-		t.Errorf("a step ran without a token in the file: calls=%v", f.calls)
-	}
-	// The token of another actor does not count; the actor's own does, and so does the shared token.
-	saveConfig(h.app.ConfigPath, Config{URL: "http://127.0.0.1:1", Tokens: map[string]string{"reviewer": "agb_token-of-reviewer"}})
-	if code := h.run("setup", "claude"); code != 2 || !ranNothing(h, f) {
-		t.Errorf("token of another actor: code=%d calls=%v", code, f.calls)
-	}
-	if code := h.run("setup", "claude", "--actor", "reviewer"); code != 0 || len(f.calls) != 2 {
-		t.Errorf("token of the actor: code=%d calls=%v stderr=%s", code, f.calls, h.stderr)
-	}
-	saveConfig(h.app.ConfigPath, Config{URL: "http://127.0.0.1:1", Token: "shared-token-value"})
 	if code := h.run("setup", "claude"); code != 0 {
-		t.Errorf("shared token: code=%d stderr=%s", code, h.stderr)
+		t.Fatalf("without token: code=%d stderr=%s", code, h.stderr)
+	}
+	if len(f.calls) != 2 {
+		t.Errorf("without token: calls=%v, want 2", f.calls)
+	}
+
+	// Single token saved under another actor is also shared and accepted.
+	f.calls = nil
+	saveConfig(h.app.ConfigPath, Config{URL: "http://127.0.0.1:1", Tokens: map[string]string{"reviewer": "agb_token-of-reviewer"}})
+	if code := h.run("setup", "claude"); code != 0 || len(f.calls) != 2 {
+		t.Errorf("token of another actor: code=%d calls=%v stderr=%s", code, f.calls, h.stderr)
+	}
+
+	// Shared cc.Token works as well.
+	f.calls = nil
+	saveConfig(h.app.ConfigPath, Config{URL: "http://127.0.0.1:1", Token: "shared-token-value"})
+	if code := h.run("setup", "claude"); code != 0 || len(f.calls) != 2 {
+		t.Errorf("shared token: code=%d calls=%v stderr=%s", code, f.calls, h.stderr)
 	}
 }
 

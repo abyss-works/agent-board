@@ -26,6 +26,7 @@ type globals struct {
 	context    string
 	url        string
 	actor      string
+	user       string
 	sessionID  string
 	clientHost string
 	config     string
@@ -57,6 +58,7 @@ func (g *globals) addToExcept(fs *flag.FlagSet, skip ...string) {
 		{"context", &g.context},
 		{"url", &g.url},
 		{"actor", &g.actor},
+		{"user", &g.user},
 		{"session-id", &g.sessionID},
 		{"client-host", &g.clientHost},
 		{"config", &g.config},

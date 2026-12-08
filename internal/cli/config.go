@@ -37,8 +37,8 @@ const (
 )
 
 // ContextConfig holds the connection settings of one named server target.
-// Token is the shared token, which only a user actor may use. Tokens holds the
-// actor tokens that "agb login" received, by actor ID.
+// Token is the shared token usable by every actor. Tokens holds per-actor
+// tokens saved by "agb login", by actor ID.
 type ContextConfig struct {
 	URL    string            `json:"url,omitempty"`
 	Token  string            `json:"token,omitempty"`
@@ -480,6 +480,7 @@ type Settings struct {
 	URL        string
 	Token      string
 	Actor      string
+	User       string
 	SessionID  string
 	ClientHost string
 	Model      string
@@ -487,7 +488,7 @@ type Settings struct {
 
 // resolveSettings selects the context (--context > AGB_CONTEXT > current_context),
 // applies flag > environment > context precedence, and fills the defaults for
-// the session ID and the client host.
+// the actor ("owner"), session ID and client host.
 func resolveSettings(g *globals, getenv func(string) string, file Config, now time.Time, hostname string) (Settings, error) {
 	ctxName, cc, err := resolveContext(g, getenv, file)
 	if err != nil {
@@ -506,14 +507,15 @@ func resolveSettings(g *globals, getenv func(string) string, file Config, now ti
 		Context:    ctxName,
 		URL:        strings.TrimRight(pick(g.url, "AGB_URL", cc.URL), "/"),
 		Actor:      actorOfContext(g, getenv, cc),
+		User:       strings.TrimSpace(pick(g.user, "AGB_USER", "")),
 		SessionID:  pick(g.sessionID, "AGB_SESSION_ID", file.SessionID),
 		ClientHost: pick(g.clientHost, "AGB_CLIENT_HOST", file.ClientHost),
 		Model:      strings.TrimSpace(getenv("AGB_MODEL")),
 	}
-	s.Token = tokenOfContext(s.Actor, getenv, cc, ctxName == localContextName)
-	if ctxName == localContextName && s.Actor == "" {
+	if s.Actor == "" {
 		s.Actor = "owner"
 	}
+	s.Token = tokenOfContext(s.Actor, getenv, cc, ctxName == localContextName)
 	if s.SessionID == "" {
 		s.SessionID = defaultSessionID(now)
 	}
@@ -525,6 +527,9 @@ func resolveSettings(g *globals, getenv func(string) string, file Config, now ti
 	}
 	if s.Actor != "" && !model.ValidActorID(s.Actor) {
 		return s, usageErrorf("행위자 ID 형식이 아닙니다 (소문자와 숫자 1~32자).")
+	}
+	if s.User != "" && !model.ValidActorID(s.User) {
+		return s, usageErrorf("사용자 ID 형식이 아닙니다 (소문자와 숫자 1~32자).")
 	}
 	if !model.ValidSessionID(s.SessionID) {
 		return s, usageErrorf("세션 ID 형식이 아닙니다 (영숫자로 시작하는 영숫자, '.', '_', '-' 1~128자).")
@@ -588,6 +593,28 @@ func lookupHookActor(hookActors map[string]string, tool string) string {
 	return ""
 }
 
+// firstContextToken returns the owner token if present, otherwise the first
+// non-empty token in tokens in sorted actor-key order.
+func firstContextToken(tokens map[string]string) string {
+	if len(tokens) == 0 {
+		return ""
+	}
+	if t := tokens["owner"]; t != "" {
+		return t
+	}
+	keys := make([]string, 0, len(tokens))
+	for k := range tokens {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if t := tokens[k]; t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 func tokenOfContext(actor string, getenv func(string) string, cc ContextConfig, isLocal bool) string {
 	if t := cc.Tokens[actor]; t != "" {
 		return t
@@ -595,33 +622,36 @@ func tokenOfContext(actor string, getenv func(string) string, cc ContextConfig, 
 	if isLocal {
 		if dir, err := configPkg.DefaultLocalDataDir(getenv); err == nil {
 			if auth, err := configPkg.LoadLocalAuth(configPkg.LocalAuthPath(dir)); err == nil {
-				return localAuthTokenFor(actor, auth)
+				if t := localAuthTokenFor(actor, auth); t != "" {
+					return t
+				}
 			}
 		}
 		if cc.Token != "" {
 			return cc.Token
 		}
-	} else if getenv != nil {
-		if t := getenv("AGB_TOKEN"); t != "" {
-			return t
+		if getenv != nil {
+			if t := getenv("AGB_TOKEN"); t != "" {
+				return t
+			}
 		}
-		if cc.Token != "" {
-			return cc.Token
-		}
-		return ""
+		return firstContextToken(cc.Tokens)
 	}
 	if getenv != nil {
 		if t := getenv("AGB_TOKEN"); t != "" {
 			return t
 		}
 	}
-	return cc.Token
+	if cc.Token != "" {
+		return cc.Token
+	}
+	return firstContextToken(cc.Tokens)
 }
 
 // tokenOf is the token a request of actor carries in the selected context:
-// the actor's token in the context, else AGB_TOKEN for a non-local target,
-// else the shared token in the context. For local, the seed token comes before
-// the shared token and AGB_TOKEN stays last.
+// for non-local targets, cc.Tokens[actor] > AGB_TOKEN > cc.Token >
+// cc.Tokens["owner"] > first non-empty token in cc.Tokens (sorted keys).
+// For local, the seed token comes before the shared token and AGB_TOKEN stays after.
 func tokenOf(actor string, getenv func(string) string, file Config) string {
 	return tokenOfWithGlobals(nil, actor, getenv, file)
 }
@@ -632,14 +662,6 @@ func tokenOfWithGlobals(g *globals, actor string, getenv func(string) string, fi
 		return ""
 	}
 	return tokenOfContext(actor, getenv, cc, name == localContextName)
-}
-
-// requireAuth checks that the settings can make an authenticated request.
-func (s Settings) requireAuth() error {
-	if s.Token == "" {
-		return usageErrorf("토큰이 없습니다. `agb login --actor %s`로 이 행위자의 토큰을 받으세요. (AGB_TOKEN 환경변수와 `agb config set-token`의 공용 토큰은 사용자 행위자 전용입니다.)", orPlaceholder(s.Actor))
-	}
-	return s.requireActor()
 }
 
 // requireActor checks that the settings name an actor.

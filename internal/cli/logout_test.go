@@ -134,7 +134,7 @@ func TestLogoutKeepsTheTokenWhenTheServerCannotBeAsked(t *testing.T) {
 			e.srv.on("DELETE", "/v1/tokens/current", canned{status: 500, body: `{"error":{"code":"internal","message":"서버 오류입니다."}}`})
 		}, "500 internal"},
 		"forbidden": {func(e *loginEnv) {
-			e.srv.on("DELETE", "/v1/tokens/current", canned{status: 403, body: `{"error":{"code":"forbidden","message":"토큰과 X-Actor가 맞지 않습니다.","details":[{"field":"X-Actor","reason":"actor_mismatch","message":"m"}]}}`})
+			e.srv.on("DELETE", "/v1/tokens/current", canned{status: 403, body: `{"error":{"code":"forbidden","message":"접근 권한이 없습니다."}}`})
 		}, "403 forbidden"},
 		"server down": {func(e *loginEnv) { e.env["AGB_URL"] = "http://127.0.0.1:1" }, "agb:"},
 	} {
@@ -161,10 +161,10 @@ func TestLogoutUsageErrors(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no actor":           {func(e *loginEnv) { delete(e.env, "AGB_ACTOR") }, []string{"logout"}, "AGB_ACTOR"},
-		"no server address":  {func(e *loginEnv) { delete(e.env, "AGB_URL") }, []string{"logout"}, "AGB_URL"},
-		"a positional value": {nil, []string{"logout", "now"}, "인자가 너무 많습니다"},
-		"an unknown flag":    {nil, []string{"logout", "--bogus"}, "bogus"},
+		"no owner token when actor defaults": {func(e *loginEnv) { delete(e.env, "AGB_ACTOR") }, []string{"logout"}, "owner"},
+		"no server address":                  {func(e *loginEnv) { delete(e.env, "AGB_URL") }, []string{"logout"}, "AGB_URL"},
+		"a positional value":                 {nil, []string{"logout", "now"}, "인자가 너무 많습니다"},
+		"an unknown flag":                    {nil, []string{"logout", "--bogus"}, "bogus"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newLogoutEnv(t, false)
@@ -195,5 +195,24 @@ func TestLogoutActorFollowsTheUsualSettings(t *testing.T) {
 	}
 	if cfg, _ := loadConfig(e.app.ConfigPath); !reflect.DeepEqual(cfg.Contexts["default"].Tokens, map[string]string{"codex": "agb_codex-token"}) {
 		t.Errorf("config = %+v", cfg)
+	}
+}
+
+func TestLogoutClearsMatchingSharedToken(t *testing.T) {
+	e := newLogoutEnv(t, false)
+	saveConfig(e.app.ConfigPath, Config{
+		URL:    "http://file:1",
+		Token:  "agb_codex-token",
+		Tokens: map[string]string{"codex": "agb_codex-token"},
+	})
+	if code := e.run("logout"); code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, e.stderr)
+	}
+	cfg, err := loadConfig(e.app.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Contexts["default"].Token != "" || len(cfg.Contexts["default"].Tokens) != 0 {
+		t.Errorf("revoked shared token remained: %+v", cfg)
 	}
 }

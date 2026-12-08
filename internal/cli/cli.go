@@ -194,9 +194,9 @@ const Usage = `사용법: agb <명령> [옵션]
 
 설정:
   config            설정 파일 경로, 표시, 수정 (url, actor, session_id, client_host, 토큰)
-  login             기기 승인으로 이 행위자의 토큰 받기 (--actor)
+  login             기기 승인으로 토큰 받기 (생략 시 owner, 모든 에이전트 공유)
   logout            이 행위자의 토큰 폐기와 로컬 삭제
-  auth              웹 1회용 로그인·초대 링크 발급 (auth link)
+  auth              웹 로그인·초대 링크 발급(auth link) 및 API 토큰 직발급(auth token)
   web               웹 화면을 브라우저로 열기 (자동 로그인 링크 지원)
   skill             내장 에이전트 스킬 출력, 설치, 점검 (~/.agents/skills/tool-agb)
   setup             에이전트 도구에 agb 연결: 플러그인과 스킬 설치 (setup claude)
@@ -256,7 +256,8 @@ const Usage = `사용법: agb <명령> [옵션]
   --table           표 출력. 기본: 터미널일 때
   --context <이름>  접속 대상 (AGB_CONTEXT, 설정 파일의 current_context 보다 우선)
   --url <주소>      서버 주소 (AGB_URL, 설정 파일보다 우선)
-  --actor <ID>      행위자 (AGB_ACTOR)
+  --actor <ID>      행위자 (AGB_ACTOR). 기본 owner
+  --user <ID>       귀속 사용자 (AGB_USER, 선택)
   --session-id <ID> 세션 ID (AGB_SESSION_ID). 기본 cli-YYYYMMDD
   --client-host <H> 기기 이름 (AGB_CLIENT_HOST). 기본 호스트 이름
   --config <경로>   설정 파일 경로
@@ -284,9 +285,10 @@ const Usage = `사용법: agb <명령> [옵션]
   doc sync, doc check, recall 도 두 옵션을 따르고, 옵션이 없으면 출력은 전과 같습니다.
 
 우선순위: 옵션 > 환경변수 > 설정 파일. 토큰은 옵션으로 받지 않습니다.
-토큰 선택: 설정 파일의 행위자별 토큰(agb login) > AGB_TOKEN > 설정 파일의 공용 토큰.
+행위자 기본값: --actor, AGB_ACTOR, 설정의 actor 가 모두 비어 있으면 owner 를 씁니다.
+토큰 선택: 설정 파일의 행위자별 토큰 > AGB_TOKEN > 설정 파일의 공용 토큰(token) > owner 토큰 > 저장된 첫 토큰.
 local 대상은 시드 토큰(local-auth.json) > 설정 파일의 공용 토큰 순으로 쓰고, AGB_TOKEN 은 마지막에 씁니다.
-공용 토큰은 사용자 행위자(owner)만 씁니다. 에이전트는 agb login --actor <ID> 로 받은 토큰을 씁니다.
+PC 에 저장된 토큰 1개로 모든 행위자(--actor)가 함께 인증할 수 있습니다.
 종료 코드: 0 성공, 1 API·네트워크 오류, 2 사용법 오류
 
 agb help <명령> 또는 agb <명령> --help 로 자세한 사용법을, agb help <주제> 로 주제별 명세를 봅니다.
@@ -499,7 +501,7 @@ func (a *App) printAPIError(g *globals, e *client.Error) {
 	case e.Status == http.StatusPreconditionFailed:
 		fmt.Fprintln(a.Stderr, "  다른 쪽에서 먼저 수정했습니다. 다시 조회한 뒤 재시도하세요.")
 	case e.Status == http.StatusUnauthorized:
-		fmt.Fprintf(a.Stderr, "  `agb login --actor %s`로 다시 로그인하세요.\n", orPlaceholder(a.requestActor(g)))
+		fmt.Fprintln(a.Stderr, "  토큰을 설정하거나 발급받으세요: `agb config set-token`, `agb auth token --save`, 또는 `agb login`")
 	case e.Status == http.StatusForbidden && hasReason(e.Details, "actor_mismatch"):
 		fmt.Fprintf(a.Stderr, "  이 행위자의 토큰이 없거나 다른 행위자의 토큰입니다. `agb login --actor %s`를 실행하세요.\n", orPlaceholder(a.requestActor(g)))
 	case e.Status == http.StatusUnprocessableEntity && hasReason(e.Details, model.ReasonActorNotRegistered):
@@ -572,14 +574,15 @@ func (a *App) settings(g *globals) (Config, Settings, error) {
 }
 
 // client resolves the settings and builds the HTTP client. needAuth
-// requires a token and an actor.
+// requires an actor; an empty token is still forwarded so auth-none servers
+// work without client token setup.
 func (a *App) client(g *globals, needAuth bool) (*client.Client, error) {
 	_, s, err := a.settings(g)
 	if err != nil {
 		return nil, err
 	}
 	if needAuth {
-		if err := s.requireAuth(); err != nil {
+		if err := s.requireActor(); err != nil {
 			return nil, err
 		}
 	}
@@ -589,7 +592,7 @@ func (a *App) client(g *globals, needAuth bool) (*client.Client, error) {
 // newClient builds the HTTP client for the settings.
 func (a *App) newClient(s Settings) *client.Client {
 	return &client.Client{
-		BaseURL: s.URL, Token: s.Token, Actor: s.Actor, SessionID: s.SessionID, ClientHost: s.ClientHost,
+		BaseURL: s.URL, Token: s.Token, Actor: s.Actor, User: s.User, SessionID: s.SessionID, ClientHost: s.ClientHost,
 		Model: s.Model, Version: a.Version, HTTP: a.HTTP,
 	}
 }
