@@ -439,7 +439,8 @@ export function ActorsPage() {
   const [pendingActorId, setPendingActorId] = useState<string | null>(null)
 
   const passkeySupported = isPasskeySupported()
-  const showUnregisteredBadge = Boolean(authSession && !authSession.local_mode && !authSession.has_passkey)
+  const isNoAuth = authSession?.auth_mode === 'none' || authSession?.local_mode === true
+  const showUnregisteredBadge = Boolean(authSession && !isNoAuth && !authSession.has_passkey)
 
   const toggleIncludeInactive = () => {
     const next = new URLSearchParams(params)

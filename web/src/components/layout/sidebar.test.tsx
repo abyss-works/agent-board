@@ -265,4 +265,45 @@ describe('Sidebar', () => {
     expect(html).toContain('로컬 자동 접속')
     expect(html).not.toContain('패스키 등록하기')
   })
+
+  it('auth_mode가 none이면 local_mode가 false여도 패스키 등록 유도와 로그아웃 버튼을 숨긴다', () => {
+    const noAuthHtml = renderSidebar({
+      authStatus: 'authenticated',
+      authSession: {
+        authenticated: true,
+        actor: 'owner',
+        session_id: null,
+        expires_at: null,
+        has_passkey: false,
+        passkey_count: 0,
+        local_mode: false,
+        auth_mode: 'none',
+        needs_setup: false,
+        passkey_available: false,
+      },
+    })
+
+    expect(noAuthHtml).not.toContain('패스키 등록하기')
+    expect(noAuthHtml).not.toContain('로그아웃')
+    expect(noAuthHtml).not.toContain('로컬 자동 접속')
+
+    const requiredHtml = renderSidebar({
+      authStatus: 'authenticated',
+      authSession: {
+        authenticated: true,
+        actor: 'owner',
+        session_id: 3,
+        expires_at: '2026-12-31T00:00:00Z',
+        has_passkey: false,
+        passkey_count: 0,
+        local_mode: false,
+        auth_mode: 'required',
+        needs_setup: false,
+        passkey_available: false,
+      },
+    })
+
+    expect(requiredHtml).toContain('패스키 등록하기')
+    expect(requiredHtml).toContain('로그아웃')
+  })
 })

@@ -702,6 +702,7 @@ export interface AuthSession {
   has_passkey: boolean
   passkey_count: number
   local_mode: boolean
+  auth_mode?: 'required' | 'none'
   needs_setup: boolean
   passkey_available: boolean
 }

@@ -11,9 +11,10 @@ import (
 )
 
 var (
-	userCodeRE   = regexp.MustCompile(`^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$`)
-	deviceCodeRE = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
-	secretRE     = regexp.MustCompile(`^agb_[A-Za-z0-9_-]{43}$`)
+	userCodeRE    = regexp.MustCompile(`^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$`)
+	deviceCodeRE  = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	secretRE      = regexp.MustCompile(`^agb_[A-Za-z0-9_-]{43}$`)
+	directTokenRE = regexp.MustCompile(`^agb_[A-Za-z0-9_-]{43,48}$`)
 )
 
 // loginHost builds a client host that is unique to the run and the test, so a
@@ -241,45 +242,71 @@ func TestExchangeOfAnUnknownDeviceCode(t *testing.T) {
 	wantError(t, exchange(t, g.DeviceCode), 400, "access_denied")
 }
 
-func TestActorTokenBinding(t *testing.T) {
+func TestActorTokenSharing(t *testing.T) {
 	claudeToken := actorTokens["claude"]
 	if claudeToken == "" {
 		t.Fatal("the harness holds no token for claude")
 	}
-	t.Run("an agent works with its own token", func(t *testing.T) {
-		a := decodeAs[actor](t, as("claude").do(t, "GET", "/v1/actors/me", nil), 200)
-		if a.ID != "claude" {
-			t.Errorf("me = %+v", a)
-		}
-	})
-	t.Run("a token does not speak for another actor", func(t *testing.T) {
-		for _, who := range []string{"codex", "gemini", "owner"} {
-			e := wantError(t, as(who).do(t, "GET", "/v1/actors/me", nil, withSecret(claudeToken)), 403, "forbidden")
-			if !e.hasReason("actor_mismatch") {
-				t.Errorf("%s: details = %+v", who, e.Error.Details)
+	t.Run("an issued token works across multiple X-Actor values", func(t *testing.T) {
+		fresh := "share" + strings.ToLower(runID)
+		for _, want := range []struct {
+			id   string
+			kind string
+		}{
+			{"claude", "agent"},
+			{"codex", "agent"},
+			{"gemini", "agent"},
+			{"owner", "user"},
+			{fresh, "agent"},
+		} {
+			a := decodeAs[actor](t, as(want.id).do(t, "GET", "/v1/actors/me", nil, withSecret(claudeToken)), 200)
+			if a.ID != want.id || a.Kind != want.kind || !a.Active {
+				t.Errorf("me as %s with issued token = %+v, want kind=%s active=true", want.id, a, want.kind)
 			}
 		}
 	})
-	t.Run("the shared token is for users only", func(t *testing.T) {
-		for _, who := range []string{"claude", "codex", "hermes"} {
-			e := wantError(t, as(who).do(t, "GET", "/v1/actors/me", nil, withSecret(token)), 403, "forbidden")
-			if !e.hasReason("actor_mismatch") {
-				t.Errorf("%s: details = %+v", who, e.Error.Details)
+	t.Run("single shared token separates issue and activity attribution by X-Actor", func(t *testing.T) {
+		p := createProject(t, "SH")
+		newAgent := "attr" + strings.ToLower(runID)
+		body := templateBody(t, "feature")
+		actors := []string{"claude", "codex", newAgent}
+		var firstKey string
+		for i, who := range actors {
+			created := decodeAs[issue](t, as(who).do(t, "POST", "/v1/issues", map[string]any{
+				"project": p.Key,
+				"title":   "공유 토큰 명의 분리 " + who,
+				"body":    body,
+			}, withSecret(token)), 201)
+			if created.CreatedBy != who {
+				t.Errorf("%s issue created_by = %q, want %q", who, created.CreatedBy, who)
+			}
+			if i == 0 {
+				firstKey = created.Key
 			}
 		}
-		expect(t, owner.do(t, "GET", "/v1/actors/me", nil), 200)
+		for _, who := range []string{"codex", newAgent} {
+			expect(t, as(who).do(t, "POST", "/v1/issues/"+firstKey+"/comments", map[string]any{
+				"summary": "명의 확인",
+				"body":    "행위자 " + who + " 댓글",
+			}, withSecret(token)), 201)
+		}
+		acts := decodeAs[list[activity]](t, owner.do(t, "GET", "/v1/issues/"+firstKey+"/activity", nil), 200)
+		seen := map[string]bool{}
+		for _, a := range acts.Items {
+			seen[a.Actor] = true
+		}
+		for _, who := range actors {
+			if !seen[who] {
+				t.Errorf("activity for %s missing actor %q: %+v", firstKey, who, acts.Items)
+			}
+		}
 	})
 	t.Run("the order of the checks", func(t *testing.T) {
-		// The actor check comes after the trace headers and before the path.
-		wantError(t, as("codex").do(t, "GET", "/v1/no-such-path", nil, withSecret(claudeToken)), 403, "forbidden")
 		h := as("codex").headers(false)
 		h.Set("Authorization", "Bearer "+claudeToken)
 		h.Del("X-Session-Id")
 		wantError(t, send(t, "GET", "/v1/actors/me", nil, h), 400, "bad_request")
-		e := wantError(t, as("nobody").do(t, "GET", "/v1/actors/me", nil, withSecret(claudeToken)), 422, "validation_failed")
-		if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
-			t.Errorf("unregistered actor details = %+v", e.Error.Details)
-		}
+		wantError(t, as("codex").do(t, "GET", "/v1/no-such-path", nil, withSecret(claudeToken)), 404, "not_found")
 		wantError(t, as("claude").do(t, "GET", "/v1/no-such-path", nil), 404, "not_found")
 	})
 	t.Run("an unknown token is unauthorized", func(t *testing.T) {
@@ -289,28 +316,98 @@ func TestActorTokenBinding(t *testing.T) {
 	})
 }
 
-func TestUserOnlyRoutes(t *testing.T) {
+func TestIssuedTokenManagementRoutes(t *testing.T) {
 	agent := as("claude")
-	g := startLogin(t, "gemini", loginHost("useronly"))
-	path := "/v1/device-authorizations/" + g.UserCode
-	mustBeUserOnly := func(name string, r response) {
-		t.Helper()
-		if e := wantError(t, r, 403, "forbidden"); !e.hasReason("user_only") {
-			t.Errorf("%s: details = %+v", name, e.Error.Details)
-		}
-	}
-	mustBeUserOnly("list tokens", agent.do(t, "GET", "/v1/tokens", nil))
-	mustBeUserOnly("revoke a token by id", agent.do(t, "DELETE", "/v1/tokens/1", nil))
-	mustBeUserOnly("read a device authorization", agent.do(t, "GET", path, nil))
-	mustBeUserOnly("approve a device authorization", agent.do(t, "PATCH", path, map[string]any{"status": "approved"}))
-	mustBeUserOnly("deny a device authorization", agent.do(t, "PATCH", path, map[string]any{"status": "denied"}))
-	// The refused approval changed nothing.
-	if d := decodeAs[deviceAuth](t, owner.do(t, "GET", path, nil), 200); d.Status != "pending" {
-		t.Errorf("an agent decided its own request: %+v", d)
+	claudeToken := actorTokens["claude"]
+	if claudeToken == "" {
+		t.Fatal("the harness holds no token for claude")
 	}
 
-	decodeAs[deviceAuth](t, decide(t, g.UserCode, "denied"), 200)
-	wantError(t, exchange(t, g.DeviceCode), 400, "access_denied")
+	t.Run("lists tokens without 403 user_only", func(t *testing.T) {
+		listed := decodeAs[tokenList](t, agent.do(t, "GET", "/v1/tokens", nil, withSecret(claudeToken)), 200)
+		if len(listed.Items) == 0 {
+			t.Errorf("expected at least one active token")
+		}
+	})
+	t.Run("creates and toggles actors without 403 user_only", func(t *testing.T) {
+		managed := "mgmt" + strings.ToLower(runID)
+		created := decodeAs[actor](t, agent.do(t, "POST", "/v1/actors", map[string]any{"id": managed, "kind": "agent"}, withSecret(claudeToken)), 201)
+		if created.ID != managed || created.Kind != "agent" || !created.Active {
+			t.Fatalf("created actor = %+v", created)
+		}
+		disabled := decodeAs[actor](t, agent.do(t, "PATCH", "/v1/actors/"+managed, map[string]any{"active": false}, withSecret(claudeToken)), 200)
+		if disabled.Active {
+			t.Fatalf("disabled actor = %+v", disabled)
+		}
+		enabled := decodeAs[actor](t, agent.do(t, "PATCH", "/v1/actors/"+managed, map[string]any{"active": true}, withSecret(claudeToken)), 200)
+		if !enabled.Active {
+			t.Fatalf("enabled actor = %+v", enabled)
+		}
+	})
+	t.Run("reads and decides device authorizations without 403 user_only", func(t *testing.T) {
+		g := startLogin(t, "gemini", loginHost("mgmtdev"))
+		path := "/v1/device-authorizations/" + g.UserCode
+		pending := decodeAs[deviceAuth](t, agent.do(t, "GET", path, nil, withSecret(claudeToken)), 200)
+		if pending.Status != "pending" || pending.UserCode != g.UserCode {
+			t.Fatalf("pending = %+v", pending)
+		}
+		denied := decodeAs[deviceAuth](t, agent.do(t, "PATCH", path, map[string]any{"status": "denied"}, withSecret(claudeToken)), 200)
+		if denied.Status != "denied" {
+			t.Fatalf("denied = %+v", denied)
+		}
+		wantError(t, exchange(t, g.DeviceCode), 400, "access_denied")
+	})
+	t.Run("revokes another token by id without 403 user_only", func(t *testing.T) {
+		disposable := login(t, "codex", loginHost("mgmtrev"))
+		revoked := decodeAs[tokenInfo](t, agent.do(t, "DELETE", "/v1/tokens/"+itoa(disposable.ID), nil, withSecret(claudeToken)), 200)
+		if revoked.ID != disposable.ID || revoked.RevokedAt == nil {
+			t.Fatalf("revoked = %+v", revoked)
+		}
+		wantError(t, as("codex").do(t, "GET", "/v1/actors/me", nil, withSecret(disposable.Token)), 401, "unauthorized")
+	})
+}
+
+func TestDirectTokenIssuance(t *testing.T) {
+	host := loginHost("direct")
+	t.Run("requires authentication", func(t *testing.T) {
+		wantError(t, anonymous(t, "POST", "/v1/auth/tokens", map[string]any{"actor": "claude", "client_host": host}), 401, "unauthorized")
+	})
+
+	issued := decodeAs[tokenInfo](t, owner.do(t, "POST", "/v1/auth/tokens", map[string]any{
+		"actor":       "claude",
+		"client_host": host,
+	}), 201)
+	if issued.ID < 1 || issued.Actor != "claude" || issued.ClientHost != host || issued.CreatedBy != "owner" || !directTokenRE.MatchString(issued.Token) {
+		t.Fatalf("direct issued token = %+v", issued)
+	}
+	wantTime(t, "created_at", issued.CreatedAt)
+
+	t.Run("issued token authenticates multiple actors and management endpoints", func(t *testing.T) {
+		autoActor := "dirbot" + strings.ToLower(runID)
+		for _, who := range []string{"claude", "codex", autoActor} {
+			me := decodeAs[actor](t, as(who).do(t, "GET", "/v1/actors/me", nil, withSecret(issued.Token)), 200)
+			if me.ID != who || me.Kind != "agent" || !me.Active {
+				t.Errorf("me as %s = %+v", who, me)
+			}
+		}
+		listed := decodeAs[tokenList](t, as("claude").do(t, "GET", "/v1/tokens", nil, withSecret(issued.Token)), 200)
+		if findToken(listed.Items, issued.ID) == nil {
+			t.Errorf("direct token %d missing from GET /v1/tokens", issued.ID)
+		}
+		extraActor := "dirreg" + strings.ToLower(runID)
+		created := decodeAs[actor](t, as("claude").do(t, "POST", "/v1/actors", map[string]any{"id": extraActor, "kind": "agent"}, withSecret(issued.Token)), 201)
+		if created.ID != extraActor || !created.Active {
+			t.Errorf("created actor via direct token = %+v", created)
+		}
+	})
+
+	t.Run("revoking direct token blocks subsequent calls", func(t *testing.T) {
+		revoked := decodeAs[tokenInfo](t, owner.do(t, "DELETE", "/v1/tokens/"+itoa(issued.ID), nil), 200)
+		if revoked.ID != issued.ID || revoked.RevokedAt == nil {
+			t.Fatalf("revoked = %+v", revoked)
+		}
+		wantError(t, as("claude").do(t, "GET", "/v1/actors/me", nil, withSecret(issued.Token)), 401, "unauthorized")
+	})
 }
 
 func TestRevocation(t *testing.T) {
@@ -472,11 +569,10 @@ func TestLoginRequestRules(t *testing.T) {
 			body   map[string]any
 			fields []string
 		}{
-			"a user":            {map[string]any{"actor": "owner", "client_host": host}, []string{"actor"}},
 			"bad actor format":  {map[string]any{"actor": "Bad_Actor", "client_host": host}, []string{"actor"}},
 			"actor with hyphen": {map[string]any{"actor": "bad-actor", "client_host": host}, []string{"actor"}},
 			"a bad host":        {map[string]any{"actor": "claude", "client_host": "my host"}, []string{"client_host"}},
-			"both are wrong":    {map[string]any{"actor": "owner", "client_host": ""}, []string{"actor", "client_host"}},
+			"both are wrong":    {map[string]any{"actor": "Bad_Actor", "client_host": ""}, []string{"actor", "client_host"}},
 			"nothing":           {map[string]any{}, []string{"actor", "client_host"}},
 		} {
 			e := wantError(t, post(c.body), 422, "validation_failed")
@@ -484,6 +580,16 @@ func TestLoginRequestRules(t *testing.T) {
 				t.Errorf("%s: fields = %v, want %v", name, got, c.fields)
 			}
 		}
+
+		// User actors are also allowed to use device authorization.
+		userHost := loginHost("userdev")
+		ug := decodeAs[deviceGrant](t, post(map[string]any{"actor": "owner", "client_host": userHost}), 201)
+		decodeAs[deviceAuth](t, decide(t, ug.UserCode, "approved"), 200)
+		utok := decodeAs[tokenInfo](t, exchange(t, ug.DeviceCode), 201)
+		if utok.Actor != "owner" || !secretRE.MatchString(utok.Token) {
+			t.Errorf("user device token = %+v", utok)
+		}
+		expect(t, owner.do(t, "DELETE", "/v1/tokens/"+itoa(utok.ID), nil), 200)
 
 		// Credentials and trace headers play no part, whatever they are.
 		h := http.Header{"Content-Type": {jsonType}, "Authorization": {"Bearer wrong"}, "X-Actor": {"NOPE"}, "X-Session-Id": {"a b"}}
@@ -556,40 +662,15 @@ func TestDynamicAgentRegistration(t *testing.T) {
 	newAgent := "bote2e" + strings.ToLower(runID)
 	host := loginHost("registry")
 
-	t.Run("unregistered agent cannot start device authorization", func(t *testing.T) {
-		r := anonymous(t, "POST", "/v1/device-authorizations", map[string]any{"actor": newAgent, "client_host": host})
-		e := wantError(t, r, 422, "validation_failed")
-		if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
-			t.Errorf("unregistered device auth details = %+v", e.Error.Details)
-		}
-	})
-
-	var tok tokenInfo
-	t.Run("owner registers agent and completes device login", func(t *testing.T) {
-		createdActor := decodeAs[actor](t, owner.do(t, "POST", "/v1/actors", map[string]any{"id": newAgent, "kind": "agent"}), 201)
-		if createdActor.ID != newAgent || createdActor.Kind != "agent" || !createdActor.Active {
-			t.Fatalf("created actor = %+v", createdActor)
-		}
-
-		g := startLogin(t, newAgent, host)
-		pending := decodeAs[deviceAuth](t, owner.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, nil), 200)
-		if pending.NewActor || pending.Actor != newAgent || pending.Status != "pending" {
-			t.Fatalf("pending = %+v, want status=pending, new_actor=false", pending)
-		}
-
-		approved := decodeAs[deviceAuth](t, decide(t, g.UserCode, "approved"), 200)
-		if approved.NewActor || approved.Status != "approved" {
-			t.Fatalf("approved = %+v, want status=approved, new_actor=false", approved)
-		}
-
-		tok = decodeAs[tokenInfo](t, exchange(t, g.DeviceCode), 201)
-		if tok.Actor != newAgent {
-			t.Fatalf("token actor = %q, want %q", tok.Actor, newAgent)
+	t.Run("unregistered agent auto-registers on first API call", func(t *testing.T) {
+		me := decodeAs[actor](t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(token)), 200)
+		if me.ID != newAgent || me.Kind != "agent" || !me.Active {
+			t.Fatalf("auto-registered me = %+v, want id=%s kind=agent active=true", me, newAgent)
 		}
 
 		actorsResp := decodeAs[struct {
 			Items []actor `json:"items"`
-		}](t, as(newAgent).do(t, "GET", "/v1/actors", nil, withSecret(tok.Token)), 200)
+		}](t, owner.do(t, "GET", "/v1/actors", nil), 200)
 		found := false
 		for _, a := range actorsResp.Items {
 			if a.ID == newAgent && a.Kind == "agent" && a.Active {
@@ -600,16 +681,30 @@ func TestDynamicAgentRegistration(t *testing.T) {
 		if !found {
 			t.Fatalf("%s missing from GET /v1/actors: %+v", newAgent, actorsResp.Items)
 		}
+	})
 
-		me := decodeAs[actor](t, as(newAgent).do(t, "GET", "/v1/actors/me", nil, withSecret(tok.Token)), 200)
-		if me.ID != newAgent || me.Kind != "agent" || !me.Active {
-			t.Fatalf("me = %+v", me)
+	var tok tokenInfo
+	t.Run("auto-registered agent completes device login and creates an issue", func(t *testing.T) {
+		g := startLogin(t, newAgent, host)
+		pending := decodeAs[deviceAuth](t, owner.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, nil), 200)
+		if pending.Actor != newAgent || pending.Status != "pending" {
+			t.Fatalf("pending = %+v, want actor=%s status=pending", pending, newAgent)
+		}
+
+		approved := decodeAs[deviceAuth](t, decide(t, g.UserCode, "approved"), 200)
+		if approved.Status != "approved" {
+			t.Fatalf("approved = %+v, want status=approved", approved)
+		}
+
+		tok = decodeAs[tokenInfo](t, exchange(t, g.DeviceCode), 201)
+		if tok.Actor != newAgent {
+			t.Fatalf("token actor = %q, want %q", tok.Actor, newAgent)
 		}
 
 		p := decodeAs[project](t, owner.do(t, "POST", "/v1/projects", map[string]any{"key": projectKey("DR"), "name": "액터 등록 E2E"}), 201)
 		created := decodeAs[issue](t, as(newAgent).do(t, "POST", "/v1/issues", map[string]any{
 			"project": p.Key,
-			"title":   "등록 에이전트 이슈",
+			"title":   "자동 등록 에이전트 이슈",
 			"body":    templateBody(t, "feature"),
 		}, withSecret(tok.Token)), 201)
 		if created.CreatedBy != newAgent {

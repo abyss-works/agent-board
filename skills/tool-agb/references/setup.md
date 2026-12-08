@@ -65,7 +65,7 @@ Claude Code를 쓰는 기기에서는 `agb skill install` 대신 `agb setup clau
 agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실행
 ```
 
-- 설치를 실행하는 행위자가 있어야 한다(`--actor`, `AGB_ACTOR`, 설정 파일의 `actor` 순서). 훅은 이 명령을 실행한 셸의 환경변수 없이 실행되므로, 그 행위자가 쓸 토큰과 서버 주소가 설정 파일에 있어야 한다. `AGB_TOKEN`, `AGB_URL`, `--url`로만 준 값은 세지 않는다. 행위자, 토큰, 주소 중 하나가 없으면 아무 단계도 실행하지 않고 종료 코드 2로 끝난다. 토큰이 없으면 `agb login --actor <ID>`를, 주소가 없으면 `agb config set url <주소>`를 먼저 한다. 훅은 기본 설정 파일만 읽으므로 `--config`를 주면 아무 단계도 실행하지 않고 종료 코드 2로 끝난다.
+- 설치를 실행하는 행위자가 있어야 한다(`--actor`, `AGB_ACTOR`, 설정 파일의 `actor` 순서). 훅은 이 명령을 실행한 셸의 환경변수 없이 실행되므로, 서버 주소와(인증 필요 서버이면) 접속 토큰이 설정 파일에 있어야 한다. `AGB_TOKEN`, `AGB_URL`, `--url`로만 준 값은 세지 않는다. 행위자나 주소, (인증 필요 시) 토큰이 없으면 아무 단계도 실행하지 않고 종료 코드 2로 끝난다. 주소가 없으면 `agb config set url <주소>`를, 원격 인증 서버에서 토큰이 없으면 `agb config set-token`, `agb auth token`, `agb login --actor <ID>` 중 하나를 먼저 한다. 훅은 기본 설정 파일만 읽으므로 `--config`를 주면 아무 단계도 실행하지 않고 종료 코드 2로 끝난다.
 - 하는 일: `claude plugin marketplace add abyss-works/agent-board#main`, `claude plugin install agb@agent-board`, 스킬 설치, 훅 행위자 저장, 훅 점검을 차례로 한다. 스킬은 `~/.agents/skills/tool-agb/`에 쓰고, `~/.claude/skills`가 다른 폴더이면 거기에도 쓴다. `~/.claude/skills/tool-agb`가 링크이면 그대로 둔다.
 - 훅 행위자: 설정 파일의 `hook_actors`에 `claude`의 값으로 이 실행의 행위자를 쓴다. 훅만 이 값을 쓰고, 다른 명령의 행위자는 바뀌지 않는다. 다시 실행하면 그 실행의 행위자로 바꾼다.
 - Expected: 단계마다 `claude`의 출력과 `설치했습니다:` 또는 `변경 없음:` 줄, `훅 행위자 저장: claude → <ID>` 줄, `훅 점검:` 줄이 나오고 종료 코드 0이다. 다시 실행해도 된다.
@@ -78,7 +78,7 @@ agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실�
 - 플러그인은 세션을 시작할 때 `agb hook session-start --tool claude`를 불러, 작업 폴더의 저장소 `.agb.json` 프로젝트가 확인하지 않은 메시지를 알린다. 새 세션부터 동작한다.
   - 훅의 행위자는 `--actor`, `AGB_ACTOR`, 설정 파일 `hook_actors`의 `claude` 값(도구 이름 영문 대소문자 무시), 설정 파일의 `actor` 순서로 정한다. 훅의 세션 ID는 Claude Code가 훅에 준 `session_id`다.
   - `.agb.json`이 있는 저장소에서 서버 주소는 있으나 행위자가 비어 있으면(`hook_actors`가 비어 있는 경우 등), 미확인 메시지를 확인하지 못했다는 안내 1줄(`agb setup <도구> --actor <ID>` 안내 포함)을 출력한다.
-  - 아무것도 출력하지 않으면 미확인 메시지가 없거나, `.agb.json`, 서버 주소, 토큰, 서버 접속 중 하나가 없는 것이다. 세션의 작업 폴더에서 `agb setup claude --actor <ID>`를 다시 실행해 `훅 점검:` 줄을 보고, `agb config show`의 `hook_actors`와 `actor_tokens`를 확인한다. 플러그인이 옛 판이면 아래 순서로 갱신한다.
+  - 아무것도 출력하지 않으면 미확인 메시지가 없거나, `.agb.json`, 서버 주소, (인증 필요 서버의) 토큰, 서버 접속 중 하나가 없는 것이다. 세션의 작업 폴더에서 `agb setup claude --actor <ID>`를 다시 실행해 `훅 점검:` 줄을 보고, `agb config show`의 `hook_actors`와 토큰 설정을 확인한다. 플러그인이 옛 판이면 아래 순서로 갱신한다.
 - 플러그인은 Bash 도구를 호출하기 전에 `agb hook pre-commit --tool claude`를 불러, 호출이 `git commit`이면 그 저장소(최상위에 `.agb.json`이 있는 저장소)의 기록 문서를 `agb doc check`와 같은 검사로 확인하고 문제가 있으면 커밋을 사유와 함께 막는다.
   - 검사하는 파일은 `agb doc check`에 파일을 주지 않았을 때와 같다. 새 파일이거나 `HEAD`에서 바뀐 기록 문서이고, 스테이징하지 않은 파일도 포함한다.
   - 커밋이 막히면 사유에 적힌 파일의 문제를 고친 뒤 다시 커밋한다. 사유는 4,000자까지이고 넘는 문제는 남은 건수로 적힌다. 전체는 그 저장소에서 `agb doc check`로 본다. 검사를 피하려고 커밋 명령의 형태를 바꾸지 않는다.
@@ -107,18 +107,21 @@ agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실�
    ```
    - 접속 대상이 여럿이면 이름 붙인 대상을 만들고 고른다. `agb config set-context <이름> --url <주소> --use`, `agb config use-context <이름>`, `agb config list-contexts`, `agb config current-context`, `agb config delete-context <이름>`을 쓴다.
    - `--context <이름>`과 `AGB_CONTEXT`로 실행마다 대상을 고를 수 있다. `local`은 내장 대상이라 `contexts`에 없어도 바로 쓸 수 있다.
-2. 토큰을 받는다. 토큰은 행위자마다 다르다.
-   - 에이전트: `SKILL.md`의 "로그인이 필요할 때"를 따라 `agb --actor <자기 ID> login`으로 받는다. 사용자가 웹에서 승인한다.
-   - 사용자(`owner`): 공용 토큰은 사용자 행위자 전용이다. 사용자가 터미널에서 `agb config set-token`을 실행하고 토큰을 붙여 넣는다. 입력은 화면에 보이지 않는다. 에이전트는 공용 토큰을 넣거나 쓰지 않는다.
+2. 토큰을 준비한다(`AGB_AUTH_MODE=none`인 로컬 서버에서는 생략한다).
+   - 원격 인증 서버(`AGB_AUTH_MODE=required`)에서는 단일 토큰을 여러 에이전트가 공유해 쓸 수 있다. 에이전트마다 개별 로그인하거나 행위자를 사전 등록할 필요가 없다.
+   - 방법 중 하나를 고른다:
+     - 기존 인증된 세션에서 `agb auth token`으로 토큰을 직접 발급받아 `agb config set-token`으로 저장한다(입력은 화면에 보이지 않는다).
+     - 또는 공용 토큰(`AGB_TOKEN`)을 `agb config set-token`으로 저장한다.
+     - 또는 `SKILL.md`의 "로그인이 필요할 때"를 따라 `agb --actor <ID> login`으로 웹 `/device` 기기 승인을 받는다.
 3. 행위자와 세션 ID는 설정 파일에 두지 않는다.
-   - 에이전트마다 값이 다르므로 명령마다 옵션이나 환경변수(`AGB_ACTOR`, `AGB_SESSION_ID`)로 준다.
+   - 에이전트마다 값이 다르므로 명령마다 옵션이나 환경변수(`AGB_ACTOR`, `AGB_SESSION_ID`)로 준다. 유효한 미등록 행위자 ID는 첫 요청 시 `agent`로 자동 등록된다.
    - 설정 파일이나 셸 프로필에 `owner`를 두지 않는다. 에이전트가 `--actor`를 빠뜨리면 사용자 이름으로 기록되기 때문이다. 사람이 터미널에서 쓸 때는 `--actor owner`를 붙인다.
 
 ### 로컬 서버
 
-`agb serve --local`은 이 기기만 쓰는 로컬 서버를 띄운다. 127.0.0.1 외 주소로는 받지 않고 `AGB_TOKEN`, `AGB_ACTORS`를 묻지 않는다. 기본 데이터 폴더는 OS 사용자 데이터 폴더이고 `--data-dir`이나 `AGB_LOCAL_DATA_DIR`로 바꿀 수 있다. 처음 실행하면 `<data-dir>/local-auth.json`에 랜덤 공용 토큰과 에이전트별 토큰을 만든다.
+`agb serve --local`은 이 기기만 쓰는 로컬 서버를 띄운다. `127.0.0.1` 외 주소로는 받지 않고 `AGB_TOKEN`, `AGB_ACTORS`를 묻지 않으며, `AGB_AUTH_MODE=none`으로 동작해 토큰·로그인 없이 바로 접속할 수 있다. 기본 데이터 폴더는 OS 사용자 데이터 폴더이고 `--data-dir`이나 `AGB_LOCAL_DATA_DIR`로 바꿀 수 있다.
 
-CLI가 `--context local`이나 `AGB_CONTEXT=local`이나 `current_context=local`을 쓰면 설정 파일에 토큰이 없어도 그 시드 파일을 읽어 바로 접속한다. 행위자를 주지 않으면 `owner`로 본다. `agb --actor claude` 등으로 에이전트 행위자를 주면 로그인 없이 그 행위자 토큰을 쓴다. `local` 대상의 토큰 순서는 행위자별 토큰 > 시드 토큰 > 설정 파일의 공용 토큰 > `AGB_TOKEN`이다. 그 밖의 대상은 행위자별 토큰 > `AGB_TOKEN` > 설정 파일의 공용 토큰이다.
+CLI가 `--context local`이나 `AGB_CONTEXT=local`이나 `current_context=local`을 쓰면 별도 로그인 없이 `127.0.0.1:8420`에 바로 접속한다. `--actor claude` 등으로 행위자 명의만 파라미터로 지정하면 각 행위자로 분리 기록된다. Docker Compose(`compose.yaml`)도 기본값이 루프백 `AGB_AUTH_MODE=none`이므로 같은 방식으로 즉시 사용할 수 있다.
 
 ## 4. 접속 확인
 
@@ -133,7 +136,7 @@ agb --actor <자기 ID> project overview <KEY>
 ```
 
 - Expected
-  - `config show`: `url`이 운영 주소이고 `actor_tokens`에 자기 ID가 있다.
+  - `config show`: `url`이 서버 주소이고(인증 필요 서버이면) 토큰이 설정되어 있다.
   - `health`: `"status":"ok"`
   - `whoami`: `id`가 자기 행위자다.
   - `project list`, `project overview`: 종료 코드 0이고, 목록에 작업할 프로젝트의 키(`.agb.json`의 `project` 또는 사용자가 알려 준 키)가 있다.
@@ -148,8 +151,8 @@ agb --actor <자기 ID> project overview <KEY>
 |---|---|
 | `go install`이 모듈을 찾지 못한다 | `REF`가 맞는지, 네트워크가 GitHub에 닿는지 확인한다. 다른 경로로 우회 설치하지 않고 사용자에게 알린다. |
 | `agb health`가 실패하거나 502 | 서버를 직접 띄우거나 다시 시작하지 않는다. 등록할 항목을 최종 보고에 모으고 사용자에게 알린다. |
-| 422 `validation_failed` (`details[].reason`: `actor_not_registered`) | 행위자 ID가 서버에 사전 등록되어 있지 않다. 다른 행위자로 바꾸지 않고 사용자에게 `agb actor create <ID> --kind agent` 등록을 알린다. |
-| 403 `forbidden` (`details[].reason`: `actor_inactive`) | 비활성화된 행위자다. 사용자에게 `agb actor enable <ID>` 활성화를 알린다. |
+| 401 `unauthorized` | 인증 필요 서버(`AGB_AUTH_MODE=required`)에 유효한 토큰이 없다. `agb auth token`·`agb config set-token` 또는 `agb login`으로 토큰을 설정한다. |
+| 403 `forbidden` (`details[].reason`: `actor_inactive`) | 명시적으로 비활성화된 행위자다. 사용자에게 `agb actor enable <ID>` 활성화를 알린다. |
 | 400 `If-Match` 관련 오류 | 설치된 CLI가 서버보다 오래되었을 수 있다. `agb skill check`로 확인하고 1절로 다시 설치한다. |
 | `agb: 모르는 명령 ...` | 설치된 CLI가 스킬이나 문서보다 오래되었거나, 스킬이 CLI보다 앞선 판일 수 있다. `agb skill check`를 실행하고 출력된 `갱신:`이나 `맞추기:` 줄을 따른다. |
 
