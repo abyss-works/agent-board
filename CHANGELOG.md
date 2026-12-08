@@ -13,6 +13,7 @@
 
 ### 배포
 
+- GHCR 배포 이미지(`git-<커밋 7자>`, `git-<커밋 7자>-pg`, `main`)를 네이티브 `amd64`와 `arm64` 러너에서 병렬 빌드해 `linux/amd64`와 `linux/arm64` 멀티아키텍처 매니페스트로 동시 발행하고, `Dockerfile`의 빌드 스테이지에 `BUILDPLATFORM`과 `TARGETOS`/`TARGETARCH` 교차 빌드를 적용한다.
 - `.github/workflows/deploy.yml`의 `deploy` 잡 러너 라벨을 `[self-hosted, agb-deploy]`로 변경한다.
 - `deploy/README.md`의 호스트 Compose 배포 조건과 이미지 태그 안내를 정리한다.
 - 루트 `compose.yaml`이 별도 환경 파일이나 `AGB_TOKEN` 생성 없이 기본 설정으로 기동하도록 바꾼다.

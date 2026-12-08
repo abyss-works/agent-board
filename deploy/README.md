@@ -10,7 +10,9 @@
 | `git-<커밋 7자>-pg` | PostgreSQL용 이미지. PostgreSQL 17의 `pg_dump`와 `pg_restore`를 포함한다. |
 | `main` | `main`의 최신 SQLite용 이미지 |
 
-`main` 푸시와 `main`에서의 수동 실행은 테스트를 거쳐 `linux/amd64` 이미지를 GHCR에 올린다. 이후 셀프 호스티드 러너가 호스트의 배포 스크립트를 실행한다.
+`main` 푸시와 `main`에서의 수동 실행은 테스트를 거쳐 `linux/amd64`와 `linux/arm64` 멀티아키텍처 이미지를 GHCR에 올린다. 이후 셀프 호스티드 러너가 호스트의 배포 스크립트를 실행한다.
+
+매니페스트 구성에 쓰이는 아키텍처별 단일 이미지 태그(`git-<커밋 7자>-amd64`, `git-<커밋 7자>-arm64`, `git-<커밋 7자>-pg-amd64`, `git-<커밋 7자>-pg-arm64`)도 함께 발행한다. 일반 배포는 위 표의 멀티아키텍처 공통 태그(`git-<커밋 7자>`, `git-<커밋 7자>-pg`, `main`)를 그대로 사용한다.
 
 워크플로를 적용하기 전에 GitHub Actions의 `production` 환경에 시크릿 `AGB_DEPLOY_SCRIPT`를 설정한다. 값은 러너가 실행할 수 있는 스크립트의 절대 경로다. 이 값이 없거나 파일을 실행할 수 없으면 배포 잡이 중단된다.
 
