@@ -446,7 +446,7 @@ pnpm dev         # 개발 서버
 `main`에 푸시하거나 `main`에서 [배포 워크플로](.github/workflows/deploy.yml)를 수동 실행하면 다음 순서로 진행합니다.
 
 1. Go 포맷 검사, `go vet`, `go test`를 실행합니다. 웹은 typecheck, lint, test, build를 실행합니다.
-2. `linux/amd64` 이미지를 GHCR에 발행합니다. SQLite용은 `git-<커밋 7자>`와 `main`, PostgreSQL용은 `git-<커밋 7자>-pg` 태그를 씁니다.
+2. `linux/amd64`와 `linux/arm64` 멀티아키텍처 이미지를 GHCR에 발행합니다. SQLite용은 `git-<커밋 7자>`와 `main`, PostgreSQL용은 `git-<커밋 7자>-pg` 태그를 씁니다.
 3. 셀프 호스티드 러너가 설정된 배포 스크립트에 커밋 태그를 전달합니다. 호스트 배포가 활성화되어 있으면 스크립트가 Compose 구성을 적용하고 `/v1/health`의 `version`을 확인합니다.
 
 Compose 설정, PostgreSQL 전환, 백업 복원은 [운영 배포 안내](deploy/README.md)를 따릅니다. Kubernetes와 Argo CD 매니페스트는 `k8s/`에 있습니다.
