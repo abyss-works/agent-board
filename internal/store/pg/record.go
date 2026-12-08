@@ -120,9 +120,11 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 			var exRecordedAt *time.Time
 			var exCreatedAt, exUpdatedAt time.Time
 			var exContent string
+			var exCreatedSessID, exUpdatedSessID *int64
 			err = tx.QueryRow(ctx,
 				`SELECT id, name, kind, recorded_at, title, tags, archived, imported, source_path,
-				        sha256, size_bytes, content, created_at, created_by, updated_at, updated_by
+				        sha256, size_bytes, content, created_at, created_by, updated_at, updated_by,
+				        created_session_id, updated_session_id
 				 FROM record_document
 				 WHERE project_id = $1 AND name = $2
 				 FOR UPDATE`,
@@ -132,6 +134,7 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 				&exTagsRaw, &existing.Archived, &existing.Imported, &existing.SourcePath,
 				&existing.SHA256, &existing.SizeBytes, &exContent,
 				&exCreatedAt, &existing.CreatedBy, &exUpdatedAt, &existing.UpdatedBy,
+				&exCreatedSessID, &exUpdatedSessID,
 			)
 			if err == nil {
 				if existing.SHA256 != hash {
@@ -143,6 +146,12 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 				existing.Content = &exContent
 				existing.CreatedAt = model.NewTime(exCreatedAt)
 				existing.UpdatedAt = model.NewTime(exUpdatedAt)
+				summaries, err := LoadSessionSummaries(ctx, tx, appendSessionID(appendSessionID(nil, exCreatedSessID), exUpdatedSessID), s.now())
+				if err != nil {
+					return err
+				}
+				existing.CreatedSession = CloneSessionSummary(summaries, exCreatedSessID)
+				existing.UpdatedSession = CloneSessionSummary(summaries, exUpdatedSessID)
 
 				var latestJobID int64
 				var latestStatus string
@@ -171,19 +180,24 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 			}
 
 			now := s.now()
+			sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+			if err != nil {
+				return err
+			}
 			var id int64
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO record_document (
 					project_id, name, kind, recorded_at, title, tags, archived, imported,
-					source_path, sha256, size_bytes, content, created_at, created_by, updated_at, updated_by
-				) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $13, $14)
+					source_path, sha256, size_bytes, content, created_at, created_by, updated_at, updated_by,
+					created_session_id, updated_session_id
+				) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $13, $14, $15, $15)
 				RETURNING id`,
 				proj.ID, name, kind, recordedAt, in.Title, tagsJSON, in.Archived, in.Imported,
-				in.SourcePath, hash, sizeBytes, in.Content, now, tr.Actor,
+				in.SourcePath, hash, sizeBytes, in.Content, now, tr.Actor, sessionPK,
 			).Scan(&id); err != nil {
 				return err
 			}
-			actID, err := insertDocumentActivityTx(ctx, tx, "record", id, tr, now, map[string]model.Change{
+			actID, err := insertDocumentActivityTx(ctx, tx, "record", id, tr, sessionPK, userID, now, map[string]model.Change{
 				"name":   makeChange(nil, name),
 				"sha256": makeChange(nil, hash),
 			})
@@ -200,26 +214,33 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 			if err != nil {
 				return err
 			}
+			sessID := sessionPK
+			summaries, err := LoadSessionSummaries(ctx, tx, []int64{sessID}, now)
+			if err != nil {
+				return err
+			}
 			contentCopy := in.Content
 			res = RecordWriteResult{
 				Record: model.RecordDocument{
-					ID:         id,
-					Project:    proj.Key,
-					Name:       name,
-					Kind:       kind,
-					RecordedAt: in.RecordedAt,
-					Title:      in.Title,
-					Tags:       tags,
-					Archived:   in.Archived,
-					Imported:   in.Imported,
-					SourcePath: in.SourcePath,
-					SHA256:     hash,
-					SizeBytes:  sizeBytes,
-					Content:    &contentCopy,
-					CreatedAt:  model.NewTime(now),
-					CreatedBy:  tr.Actor,
-					UpdatedAt:  model.NewTime(now),
-					UpdatedBy:  tr.Actor,
+					ID:             id,
+					Project:        proj.Key,
+					Name:           name,
+					Kind:           kind,
+					RecordedAt:     in.RecordedAt,
+					Title:          in.Title,
+					Tags:           tags,
+					Archived:       in.Archived,
+					Imported:       in.Imported,
+					SourcePath:     in.SourcePath,
+					SHA256:         hash,
+					SizeBytes:      sizeBytes,
+					Content:        &contentCopy,
+					CreatedAt:      model.NewTime(now),
+					CreatedBy:      tr.Actor,
+					UpdatedAt:      model.NewTime(now),
+					UpdatedBy:      tr.Actor,
+					CreatedSession: CloneSessionSummary(summaries, &sessID),
+					UpdatedSession: CloneSessionSummary(summaries, &sessID),
 				},
 				Created:              true,
 				IngestJobID:          jobID,
@@ -243,10 +264,12 @@ func (s *Store) GetRecord(ctx context.Context, projectKey, name string) (model.R
 	var recordedAt *time.Time
 	var createdAt, updatedAt time.Time
 	var content string
+	var createdSessID, updatedSessID *int64
 	err := s.pool.QueryRow(ctx,
 		`SELECT r.id, p.key, r.name, r.kind, r.recorded_at, r.title, r.tags,
 		        r.archived, r.imported, r.source_path, r.sha256, r.size_bytes, r.content,
-		        r.created_at, r.created_by, r.updated_at, r.updated_by
+		        r.created_at, r.created_by, r.updated_at, r.updated_by,
+		        r.created_session_id, r.updated_session_id
 		 FROM record_document r
 		 JOIN project p ON p.id = r.project_id
 		 WHERE p.key = $1 AND r.name = $2`,
@@ -255,6 +278,7 @@ func (s *Store) GetRecord(ctx context.Context, projectKey, name string) (model.R
 		&d.ID, &d.Project, &d.Name, &d.Kind, &recordedAt, &d.Title, &tagsRaw,
 		&d.Archived, &d.Imported, &d.SourcePath, &d.SHA256, &d.SizeBytes, &content,
 		&createdAt, &d.CreatedBy, &updatedAt, &d.UpdatedBy,
+		&createdSessID, &updatedSessID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.RecordDocument{}, ErrNotFound
@@ -267,6 +291,12 @@ func (s *Store) GetRecord(ctx context.Context, projectKey, name string) (model.R
 	d.Content = &content
 	d.CreatedAt = model.NewTime(createdAt)
 	d.UpdatedAt = model.NewTime(updatedAt)
+	summaries, err := LoadSessionSummaries(ctx, s.pool, appendSessionID(appendSessionID(nil, createdSessID), updatedSessID), s.now())
+	if err != nil {
+		return model.RecordDocument{}, err
+	}
+	d.CreatedSession = CloneSessionSummary(summaries, createdSessID)
+	d.UpdatedSession = CloneSessionSummary(summaries, updatedSessID)
 	return d, nil
 }
 
@@ -285,6 +315,23 @@ func (s *Store) ListRecords(ctx context.Context, projectKey string, filter Recor
 		args = append(args, filter.Kinds)
 		cond += fmt.Sprintf(` AND r.kind = ANY($%d)`, len(args))
 	}
+	if sessID := strings.TrimSpace(filter.SessionID); sessID != "" {
+		args = append(args, sessID)
+		sessArg := fmt.Sprintf("$%d", len(args))
+		if sessActor := strings.TrimSpace(filter.SessionActor); sessActor != "" {
+			args = append(args, sessActor)
+			actorArg := fmt.Sprintf("$%d", len(args))
+			cond += fmt.Sprintf(` AND (
+				EXISTS (SELECT 1 FROM session fs WHERE fs.id IN (r.created_session_id, r.updated_session_id) AND fs.actor_id = %s AND fs.session_id = %s)
+				OR EXISTS (SELECT 1 FROM document_activity da WHERE da.target_type = 'record' AND da.target_id = r.id AND da.actor_id = %s AND da.session_id = %s)
+			)`, actorArg, sessArg, actorArg, sessArg)
+		} else {
+			cond += fmt.Sprintf(` AND (
+				EXISTS (SELECT 1 FROM session fs WHERE fs.id IN (r.created_session_id, r.updated_session_id) AND fs.session_id = %s)
+				OR EXISTS (SELECT 1 FROM document_activity da WHERE da.target_type = 'record' AND da.target_id = r.id AND da.session_id = %s)
+			)`, sessArg, sessArg)
+		}
+	}
 	fromClause := ` FROM record_document r JOIN project p ON p.id = r.project_id`
 	var total int
 	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*)`+fromClause+cond, args...).Scan(&total); err != nil {
@@ -292,7 +339,8 @@ func (s *Store) ListRecords(ctx context.Context, projectKey string, filter Recor
 	}
 	q := `SELECT r.id, p.key, r.name, r.kind, r.recorded_at, r.title, r.tags,
 	             r.archived, r.imported, r.source_path, r.sha256, r.size_bytes,
-	             r.created_at, r.created_by, r.updated_at, r.updated_by` +
+	             r.created_at, r.created_by, r.updated_at, r.updated_by,
+	             r.created_session_id, r.updated_session_id` +
 		fromClause + cond + ` ORDER BY r.created_at DESC, r.id DESC`
 	if filter.Limit > 0 {
 		args = append(args, filter.Limit)
@@ -306,27 +354,51 @@ func (s *Store) ListRecords(ctx context.Context, projectKey string, filter Recor
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	items := []model.RecordSummary{}
+	type recordRow struct {
+		summary          model.RecordSummary
+		createdSessionID *int64
+		updatedSessionID *int64
+	}
+	var scanned []recordRow
+	var sessIDs []int64
 	for rows.Next() {
-		var d model.RecordSummary
+		var rr recordRow
 		var tagsRaw []byte
 		var recordedAt *time.Time
 		var createdAt, updatedAt time.Time
 		if err := rows.Scan(
-			&d.ID, &d.Project, &d.Name, &d.Kind, &recordedAt, &d.Title, &tagsRaw,
-			&d.Archived, &d.Imported, &d.SourcePath, &d.SHA256, &d.SizeBytes,
-			&createdAt, &d.CreatedBy, &updatedAt, &d.UpdatedBy,
+			&rr.summary.ID, &rr.summary.Project, &rr.summary.Name, &rr.summary.Kind, &recordedAt, &rr.summary.Title, &tagsRaw,
+			&rr.summary.Archived, &rr.summary.Imported, &rr.summary.SourcePath, &rr.summary.SHA256, &rr.summary.SizeBytes,
+			&createdAt, &rr.summary.CreatedBy, &updatedAt, &rr.summary.UpdatedBy,
+			&rr.createdSessionID, &rr.updatedSessionID,
 		); err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		d.RecordedAt = toModelTimePtr(recordedAt)
-		d.Tags = unmarshalStringArray(tagsRaw)
-		d.CreatedAt = model.NewTime(createdAt)
-		d.UpdatedAt = model.NewTime(updatedAt)
-		items = append(items, d)
+		rr.summary.RecordedAt = toModelTimePtr(recordedAt)
+		rr.summary.Tags = unmarshalStringArray(tagsRaw)
+		rr.summary.CreatedAt = model.NewTime(createdAt)
+		rr.summary.UpdatedAt = model.NewTime(updatedAt)
+		sessIDs = appendSessionID(sessIDs, rr.createdSessionID)
+		sessIDs = appendSessionID(sessIDs, rr.updatedSessionID)
+		scanned = append(scanned, rr)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	summaries, err := LoadSessionSummaries(ctx, s.pool, sessIDs, s.now())
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]model.RecordSummary, len(scanned))
+	for i := range scanned {
+		it := scanned[i].summary
+		it.CreatedSession = CloneSessionSummary(summaries, scanned[i].createdSessionID)
+		it.UpdatedSession = CloneSessionSummary(summaries, scanned[i].updatedSessionID)
+		items[i] = it
+	}
+	return items, total, nil
 }
 
 // SetRecordArchived toggles the archive flag of an immutable record document.
@@ -355,9 +427,13 @@ func (s *Store) SetRecordArchived(ctx context.Context, tr Trace, projectKey, nam
 			return nil
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE record_document SET archived = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			archived, now, tr.Actor, recID,
+			`UPDATE record_document SET archived = $1, updated_at = $2, updated_by = $3, updated_session_id = $4 WHERE id = $5`,
+			archived, now, tr.Actor, sessionPK, recID,
 		); err != nil {
 			return err
 		}
@@ -367,7 +443,7 @@ func (s *Store) SetRecordArchived(ctx context.Context, tr Trace, projectKey, nam
 		); err != nil {
 			return err
 		}
-		actID, err := insertDocumentActivityTx(ctx, tx, "record", recID, tr, now, map[string]model.Change{
+		actID, err := insertDocumentActivityTx(ctx, tx, "record", recID, tr, sessionPK, userID, now, map[string]model.Change{
 			"archived": makeChange(curArchived, archived),
 		})
 		if err != nil {

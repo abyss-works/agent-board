@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // App holds everything a command needs from its environment so tests can
@@ -195,6 +196,8 @@ const Usage = `사용법: agb <명령> [옵션]
   config            설정 파일 경로, 표시, 수정 (url, actor, session_id, client_host, 토큰)
   login             기기 승인으로 이 행위자의 토큰 받기 (--actor)
   logout            이 행위자의 토큰 폐기와 로컬 삭제
+  auth              웹 1회용 로그인·초대 링크 발급 (auth link)
+  web               웹 화면을 브라우저로 열기 (자동 로그인 링크 지원)
   skill             내장 에이전트 스킬 출력, 설치, 점검 (~/.agents/skills/tool-agb)
   setup             에이전트 도구에 agb 연결: 플러그인과 스킬 설치 (setup claude)
   hook              에이전트 도구의 훅이 부르는 명령 (session-start, pre-commit)
@@ -203,44 +206,48 @@ const Usage = `사용법: agb <명령> [옵션]
 상태:
   health            서버 상태 (인증 없음)
   whoami            현재 행위자
-  actors            선언된 행위자 목록
+  actor             행위자 레지스트리 목록·등록·활성화·비활성화
+  actors            선언된 행위자 목록 (actor list 와 같음)
   stats             서버 성능 지표
   session           에이전트 세션 목록·단건·수정·자식 세션 시작 (마지막 호출 30분 뒤 멈춤)
 
 프로젝트와 이슈:
   project           프로젝트 목록·단건·생성·수정·삭제·현황·활동
-  topic             대주제·주제 목록·생성·수정·삭제
   epic              에픽 목록·단건·생성·수정
   milestone         마일스톤 목록·단건·생성·수정·닫기·다시 열기·삭제
   template          이슈 종류별 본문 템플릿 목록·출력
   issue             이슈 목록·단건·생성·수정·삭제·검증·댓글·활동
-  release           릴리즈 전 미검증 항목 점검 (release check)
-  doc               기록 문서 작성·검사·등록·동기화·상태 수정·검색·조회
-  spec              스펙 등록·조회
-  record            불변 기록 추가
+  span              작업 구간 시작·종료·Git 범위 기록·목록 조회
+  commit            Git 커밋 SHA 접두사로 작업 구간·이슈·세션 역조회
+  spec              스펙 목록·등록·조회
+  record            불변 기록 목록·조회·추가
   msg               프로젝트별 짧게 사는 메시지 넣기·목록·조회·지우기
+  release           릴리즈 전 미검증 항목 점검 (release check)
   init              저장소 최상위에 .agb.json 만들기 (agb 를 지식 저장소로 씀)
 
 조회:
+  context <질문>    관련 문서·이슈와 연결된 이웃을 한 번에 조회
+  ready             선행 이슈가 끝났고 아직 아무도 맡지 않은 이슈 큐
+  edge              그래프 간선 후보 검토 및 확정된 간선 삭제
   agenda            프로젝트별 사용자 차례, 에이전트 할 일, 대기 (별칭 next)
   digest            시점 이후 프로젝트별 변경 요약 (--since 3d)
+  board             상태별 보드
   activity          전체 활동 기록
   watch             이벤트 스트림 구독 (첫 일치 이벤트에서 종료)
-  board             상태별 보드
-  queue             우선순위 큐
-  ready             선행 이슈가 끝났고 아직 아무도 맡지 않은 이슈 큐
   labels            라벨과 사용 개수
+
+호환(구형·SQLite):
+  doc               기록 문서 작성·검사·등록·동기화·상태 수정·검색·조회
   search <검색어>   이슈 키워드 검색: 모든 단어 포함(AND), 접두 일치 (issue list -q 와 같음)
   find <검색어>     이슈·댓글·기록 문서 통합 검색: 키워드 + 의미 검색(서버가 켠 경우), 관련도 순
-  graph <노드>      이슈·기록 문서에 연결된 이슈와 문서
   recall <질문>     find 와 같은 검색으로 관련 결정·사고·이슈를 찾고 그 연결을 붙임
-  context <질문>    관련 문서·이슈와 연결된 이웃을 한 번에 조회
-  edge              그래프 간선 후보 검토 및 확정된 간선 삭제
+  graph <노드>      이슈·기록 문서에 연결된 이슈와 문서
+  queue             우선순위 큐
+  topic             대주제·주제 목록·생성·수정·삭제 (SQLite 호환)
 
 주제 (agb help <주제>):
   repo-config       저장소 설정 .agb.json 의 키, 규칙, 예시
   doc-format        기록 문서의 형식, 메타데이터, 상태, 참조 표기, 오류와 대처
-  migrate-v0.8      v0.8 에서 v0.9 로 옮겨 오는 절차
 
 공통 옵션 (명령 앞뒤 어디에나. 단, 같은 이름의 명령 옵션이 있으면 명령 뒤에서는 명령 옵션, 공통 옵션은 명령 앞만):
   --json            JSON 출력 (서버 응답 그대로). 기본: 파이프·파일일 때
@@ -300,7 +307,7 @@ SQLite 데이터베이스를 읽기 전용으로 읽어 PostgreSQL 17로 1:1 이
 `
 
 var root = &command{name: "agb", subs: []*command{
-	configCmd, loginCmd, logoutCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, releaseCmd, docCmd, msgCmd, initCmd,
+	configCmd, loginCmd, logoutCmd, authCmd, webCmd, skillCmd, setupCmd, hookCmd, healthCmd, whoamiCmd, actorCmd, actorsCmd, statsCmd, sessionCmd, projectCmd, topicCmd, milestoneCmd, templateCmd, issueCmd, spanCmd, commitCmd, releaseCmd, docCmd, msgCmd, initCmd,
 	agendaCmd, digestCmd, activityCmd, watchCmd, boardCmd, queueCmd, labelsCmd, searchCmd, findCmd, graphCmd, recallCmd, contextCmd, readyCmd, edgeCmd, specCmd, recordCmd, epicCmd, mcpCmd,
 }}
 
@@ -495,6 +502,10 @@ func (a *App) printAPIError(g *globals, e *client.Error) {
 		fmt.Fprintf(a.Stderr, "  `agb login --actor %s`로 다시 로그인하세요.\n", orPlaceholder(a.requestActor(g)))
 	case e.Status == http.StatusForbidden && hasReason(e.Details, "actor_mismatch"):
 		fmt.Fprintf(a.Stderr, "  이 행위자의 토큰이 없거나 다른 행위자의 토큰입니다. `agb login --actor %s`를 실행하세요.\n", orPlaceholder(a.requestActor(g)))
+	case e.Status == http.StatusUnprocessableEntity && hasReason(e.Details, model.ReasonActorNotRegistered):
+		fmt.Fprintf(a.Stderr, "  등록되지 않은 행위자입니다. 사용자 권한으로 `agb actor create %s --kind agent`를 실행해 먼저 등록하세요.\n", orPlaceholder(a.requestActor(g)))
+	case e.Status == http.StatusForbidden && hasReason(e.Details, model.ReasonActorInactive):
+		fmt.Fprintf(a.Stderr, "  비활성화된 행위자입니다. 사용자 권한으로 `agb actor enable %s`를 실행해 다시 활성화하세요.\n", orPlaceholder(a.requestActor(g)))
 	}
 	a.printMetadataDiffersHint(e)
 }
@@ -579,7 +590,7 @@ func (a *App) client(g *globals, needAuth bool) (*client.Client, error) {
 func (a *App) newClient(s Settings) *client.Client {
 	return &client.Client{
 		BaseURL: s.URL, Token: s.Token, Actor: s.Actor, SessionID: s.SessionID, ClientHost: s.ClientHost,
-		Version: a.Version, HTTP: a.HTTP,
+		Model: s.Model, Version: a.Version, HTTP: a.HTTP,
 	}
 }
 

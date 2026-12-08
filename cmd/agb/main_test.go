@@ -52,9 +52,15 @@ func TestClientCommandsAreDispatched(t *testing.T) {
 	}
 }
 
-func TestServeWithoutConfigFails(t *testing.T) {
-	code, _, errb := run2("serve")
-	if code != 1 || !strings.Contains(errb, "AGB_TOKEN") {
-		t.Errorf("serve without token: code=%d err=%q", code, errb)
+func TestServeInvalidConfigFails(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := run([]string{"serve"}, &out, &errb, func(k string) string {
+		if k == "AGB_TOKEN" {
+			return "short"
+		}
+		return ""
+	})
+	if code != 1 || !strings.Contains(errb.String(), "AGB_TOKEN") {
+		t.Errorf("serve with short token: code=%d err=%q", code, errb.String())
 	}
 }

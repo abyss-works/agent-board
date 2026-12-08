@@ -97,6 +97,18 @@ type SessionRef struct {
 	SessionID string `json:"session_id"`
 }
 
+// SessionSummary is the compact attribution summary of a session exposed on
+// domain resources and views.
+type SessionSummary struct {
+	ID        int64   `json:"id"`
+	Actor     string  `json:"actor"`
+	SessionID string  `json:"session_id"`
+	Host      string  `json:"host"`
+	UserID    *string `json:"user_id,omitempty"`
+	Role      *string `json:"role,omitempty"`
+	Stale     bool    `json:"stale"`
+}
+
 // SessionLocation is where a session works, as it last reported. Keys it did
 // not report are null.
 type SessionLocation struct {
@@ -112,8 +124,10 @@ type SessionLocation struct {
 // in the trace headers. LastProject, Stale, and LocationConflicts are computed
 // when it is read. Children is set only when one session is read.
 type Session struct {
+	ID                int64            `json:"id,omitempty"`
 	Actor             string           `json:"actor"`
 	SessionID         string           `json:"session_id"`
+	UserID            *string          `json:"user_id,omitempty"`
 	Named             bool             `json:"named"`
 	FirstSeenAt       Time             `json:"first_seen_at"`
 	LastSeenAt        Time             `json:"last_seen_at"`

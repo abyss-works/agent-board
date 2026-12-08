@@ -394,7 +394,11 @@ func (s *Store) ReadyIssues(ctx context.Context, projectID int64, opts pg.ReadyF
 		offset = 0
 	}
 
-	args := []any{projectID}
+	now := s.now()
+	staleCutoff := now.Add(-model.SessionStaleAfter)
+	waitCutoff := now.Add(-model.SessionWaitingHold)
+
+	args := []any{projectID, staleCutoff, waitCutoff}
 	conds := []string{
 		"i.project_id = $1",
 		"i.status = 'backlog'",
@@ -430,7 +434,22 @@ func (s *Store) ReadyIssues(ctx context.Context, projectID int64, opts pg.ReadyF
 		FROM issue i
 		LEFT JOIN epic ep ON ep.id = i.epic_id
 		LEFT JOIN milestone ms ON ms.id = i.milestone_id
-		LEFT JOIN issue_claim ic ON ic.issue_id = i.id AND ic.released_at IS NULL`
+		LEFT JOIN LATERAL (
+			SELECT ic.id, ic.actor_id, ic.session_id, se.id AS session_pk
+			FROM issue_claim ic
+			JOIN session se ON (
+				se.id = ic.session_pk
+				OR (ic.session_pk IS NULL AND se.actor_id = ic.actor_id AND se.session_id = ic.session_id)
+			)
+			WHERE ic.issue_id = i.id
+			  AND ic.released_at IS NULL
+			  AND (
+				  se.last_seen_at >= $2
+				  OR (se.state IS NOT NULL AND se.state_at IS NOT NULL AND se.state_at >= $3)
+			  )
+			ORDER BY ic.id DESC
+			LIMIT 1
+		) ic ON TRUE`
 	whereClause := " WHERE " + strings.Join(conds, " AND ")
 
 	var total int
@@ -446,6 +465,7 @@ func (s *Store) ReadyIssues(ctx context.Context, projectID int64, opts pg.ReadyF
 		SELECT i.id, i.key, i.title, i.type, i.status, i.priority,
 		       ep.key, i.milestone_id,
 		       CASE WHEN ic.id IS NOT NULL THEN ic.actor_id || '/' || ic.session_id ELSE NULL END AS claimed_by,
+		       ic.session_pk,
 		       (
 		           SELECT COUNT(*)
 		           FROM graph_edge e
@@ -476,26 +496,46 @@ func (s *Store) ReadyIssues(ctx context.Context, projectID int64, opts pg.ReadyF
 	}
 	defer rows.Close()
 
-	items := make([]pg.ReadyIssue, 0)
+	type readyRow struct {
+		item             pg.ReadyIssue
+		claimedSessionPK *int64
+	}
+	raw := make([]readyRow, 0)
+	var sessionIDs []int64
 	for rows.Next() {
 		var (
-			it     pg.ReadyIssue
+			rr     readyRow
 			typ    string
 			status string
 			prio   string
 		)
 		if err := rows.Scan(
-			&it.ID, &it.Key, &it.Title, &typ, &status, &prio,
-			&it.EpicKey, &it.MilestoneID, &it.ClaimedBy, &it.UnblockedDependencies,
+			&rr.item.ID, &rr.item.Key, &rr.item.Title, &typ, &status, &prio,
+			&rr.item.EpicKey, &rr.item.MilestoneID, &rr.item.ClaimedBy, &rr.claimedSessionPK, &rr.item.UnblockedDependencies,
 		); err != nil {
 			return nil, 0, err
 		}
-		it.Type = model.IssueType(typ)
-		it.Status = model.IssueStatus(status)
-		it.Priority = model.Priority(prio)
-		items = append(items, it)
+		rr.item.Type = model.IssueType(typ)
+		rr.item.Status = model.IssueStatus(status)
+		rr.item.Priority = model.Priority(prio)
+		if rr.claimedSessionPK != nil && *rr.claimedSessionPK > 0 {
+			sessionIDs = append(sessionIDs, *rr.claimedSessionPK)
+		}
+		raw = append(raw, rr)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	summaries, err := pg.LoadSessionSummaries(ctx, s.pool, sessionIDs, now)
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]pg.ReadyIssue, len(raw))
+	for i, rr := range raw {
+		rr.item.ClaimedSession = pg.CloneSessionSummary(summaries, rr.claimedSessionPK)
+		items[i] = rr.item
+	}
+	return items, total, nil
 }
 
 // ResolveNodeProjectID looks up the owning project_id for a resolved domain node.

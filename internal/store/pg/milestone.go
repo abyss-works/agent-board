@@ -15,28 +15,56 @@ import (
 )
 
 const milestoneCols = `m.id, p.key, m.name, m.description, m.status, m.closed_at, m.created_at, m.updated_at, m.created_by, m.updated_by,
+	m.created_session_id, m.updated_session_id,
 	(SELECT COUNT(*) FROM issue i WHERE i.milestone_id = m.id AND i.status NOT IN ('cancelled', 'deleted')),
 	(SELECT COUNT(*) FROM issue i WHERE i.milestone_id = m.id AND i.status = 'done')`
 
 const milestoneFrom = ` FROM milestone m JOIN project p ON p.id = m.project_id`
 
-func scanMilestone(row pgx.Row) (model.Milestone, error) {
-	var m model.Milestone
+type milestoneRow struct {
+	milestone        model.Milestone
+	createdSessionID *int64
+	updatedSessionID *int64
+}
+
+func scanMilestoneRow(row pgx.Row) (milestoneRow, error) {
+	var r milestoneRow
 	var status string
 	var closedAt *time.Time
 	var createdAt, updatedAt time.Time
 	if err := row.Scan(
-		&m.ID, &m.Project, &m.Name, &m.Description, &status, &closedAt,
-		&createdAt, &updatedAt, &m.CreatedBy, &m.UpdatedBy,
-		&m.Progress.Total, &m.Progress.Done,
+		&r.milestone.ID, &r.milestone.Project, &r.milestone.Name, &r.milestone.Description, &status, &closedAt,
+		&createdAt, &updatedAt, &r.milestone.CreatedBy, &r.milestone.UpdatedBy,
+		&r.createdSessionID, &r.updatedSessionID,
+		&r.milestone.Progress.Total, &r.milestone.Progress.Done,
 	); err != nil {
-		return model.Milestone{}, err
+		return milestoneRow{}, err
 	}
-	m.Status = model.MilestoneStatus(status)
-	m.ClosedAt = toModelTimePtr(closedAt)
-	m.CreatedAt = model.NewTime(createdAt)
-	m.UpdatedAt = model.NewTime(updatedAt)
-	return m, nil
+	r.milestone.Status = model.MilestoneStatus(status)
+	r.milestone.ClosedAt = toModelTimePtr(closedAt)
+	r.milestone.CreatedAt = model.NewTime(createdAt)
+	r.milestone.UpdatedAt = model.NewTime(updatedAt)
+	return r, nil
+}
+
+func hydrateMilestoneSessions(ctx context.Context, q Querier, rows []milestoneRow, now time.Time) ([]model.Milestone, error) {
+	ids := make([]int64, 0, len(rows)*2)
+	for i := range rows {
+		ids = appendSessionID(ids, rows[i].createdSessionID)
+		ids = appendSessionID(ids, rows[i].updatedSessionID)
+	}
+	summaries, err := LoadSessionSummaries(ctx, q, ids, now)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]model.Milestone, len(rows))
+	for i := range rows {
+		m := rows[i].milestone
+		m.CreatedSession = CloneSessionSummary(summaries, rows[i].createdSessionID)
+		m.UpdatedSession = CloneSessionSummary(summaries, rows[i].updatedSessionID)
+		items[i] = m
+	}
+	return items, nil
 }
 
 func validateStageMilestone(name, description string) error {
@@ -86,12 +114,16 @@ func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string
 			return ErrProjectNotActive
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var id int64
 		err = tx.QueryRow(ctx,
-			`INSERT INTO milestone (project_id, name, description, status, closed_at, created_at, updated_at, created_by, updated_by)
-			 VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, $6)
+			`INSERT INTO milestone (project_id, name, description, status, closed_at, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id)
+			 VALUES ($1, $2, $3, $4, NULL, $5, $5, $6, $6, $7, $7)
 			 RETURNING id`,
-			proj.ID, in.Name, in.Description, string(status), now, tr.Actor,
+			proj.ID, in.Name, in.Description, string(status), now, tr.Actor, sessionPK,
 		).Scan(&id)
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -99,16 +131,17 @@ func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string
 			}
 			return err
 		}
-		m, err := scanMilestone(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, id))
+		mr, err := scanMilestoneRow(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, id))
 		if err != nil {
 			return err
 		}
+		m := mr.milestone
 		changes := map[string]model.Change{
 			"name":        makeChange(nil, m.Name),
 			"description": makeChange(nil, m.Description),
 			"status":      makeChange(nil, m.Status),
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, proj.ID, model.ResourceMilestone, m.ID, model.ResourceCreated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, proj.ID, model.ResourceMilestone, m.ID, model.ResourceCreated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -118,7 +151,11 @@ func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string
 		}); err != nil {
 			return err
 		}
-		out = m
+		hydrated, err := hydrateMilestoneSessions(ctx, tx, []milestoneRow{mr}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err
@@ -126,11 +163,18 @@ func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string
 
 // GetMilestone returns a milestone by ID.
 func (s *Store) GetMilestone(ctx context.Context, id int64) (model.Milestone, error) {
-	m, err := scanMilestone(s.pool.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, id))
+	mr, err := scanMilestoneRow(s.pool.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.Milestone{}, ErrNotFound
 	}
-	return m, err
+	if err != nil {
+		return model.Milestone{}, err
+	}
+	hydrated, err := hydrateMilestoneSessions(ctx, s.pool, []milestoneRow{mr}, s.now())
+	if err != nil {
+		return model.Milestone{}, err
+	}
+	return hydrated[0], nil
 }
 
 // ListMilestones returns milestones of a project matching statuses (all when empty).
@@ -153,16 +197,20 @@ func (s *Store) ListMilestones(ctx context.Context, projectKey string, statuses 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []model.Milestone{}
+	var scanned []milestoneRow
 	for rows.Next() {
-		m, err := scanMilestone(rows)
+		mr, err := scanMilestoneRow(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		items = append(items, m)
+		scanned = append(scanned, mr)
 	}
-	return items, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hydrateMilestoneSessions(ctx, s.pool, scanned, s.now())
 }
 
 // UpdateMilestone applies a merge patch to a milestone. Closing a milestone
@@ -209,11 +257,15 @@ func (s *Store) UpdateMilestone(ctx context.Context, tr Trace, id int64, patch M
 			next.Status = *patch.Status
 		}
 		if next.Name == cur.Name && next.Description == cur.Description && next.Status == cur.Status {
-			m, err := scanMilestone(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, cur.ID))
+			mr, err := scanMilestoneRow(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, cur.ID))
 			if err != nil {
 				return err
 			}
-			out = m
+			hydrated, err := hydrateMilestoneSessions(ctx, tx, []milestoneRow{mr}, s.now())
+			if err != nil {
+				return err
+			}
+			out = hydrated[0]
 			return nil
 		}
 		var statusErr error
@@ -236,6 +288,10 @@ func (s *Store) UpdateMilestone(ctx context.Context, tr Trace, id int64, patch M
 			}
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		nextClosed := closedAt
 		switch {
 		case next.Status == model.MilestonePlanned || next.Status == model.MilestoneActive:
@@ -244,19 +300,20 @@ func (s *Store) UpdateMilestone(ctx context.Context, tr Trace, id int64, patch M
 			nextClosed = &now
 		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE milestone SET name = $1, description = $2, status = $3, closed_at = $4, updated_at = $5, updated_by = $6
-			 WHERE id = $7`,
-			next.Name, next.Description, string(next.Status), nextClosed, now, tr.Actor, cur.ID,
+			`UPDATE milestone SET name = $1, description = $2, status = $3, closed_at = $4, updated_at = $5, updated_by = $6, updated_session_id = $7
+			 WHERE id = $8`,
+			next.Name, next.Description, string(next.Status), nextClosed, now, tr.Actor, sessionPK, cur.ID,
 		); err != nil {
 			if isUniqueViolation(err) {
 				return ErrDuplicateMilestoneName
 			}
 			return err
 		}
-		updated, err := scanMilestone(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, cur.ID))
+		updatedRow, err := scanMilestoneRow(tx.QueryRow(ctx, `SELECT `+milestoneCols+milestoneFrom+` WHERE m.id = $1`, cur.ID))
 		if err != nil {
 			return err
 		}
+		updated := updatedRow.milestone
 		changes := map[string]model.Change{}
 		if cur.Name != updated.Name {
 			changes["name"] = makeChange(cur.Name, updated.Name)
@@ -267,7 +324,7 @@ func (s *Store) UpdateMilestone(ctx context.Context, tr Trace, id int64, patch M
 		if cur.Status != updated.Status {
 			changes["status"] = makeChange(cur.Status, updated.Status)
 		}
-		actID, err := insertResourceActivityTx(ctx, tx, projectID, model.ResourceMilestone, cur.ID, model.ResourceUpdated, tr, now, changes)
+		actID, err := insertResourceActivityTx(ctx, tx, projectID, model.ResourceMilestone, cur.ID, model.ResourceUpdated, tr, sessionPK, userID, now, changes)
 		if err != nil {
 			return err
 		}
@@ -277,7 +334,11 @@ func (s *Store) UpdateMilestone(ctx context.Context, tr Trace, id int64, patch M
 		}); err != nil {
 			return err
 		}
-		out = updated
+		hydrated, err := hydrateMilestoneSessions(ctx, tx, []milestoneRow{updatedRow}, now)
+		if err != nil {
+			return err
+		}
+		out = hydrated[0]
 		return nil
 	})
 	return out, err

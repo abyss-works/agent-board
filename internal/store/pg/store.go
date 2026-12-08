@@ -276,34 +276,34 @@ func enqueueIngestJobTx(ctx context.Context, tx pgx.Tx, sourceType model.IngestS
 	return jobID, nil
 }
 
-func insertResourceActivityTx(ctx context.Context, tx pgx.Tx, projectID int64, resource model.ResourceKind, resourceID int64, kind model.ResourceActivityKind, tr Trace, at time.Time, changes map[string]model.Change) (int64, error) {
+func insertResourceActivityTx(ctx context.Context, tx pgx.Tx, projectID int64, resource model.ResourceKind, resourceID int64, kind model.ResourceActivityKind, tr Trace, sessionPK int64, userID *string, at time.Time, changes map[string]model.Change) (int64, error) {
 	raw, err := json.Marshal(changes)
 	if err != nil {
 		return 0, err
 	}
 	var id int64
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO resource_activity (project_id, resource, resource_id, kind, actor_id, session_id, client_host, at, changes)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+		`INSERT INTO resource_activity (project_id, resource, resource_id, kind, actor_id, session_id, client_host, session_pk, user_id, at, changes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
 		 RETURNING id`,
-		projectID, string(resource), resourceID, string(kind), tr.Actor, tr.SessionID, tr.ClientHost, at, string(raw),
+		projectID, string(resource), resourceID, string(kind), tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, at, string(raw),
 	).Scan(&id); err != nil {
 		return 0, err
 	}
 	return id, nil
 }
 
-func insertDocumentActivityTx(ctx context.Context, tx pgx.Tx, targetType string, targetID int64, tr Trace, at time.Time, changes map[string]model.Change) (int64, error) {
+func insertDocumentActivityTx(ctx context.Context, tx pgx.Tx, targetType string, targetID int64, tr Trace, sessionPK int64, userID *string, at time.Time, changes map[string]model.Change) (int64, error) {
 	raw, err := json.Marshal(changes)
 	if err != nil {
 		return 0, err
 	}
 	var id int64
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO document_activity (target_type, target_id, actor_id, session_id, client_host, at, changes)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+		`INSERT INTO document_activity (target_type, target_id, actor_id, session_id, client_host, session_pk, user_id, at, changes)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
 		 RETURNING id`,
-		targetType, targetID, tr.Actor, tr.SessionID, tr.ClientHost, at, string(raw),
+		targetType, targetID, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, at, string(raw),
 	).Scan(&id); err != nil {
 		return 0, err
 	}

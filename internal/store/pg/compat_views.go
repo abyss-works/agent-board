@@ -38,7 +38,7 @@ func (s *Store) CompatQueue(ctx context.Context, f CompatIssueFilter) ([]model.Q
 	if err != nil {
 		return nil, 0, err
 	}
-	var details []IssueDetail
+	var scanned []issueRow
 	var last []time.Time
 	var deps []int
 	for rows.Next() {
@@ -49,7 +49,7 @@ func (s *Store) CompatQueue(ctx context.Context, f CompatIssueFilter) ([]model.Q
 			rows.Close()
 			return nil, 0, err
 		}
-		details = append(details, r.detail)
+		scanned = append(scanned, r)
 		last = append(last, la)
 		deps = append(deps, od)
 	}
@@ -57,22 +57,28 @@ func (s *Store) CompatQueue(ctx context.Context, f CompatIssueFilter) ([]model.Q
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	ptrs := make([]*IssueDetail, len(details))
-	for i := range details {
-		ptrs[i] = &details[i]
+	ptrs := make([]*IssueDetail, len(scanned))
+	rowPtrs := make([]*issueRow, len(scanned))
+	for i := range scanned {
+		ptrs[i] = &scanned[i].detail
+		rowPtrs[i] = &scanned[i]
 	}
 	if err := hydrateIssueCollections(ctx, s.pool, ptrs); err != nil {
+		return nil, 0, err
+	}
+	nowTime := s.now()
+	if err := hydrateIssueSessions(ctx, s.pool, rowPtrs, nowTime); err != nil {
 		return nil, 0, err
 	}
 	blocked, err := s.openDependencyKeys(ctx, ptrs)
 	if err != nil {
 		return nil, 0, err
 	}
-	now := model.NewTime(s.now())
-	items := make([]model.QueueItem, len(details))
-	for i := range details {
-		details[i].Dormant = model.IsDormant(details[i].Status, model.NewTime(last[i]), now)
-		items[i] = model.QueueItem{IssueSummary: details[i].Issue.Summary(), Ready: deps[i] == 0, BlockedBy: blocked[details[i].ID]}
+	now := model.NewTime(nowTime)
+	items := make([]model.QueueItem, len(scanned))
+	for i := range scanned {
+		scanned[i].detail.Dormant = model.IsDormant(scanned[i].detail.Status, model.NewTime(last[i]), now)
+		items[i] = model.QueueItem{IssueSummary: scanned[i].detail.Issue.Summary(), Ready: deps[i] == 0, BlockedBy: blocked[scanned[i].detail.ID]}
 		if items[i].BlockedBy == nil {
 			items[i].BlockedBy = []string{}
 		}
@@ -451,23 +457,29 @@ func (s *Store) compatDoing(ctx context.Context, projects []string, limit int) (
 	out := make([]model.DoingItem, len(res.Items))
 	for n, it := range res.Items {
 		var h model.Holder
-		var claimedAt, lastSeen *time.Time
-		err := s.pool.QueryRow(ctx, `SELECT c.actor_id, c.session_id, c.claimed_at, se.last_seen_at
+		var claimedAt, lastSeen, stateAt *time.Time
+		var state *string
+		err := s.pool.QueryRow(ctx, `SELECT c.actor_id, c.session_id, c.claimed_at, se.last_seen_at, se.state, se.state_at
 			FROM issue_claim c JOIN issue i ON i.id = c.issue_id
-			LEFT JOIN session se ON se.actor_id = c.actor_id AND se.session_id = c.session_id
-			WHERE i.key = $1 AND c.released_at IS NULL ORDER BY c.id DESC LIMIT 1`, it.Key).Scan(&h.Actor, &h.SessionID, &claimedAt, &lastSeen)
+			LEFT JOIN session se ON (se.id = c.session_pk OR (c.session_pk IS NULL AND se.actor_id = c.actor_id AND se.session_id = c.session_id))
+			WHERE i.key = $1 AND c.released_at IS NULL ORDER BY c.id DESC LIMIT 1`, it.Key).Scan(
+			&h.Actor, &h.SessionID, &claimedAt, &lastSeen, &state, &stateAt,
+		)
 		switch {
 		case err == nil:
 			active := *claimedAt
+			valid := false
 			if lastSeen != nil {
 				active = *lastSeen
+				valid = SessionAlive(*lastSeen, state, stateAt, now)
 			}
 			h.LastActiveAt = model.NewTime(active)
-			h.Stale = now.Sub(active) > model.SessionStaleAfter
+			h.Stale = !valid
 			h.Source = model.HolderSourceClaim
 		case errors.Is(err, pgx.ErrNoRows):
 			var last time.Time
-			err = s.pool.QueryRow(ctx, `SELECT a.actor_id, a.session_id, (SELECT max(b.at) FROM activity b WHERE b.session_id = a.session_id)
+			err = s.pool.QueryRow(ctx, `SELECT a.actor_id, a.session_id,
+				(SELECT max(b.at) FROM activity b WHERE b.actor_id = a.actor_id AND b.session_id = a.session_id)
 				FROM activity a JOIN issue i ON i.id = a.issue_id
 				WHERE i.key = $1 AND a.changes->'status'->>'to' = 'doing'
 				ORDER BY a.at DESC, a.id DESC LIMIT 1`, it.Key).Scan(&h.Actor, &h.SessionID, &last)
@@ -559,7 +571,7 @@ func (s *Store) CompatListActivity(ctx context.Context, f CompatActivityFilter) 
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.pool.Query(ctx, `SELECT a.id, i.key, p.key, a.kind, a.actor_id, a.session_id, a.client_host, a.at, a.changes, a.summary, a.comment_kind,
+	rows, err := s.pool.Query(ctx, `SELECT a.id, i.key, p.key, a.kind, a.actor_id, a.session_id, a.client_host, a.user_id, a.at, a.changes, a.summary, a.comment_kind,
 		COALESCE(a.body_raw, convert_to(a.body, 'UTF8'))`+
 		from+cond+fmt.Sprintf(" ORDER BY a.at %s, a.id %s LIMIT %s OFFSET %s", dir, dir, add(limit), add(f.Offset)), args...)
 	if err != nil {
@@ -582,7 +594,7 @@ func scanCompatActivity(row pgx.Row) (model.Activity, error) {
 	var at time.Time
 	var changes, body []byte
 	var commentKind *string
-	if err := row.Scan(&a.ID, &a.Issue, &a.Project, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &at, &changes, &a.Summary, &commentKind, &body); err != nil {
+	if err := row.Scan(&a.ID, &a.Issue, &a.Project, &a.Kind, &a.Actor, &a.SessionID, &a.ClientHost, &a.UserID, &at, &changes, &a.Summary, &commentKind, &body); err != nil {
 		return a, err
 	}
 	a.At = model.NewTime(at)
@@ -617,8 +629,9 @@ func (s *Store) CompatListIssueClaims(ctx context.Context, key string, limit, of
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM issue_claim WHERE issue_id = $1`, issueID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT ic.id, ic.actor_id, ic.session_id, ic.claimed_at, ic.released_at, ic.outcome, ic.reason, se.last_seen_at
-		FROM issue_claim ic LEFT JOIN session se ON se.actor_id = ic.actor_id AND se.session_id = ic.session_id
+	rows, err := s.pool.Query(ctx, `SELECT ic.id, ic.actor_id, ic.session_id, ic.client_host, ic.user_id, ic.claimed_at, ic.released_at, ic.outcome, ic.reason, se.last_seen_at, se.state, se.state_at
+		FROM issue_claim ic
+		LEFT JOIN session se ON (se.id = ic.session_pk OR (ic.session_pk IS NULL AND se.actor_id = ic.actor_id AND se.session_id = ic.session_id))
 		WHERE ic.issue_id = $1 ORDER BY ic.id DESC LIMIT $2 OFFSET $3`, issueID, limit, offset)
 	if err != nil {
 		return nil, 0, err
@@ -630,18 +643,15 @@ func (s *Store) CompatListIssueClaims(ctx context.Context, key string, limit, of
 		var c model.IssueClaim
 		c.Issue = key
 		var claimed time.Time
-		var released, lastSeen *time.Time
-		if err := rows.Scan(&c.ID, &c.Actor, &c.SessionID, &claimed, &released, &c.Outcome, &c.Reason, &lastSeen); err != nil {
+		var released, lastSeen, stateAt *time.Time
+		var state *string
+		if err := rows.Scan(&c.ID, &c.Actor, &c.SessionID, &c.ClientHost, &c.UserID, &claimed, &released, &c.Outcome, &c.Reason, &lastSeen, &state, &stateAt); err != nil {
 			return nil, 0, err
 		}
 		c.ClaimedAt = model.NewTime(claimed)
 		c.ReleasedAt = toModelTimePtr(released)
-		if released == nil {
-			active := claimed
-			if lastSeen != nil {
-				active = *lastSeen
-			}
-			c.Active = now.Sub(active) <= model.SessionStaleAfter
+		if released == nil && lastSeen != nil {
+			c.Active = SessionAlive(*lastSeen, state, stateAt, now)
 		}
 		items = append(items, c)
 	}
@@ -682,14 +692,19 @@ func (s *Store) CompatListProjects(ctx context.Context, statuses []model.Project
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	items := []model.Project{}
+	var scanned []projectRow
 	for rows.Next() {
-		p, err := scanProject(rows)
+		pr, err := scanProjectRow(rows)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		items = append(items, p)
+		scanned = append(scanned, pr)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	items, err := hydrateProjectSessions(ctx, s.pool, scanned, s.now())
+	return items, total, err
 }

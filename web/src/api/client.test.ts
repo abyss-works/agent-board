@@ -4,15 +4,29 @@ import {
   ApiError,
   NetworkError,
   ServerUnavailableError,
+  beginPasskeyLogin,
   buildQuery,
+  consumeAuthLink,
+  fetchAuthSession,
   fetchUserActorIds,
+  finishPasskeyLogin,
   headersFor,
+  isActorInactive,
+  isActorNotRegistered,
+  isActorProtected,
   isActorRejected,
+  isDuplicateKey,
+  isForbidden,
   isNotFound,
+  isNotImplemented,
   isNotPending,
   isPreconditionFailed,
   isUnauthorized,
+  isValidationFailed,
   issueListQuery,
+  loginLocalSession,
+  logoutWebSession,
+  upgradeLegacyTokenSession,
   type ClientConfig,
 } from './client'
 
@@ -305,8 +319,8 @@ describe('fetchUserActorIds', () => {
   it('X-Actor 없이 /v1/actors를 불러 사용자 행위자 ID만 돌려준다', async () => {
     const { calls, fetchFn } = fakeFetch(200, {
       items: [
-        { id: 'me', kind: 'user' },
-        { id: 'claude', kind: 'agent' },
+        { id: 'me', kind: 'user', active: true },
+        { id: 'claude', kind: 'agent', active: true },
       ],
     })
     const ids = await fetchUserActorIds({ baseUrl: '', token: config.token, sessionId: config.sessionId, clientHost: 'web' }, fetchFn)
@@ -326,8 +340,10 @@ describe('fetchUserActorIds', () => {
 describe('isActorRejected', () => {
   const apiError = (status: number, code: string, reason: string) =>
     new ApiError(status, code, 'x', [{ field: 'X-Actor', reason, message: 'x' }])
-  it('선언되지 않은 행위자(400)와 토큰·행위자 불일치(403)만 참이다', () => {
+  it('선언되지 않은 행위자(400/422), 비활성 행위자(403), 토큰·행위자 불일치(403)만 참이다', () => {
     expect(isActorRejected(apiError(400, 'bad_request', 'unknown_actor'))).toBe(true)
+    expect(isActorRejected(apiError(422, 'validation_failed', 'actor_not_registered'))).toBe(true)
+    expect(isActorRejected(apiError(403, 'forbidden', 'actor_inactive'))).toBe(true)
     expect(isActorRejected(apiError(403, 'forbidden', 'actor_mismatch'))).toBe(true)
   })
   it('다른 오류는 거짓이다', () => {
@@ -335,6 +351,76 @@ describe('isActorRejected', () => {
     expect(isActorRejected(apiError(403, 'forbidden', 'user_only'))).toBe(false)
     expect(isActorRejected(new ApiError(401, 'unauthorized', 'x'))).toBe(false)
     expect(isActorRejected(new Error('x'))).toBe(false)
+  })
+})
+
+describe('액터 레지스트리 및 기록 세션 필터 API 호출', () => {
+  it('listActors는 기본 GET /v1/actors와 include_inactive=true 질의를 지원한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, {
+      items: [{ id: 'alice', kind: 'user', active: true }],
+    })
+    const client = new ApiClient(config, fetchFn)
+    const activeOnly = await client.listActors()
+    expect(activeOnly.items).toHaveLength(1)
+    expect(calls[0].url).toBe('/api/staging/v1/actors')
+
+    await client.listActors({ include_inactive: true })
+    expect(calls[1].url).toBe('/api/staging/v1/actors?include_inactive=true')
+  })
+
+  it('createActor는 POST /v1/actors로 id와 kind를 보낸다', async () => {
+    const { calls, fetchFn } = fakeFetch(201, { id: 'codex', kind: 'agent', active: true })
+    const client = new ApiClient(config, fetchFn)
+    const created = await client.createActor({ id: 'codex', kind: 'agent' })
+    expect(created).toEqual({ id: 'codex', kind: 'agent', active: true })
+    expect(calls[0].url).toBe('/api/staging/v1/actors')
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.body).toBe('{"id":"codex","kind":"agent"}')
+  })
+
+  it('patchActor는 PATCH /v1/actors/{id}로 active 상태를 전환한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { id: 'codex', kind: 'agent', active: false })
+    const client = new ApiClient(config, fetchFn)
+    const updated = await client.patchActor('codex', { active: false })
+    expect(updated.active).toBe(false)
+    expect(calls[0].url).toBe('/api/staging/v1/actors/codex')
+    expect(calls[0].init.method).toBe('PATCH')
+    expect(calls[0].init.body).toBe('{"active":false}')
+  })
+
+  it('listRecords는 GET /v1/projects/{key}/records에 session과 kind 질의를 붙여 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    await client.listRecords('DEMO', {
+      session: 'claude/sess-42',
+      kind: ['decision', 'report'],
+      include_archived: true,
+      limit: 100,
+      offset: 0,
+    })
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].url).toBe(
+      '/api/staging/v1/projects/DEMO/records?kind=decision%2Creport&session=claude%2Fsess-42&include_archived=true&limit=100&offset=0',
+    )
+  })
+
+  it('액터 레지스트리 오류 코드와 reason을 정확히 분류한다', () => {
+    const dup = new ApiError(409, 'conflict', '이미 등록된 행위자 ID입니다.', [{ field: 'id', reason: 'duplicate_key' }])
+    const prot = new ApiError(409, 'conflict', '보호된 행위자입니다.', [{ field: 'actor', reason: 'protected' }])
+    const unreg = new ApiError(422, 'validation_failed', '사전 등록되지 않은 행위자입니다.', [
+      { field: 'actor', reason: 'actor_not_registered' },
+    ])
+    const inactive = new ApiError(403, 'forbidden', '비활성화된 행위자입니다.', [{ field: 'actor', reason: 'actor_inactive' }])
+
+    expect(isDuplicateKey(dup)).toBe(true)
+    expect(isActorProtected(dup)).toBe(false)
+    expect(isActorProtected(prot)).toBe(true)
+    expect(isDuplicateKey(prot)).toBe(false)
+    expect(isActorNotRegistered(unreg)).toBe(true)
+    expect(isValidationFailed(unreg)).toBe(true)
+    expect(isActorInactive(inactive)).toBe(true)
+    expect(isForbidden(inactive)).toBe(true)
+    expect(isActorInactive(unreg)).toBe(false)
   })
 })
 
@@ -471,5 +557,308 @@ describe('이벤트 API 호출', () => {
 
     const emptyBodyClient = new ApiClient(config, async () => new Response(null, { status: 200 }))
     await expect(emptyBodyClient.openEventStream()).rejects.toBeInstanceOf(ServerUnavailableError)
+  })
+
+  it('작업 구간과 커밋 역조회 엔드포인트를 올바른 경로와 질의로 호출한다', async () => {
+    const issueFake = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    await new ApiClient(config, issueFake.fetchFn).listIssueSpans('DEMO-1', { limit: 25, offset: 5 })
+    expect(issueFake.calls[0].url).toBe('/api/staging/v1/issues/DEMO-1/spans?limit=25&offset=5')
+    expect(issueFake.calls[0].init.method).toBe('GET')
+
+    const epicFake = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    await new ApiClient(config, epicFake.fetchFn).listEpicSpans('DEMO-E1', { limit: 100 })
+    expect(epicFake.calls[0].url).toBe('/api/staging/v1/epics/DEMO-E1/spans?limit=100')
+
+    const sessionFake = fakeFetch(200, { items: [], total: 0, limit: 30, offset: 0 })
+    await new ApiClient(config, sessionFake.fetchFn).listSessionSpans('claude', 'sess/alpha 1', { limit: 30 })
+    expect(sessionFake.calls[0].url).toBe('/api/staging/v1/sessions/claude/sess%2Falpha%201/spans?limit=30')
+
+    const commitFake = fakeFetch(200, { sha: '1111111', items: [], total: 0 })
+    await new ApiClient(config, commitFake.fetchFn).lookupCommit('1111111', { repo: 'github.com/example/demo' })
+    expect(commitFake.calls[0].url).toBe('/api/staging/v1/commits/1111111?repo=github.com%2Fexample%2Fdemo')
+  })
+
+  it('lookupCommit은 대문자·공백 포함 SHA를 소문자로 정규화하고 repo 공백을 제거한다', async () => {
+    const commitFake = fakeFetch(200, { sha: '059a05fb', items: [], total: 0 })
+    const client = new ApiClient({ ...config, baseUrl: '' }, commitFake.fetchFn)
+
+    await client.lookupCommit(' 059A05FB ', { repo: ' github.com/org/repo ' })
+    expect(commitFake.calls[0].url).toBe('/v1/commits/059a05fb?repo=github.com%2Forg%2Frepo')
+    expect(commitFake.calls[0].init.method).toBe('GET')
+
+    await client.lookupCommit(' 059A05FB ', { repo: '   ' })
+    expect(commitFake.calls[1].url).toBe('/v1/commits/059a05fb')
+  })
+
+  it('501 not_implemented 오류를 isNotImplemented로 판별한다', async () => {
+    const fake = fakeFetch(501, {
+      error: {
+        code: 'not_implemented',
+        message: '작업 구간 API는 PostgreSQL 저장소에서만 지원합니다.',
+        details: [{ reason: 'postgres_required', message: 'PostgreSQL 백엔드가 필요합니다.' }],
+      },
+    })
+    const err = await new ApiClient(config, fake.fetchFn).listIssueSpans('DEMO-1').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect(isNotImplemented(err)).toBe(true)
+    expect(isNotImplemented(new ApiError(500, 'internal', '오류'))).toBe(false)
+  })
+})
+
+describe('메시지 API 호출', () => {
+  it('listMessages는 프로젝트 경로와 필터 질의로 GET /v1/projects/{project}/messages를 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    const ctrl = new AbortController()
+
+    const res = await client.listMessages(
+      'APP',
+      {
+        to: 'reviewer',
+        to_role: 'main',
+        unread_by: 'owner',
+        issue: 'APP-12',
+        all: true,
+        limit: 100,
+        offset: 20,
+      },
+      ctrl.signal,
+    )
+
+    expect(res.total).toBe(0)
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].init.signal).toBe(ctrl.signal)
+    expect(calls[0].url).toBe(
+      '/api/staging/v1/projects/APP/messages?to=reviewer&to_role=main&unread_by=owner&issue=APP-12&all=true&limit=100&offset=20',
+    )
+  })
+
+  it('listMessages는 매개변수가 없으면 질의 없이 호출한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { items: [], total: 0, limit: 50, offset: 0 })
+    const client = new ApiClient(config, fetchFn)
+    await client.listMessages('PROJ')
+    expect(calls[0].url).toBe('/api/staging/v1/projects/PROJ/messages')
+  })
+
+  it('getMessage는 GET /v1/messages/{id}를 호출하고 AbortSignal을 전달한다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, { id: 42, project: 'APP', title: '안내', state: 'active' })
+    const client = new ApiClient(config, fetchFn)
+    const ctrl = new AbortController()
+
+    const msg = await client.getMessage(42, ctrl.signal)
+    expect(msg.id).toBe(42)
+    expect(calls[0].init.method).toBe('GET')
+    expect(calls[0].init.signal).toBe(ctrl.signal)
+    expect(calls[0].url).toBe('/api/staging/v1/messages/42')
+  })
+
+  it('ackMessage는 POST /v1/messages/{id}/ack에 reader 본문을 보낸다', async () => {
+    const { calls, fetchFn } = fakeFetch(200, {
+      message_id: 42,
+      reader: 'owner',
+      read_at: '2026-12-07T09:00:00.000Z',
+      read_by: 'owner',
+      read_session: 'web-0123456789abcdef',
+      read_host: 'web',
+    })
+    const client = new ApiClient(config, fetchFn)
+
+    const read = await client.ackMessage(42, 'owner')
+    expect(read.message_id).toBe(42)
+    expect(read.reader).toBe('owner')
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].url).toBe('/api/staging/v1/messages/42/ack')
+    expect(calls[0].init.body).toBe('{"reader":"owner"}')
+  })
+})
+
+describe('쿠키 세션과 웹 인증 API 호출', () => {
+  const cookieConfig: ClientConfig = {
+    baseUrl: '/api',
+    actor: 'owner',
+    sessionId: 'web-0123456789abcdef',
+    clientHost: 'web',
+  }
+
+  const sessionFixture = {
+    authenticated: true,
+    actor: 'owner',
+    session_id: 7,
+    expires_at: '2027-03-07T00:00:00Z',
+    has_passkey: true,
+    passkey_count: 1,
+    local_mode: false,
+    needs_setup: false,
+    passkey_available: true,
+  }
+
+  it('쿠키 모드에서 token이 비어 있으면 Authorization 헤더를 빼고 same-origin credentials를 보낸다', async () => {
+    expect(headersFor(cookieConfig)).toEqual({
+      'X-Actor': 'owner',
+      'X-Session-Id': 'web-0123456789abcdef',
+      'X-Client-Host': 'web',
+    })
+    expect(headersFor({ ...cookieConfig, token: null })).not.toHaveProperty('Authorization')
+    expect(headersFor({ ...cookieConfig, token: '' })).not.toHaveProperty('Authorization')
+
+    const { calls, fetchFn } = fakeFetch(200, { items: [] })
+    const client = new ApiClient(cookieConfig, fetchFn)
+    await client.get('/projects')
+    expect(calls[0].init.credentials).toBe('same-origin')
+    expect(calls[0].init.headers as Record<string, string>).not.toHaveProperty('Authorization')
+
+    const streamCalls: Captured[] = []
+    const streamClient = new ApiClient(cookieConfig, async (input, init) => {
+      streamCalls.push({ url: String(input), init: init ?? {} })
+      return new Response(new ReadableStream(), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    })
+    await streamClient.openEventStream()
+    expect(streamCalls[0].init.credentials).toBe('same-origin')
+    expect(streamCalls[0].init.headers as Record<string, string>).not.toHaveProperty('Authorization')
+  })
+
+  it('사전 인증 독립 함수는 same-origin 쿠키와 X-Client-Host 헤더로 요청한다', async () => {
+    const sessionFake = fakeFetch(200, sessionFixture)
+    const session = await fetchAuthSession('/api', sessionFake.fetchFn)
+    expect(session.actor).toBe('owner')
+    expect(sessionFake.calls[0].url).toBe('/api/v1/auth/session')
+    expect(sessionFake.calls[0].init.method).toBe('GET')
+    expect(sessionFake.calls[0].init.credentials).toBe('same-origin')
+
+    const localFake = fakeFetch(200, { ...sessionFixture, local_mode: true })
+    await loginLocalSession('/api', 'web', localFake.fetchFn)
+    expect(localFake.calls[0].url).toBe('/api/v1/auth/local')
+    expect(localFake.calls[0].init.method).toBe('POST')
+    expect(localFake.calls[0].init.credentials).toBe('same-origin')
+    expect((localFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const consumeFake = fakeFetch(200, sessionFixture)
+    await consumeAuthLink('/api', 'web', 'agbl_code123', consumeFake.fetchFn)
+    expect(consumeFake.calls[0].url).toBe('/api/v1/auth/links/consume')
+    expect(consumeFake.calls[0].init.method).toBe('POST')
+    expect(consumeFake.calls[0].init.credentials).toBe('same-origin')
+    expect((consumeFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+    expect(consumeFake.calls[0].init.body).toBe('{"code":"agbl_code123"}')
+
+    const beginFake = fakeFetch(200, { challenge_id: 'ch-1', publicKey: { challenge: 'YWJj' } })
+    await beginPasskeyLogin('/api', 'web', 'owner', beginFake.fetchFn)
+    expect(beginFake.calls[0].url).toBe('/api/v1/auth/passkey/login/begin')
+    expect(beginFake.calls[0].init.body).toBe('{"actor":"owner"}')
+    expect(beginFake.calls[0].init.credentials).toBe('same-origin')
+
+    const finishFake = fakeFetch(200, sessionFixture)
+    await finishPasskeyLogin(
+      '/api',
+      'web',
+      {
+        challenge_id: 'ch-1',
+        credential: {
+          id: 'c1',
+          rawId: 'c1',
+          type: 'public-key',
+          response: { clientDataJSON: 'YQ', authenticatorData: 'Yg', signature: 'Yw' },
+        },
+      },
+      finishFake.fetchFn,
+    )
+    expect(finishFake.calls[0].url).toBe('/api/v1/auth/passkey/login/finish')
+    expect(finishFake.calls[0].init.credentials).toBe('same-origin')
+    expect((finishFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const logoutFake = fakeFetch(204, null)
+    await logoutWebSession('/api', 'web', logoutFake.fetchFn)
+    expect(logoutFake.calls[0].url).toBe('/api/v1/auth/logout')
+    expect(logoutFake.calls[0].init.method).toBe('POST')
+    expect(logoutFake.calls[0].init.credentials).toBe('same-origin')
+    expect((logoutFake.calls[0].init.headers as Record<string, string>)['X-Client-Host']).toBe('web')
+
+    const upgradeFake = fakeFetch(200, sessionFixture)
+    await upgradeLegacyTokenSession(config, upgradeFake.fetchFn)
+    expect(upgradeFake.calls[0].url).toBe('/api/staging/v1/auth/session/upgrade')
+    expect(upgradeFake.calls[0].init.method).toBe('POST')
+    expect(upgradeFake.calls[0].init.credentials).toBe('same-origin')
+    expect((upgradeFake.calls[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${config.token}`)
+  })
+
+  it('ApiClient의 패스키·1회용 링크 관리 메서드가 올바른 경로와 본문을 보낸다', async () => {
+    const listFake = fakeFetch(200, {
+      items: [
+        {
+          id: 1,
+          actor: 'owner',
+          credential_id: 'cred-1',
+          name: 'Workstation',
+          transports: ['internal'],
+          created_at: '2026-12-07T00:00:00Z',
+          last_used_at: null,
+        },
+      ],
+    })
+    const passkeys = await new ApiClient(cookieConfig, listFake.fetchFn).listPasskeys()
+    expect(passkeys.items).toHaveLength(1)
+    expect(listFake.calls[0].url).toBe('/api/v1/auth/passkeys')
+    expect(listFake.calls[0].init.method).toBe('GET')
+    expect(listFake.calls[0].init.credentials).toBe('same-origin')
+
+    const regBeginFake = fakeFetch(200, {
+      challenge_id: 'reg-1',
+      publicKey: {
+        challenge: 'YWJj',
+        rp: { name: 'agent-board' },
+        user: { id: 'dXNlcg', name: 'owner', displayName: 'owner' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      },
+    })
+    await new ApiClient(cookieConfig, regBeginFake.fetchFn).beginPasskeyRegister('Laptop')
+    expect(regBeginFake.calls[0].url).toBe('/api/v1/auth/passkey/register/begin')
+    expect(regBeginFake.calls[0].init.body).toBe('{"name":"Laptop"}')
+
+    const regFinishFake = fakeFetch(201, {
+      id: 2,
+      actor: 'owner',
+      credential_id: 'cred-2',
+      name: 'Laptop',
+      transports: ['internal'],
+      created_at: '2026-12-07T00:00:00Z',
+      last_used_at: null,
+    })
+    await new ApiClient(cookieConfig, regFinishFake.fetchFn).finishPasskeyRegister({
+      challenge_id: 'reg-1',
+      name: 'Laptop',
+      credential: {
+        id: 'cred-2',
+        rawId: 'cred-2',
+        type: 'public-key',
+        transports: ['internal'],
+        response: { clientDataJSON: 'YQ', attestationObject: 'Yg' },
+      },
+    })
+    expect(regFinishFake.calls[0].url).toBe('/api/v1/auth/passkey/register/finish')
+
+    const deleteFake = fakeFetch(204, null)
+    await new ApiClient(cookieConfig, deleteFake.fetchFn).deletePasskey(1)
+    expect(deleteFake.calls[0].url).toBe('/api/v1/auth/passkeys/1')
+    expect(deleteFake.calls[0].init.method).toBe('DELETE')
+
+    const linkFake = fakeFetch(201, {
+      id: 9,
+      actor: 'alice',
+      kind: 'invite',
+      code: 'agbl_invite1',
+      path: '/?login=agbl_invite1',
+      expires_at: '2026-12-07T00:15:00Z',
+      created_by: 'owner',
+    })
+    const created = await new ApiClient(cookieConfig, linkFake.fetchFn).createAuthLink({
+      actor: 'alice',
+      ttl_seconds: 900,
+    })
+    expect(created.code).toBe('agbl_invite1')
+    expect(linkFake.calls[0].url).toBe('/api/v1/auth/links')
+    expect(linkFake.calls[0].init.method).toBe('POST')
+    expect(linkFake.calls[0].init.body).toBe('{"actor":"alice","ttl_seconds":900}')
   })
 })

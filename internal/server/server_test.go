@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/wsk0715/agent-board/internal/config"
 	"github.com/wsk0715/agent-board/internal/model"
@@ -158,7 +163,7 @@ func TestShutdownClosesOpenEventStreams(t *testing.T) {
 	}
 }
 
-func TestServerPersistsDynamicallyRegisteredActorAcrossRestart(t *testing.T) {
+func TestServerPersistsRegisteredActorAcrossRestart(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	newCfg := func() *config.Config {
 		return &config.Config{
@@ -179,8 +184,34 @@ func TestServerPersistsDynamicallyRegisteredActorAcrossRestart(t *testing.T) {
 	}
 	base1 := "http://" + addr1
 
-	// Start device authorization for undeclared agent "devin".
-	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"devin","client_host":"desk"}`))
+	// Unregistered agent is blocked on device authorization.
+	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 422 {
+		t.Fatalf("unregistered device auth = %d, want 422", resp.StatusCode)
+	}
+
+	// Register "newbot" via POST /v1/actors as owner.
+	regReq, _ := http.NewRequest("POST", base1+"/v1/actors", bytes.NewBufferString(`{"id":"newbot","kind":"agent"}`))
+	regReq.Header.Set("Content-Type", "application/json")
+	regReq.Header.Set("Authorization", "Bearer "+testToken)
+	regReq.Header.Set("X-Actor", "owner")
+	regReq.Header.Set("X-Session-Id", "s1")
+	regReq.Header.Set("X-Client-Host", "h1")
+	resp, err = http.DefaultClient.Do(regReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("POST /v1/actors = %d, want 201", resp.StatusCode)
+	}
+
+	// Start device authorization for registered agent "newbot".
+	resp, err = http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,10 +276,10 @@ func TestServerPersistsDynamicallyRegisteredActorAcrossRestart(t *testing.T) {
 	}()
 	base2 := "http://" + addr2
 
-	// devin remains valid after restart!
+	// newbot remains valid after restart!
 	req2, _ := http.NewRequest("GET", base2+"/v1/actors/me", nil)
 	req2.Header.Set("Authorization", "Bearer "+issued.Secret)
-	req2.Header.Set("X-Actor", "devin")
+	req2.Header.Set("X-Actor", "newbot")
 	req2.Header.Set("X-Session-Id", "s2")
 	req2.Header.Set("X-Client-Host", "desk")
 	resp2, err := http.DefaultClient.Do(req2)
@@ -260,7 +291,191 @@ func TestServerPersistsDynamicallyRegisteredActorAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp2.Body.Close()
-	if resp2.StatusCode != 200 || me.ID != "devin" || me.Kind != model.ActorAgent {
+	if resp2.StatusCode != 200 || me.ID != "newbot" || me.Kind != model.ActorAgent || !me.Active {
 		t.Fatalf("after restart actors/me = %d %+v", resp2.StatusCode, me)
+	}
+}
+
+func TestPostgresServerPersistsActorRegistryAndDeactivationAcrossRestart(t *testing.T) {
+	baseDSN := strings.TrimSpace(os.Getenv("AGB_TEST_PG_DSN"))
+	if baseDSN == "" {
+		t.Skip("AGB_TEST_PG_DSN not set")
+	}
+	u, err := url.Parse(baseDSN)
+	if err != nil {
+		t.Fatalf("parse AGB_TEST_PG_DSN: %v", err)
+	}
+	ctx := context.Background()
+	dbName := fmt.Sprintf("agb_t_srv_act_%d_%d", os.Getpid(), srvTestDBSeq.Add(1))
+	pool, err := pgxpool.New(ctx, baseDSN)
+	if err != nil {
+		t.Fatalf("connect admin pool: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE DATABASE `+dbName); err != nil {
+		pool.Close()
+		t.Fatalf("CREATE DATABASE %s: %v", dbName, err)
+	}
+	pool.Close()
+	t.Cleanup(func() {
+		p, err := pgxpool.New(context.Background(), baseDSN)
+		if err != nil {
+			return
+		}
+		defer p.Close()
+		_, _ = p.Exec(context.Background(), `DROP DATABASE IF EXISTS `+dbName+` WITH (FORCE)`)
+	})
+	u.Path = "/" + dbName
+	dsn := u.String()
+
+	newCfg := func() *config.Config {
+		return &config.Config{
+			Addr:        "127.0.0.1:0",
+			DatabaseURL: dsn,
+			DBMaxConns:  8,
+			Token:       testToken,
+			Actors: []model.Actor{
+				{ID: "owner", Kind: model.ActorUser},
+				{ID: "worker", Kind: model.ActorAgent},
+			},
+		}
+	}
+
+	doOwner := func(base, method, path, payload string) *http.Response {
+		t.Helper()
+		var body io.Reader
+		if payload != "" {
+			body = bytes.NewBufferString(payload)
+		}
+		req, err := http.NewRequest(method, base+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("X-Actor", "owner")
+		req.Header.Set("X-Session-Id", "s-pg")
+		req.Header.Set("X-Client-Host", "desk")
+		if payload != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	srv1, err := New(newCfg(), Options{Version: "t-pg", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New PG server 1: %v", err)
+	}
+	addr1, err := srv1.Start()
+	if err != nil {
+		t.Fatalf("Start PG server 1: %v", err)
+	}
+	base1 := "http://" + addr1
+
+	// Unregistered agent is blocked on device authorization.
+	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 422 {
+		t.Fatalf("unregistered device auth = %d, want 422", resp.StatusCode)
+	}
+
+	// Register "newbot" and deactivate "worker".
+	resp = doOwner(base1, "POST", "/v1/actors", `{"id":"newbot","kind":"agent"}`)
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("POST /v1/actors = %d, want 201", resp.StatusCode)
+	}
+	resp = doOwner(base1, "PATCH", "/v1/actors/worker", `{"active":false}`)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("PATCH /v1/actors/worker = %d, want 200", resp.StatusCode)
+	}
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv1.Shutdown(shutCtx); err != nil {
+		t.Fatalf("srv1.Shutdown: %v", err)
+	}
+
+	// Restart with the SAME cfg.Actors (including "worker"): "newbot" must remain active
+	// and "worker" must remain deactivated.
+	srv2, err := New(newCfg(), Options{Version: "t-pg", Logger: slog.New(slog.NewJSONHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New PG server 2: %v", err)
+	}
+	addr2, err := srv2.Start()
+	if err != nil {
+		t.Fatalf("Start PG server 2: %v", err)
+	}
+	defer func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+	base2 := "http://" + addr2
+
+	// newbot can start device authorization after restart.
+	resp, err = http.Post(base2+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 201 {
+		t.Fatalf("registered newbot device auth after restart = %d, want 201", resp.StatusCode)
+	}
+
+	// worker stays deactivated (403 actor_inactive) after restart despite being in cfg.Actors.
+	resp, err = http.Post(base2+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"worker","client_host":"desk"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("deactivated worker device auth after restart = %d, want 403", resp.StatusCode)
+	}
+
+	// GET /v1/actors omits worker while ?include_inactive=true includes it with active=false.
+	resp = doOwner(base2, "GET", "/v1/actors", "")
+	var activeList struct {
+		Items []model.Actor `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&activeList); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	foundNewbot := false
+	for _, a := range activeList.Items {
+		if a.ID == "worker" {
+			t.Errorf("deactivated worker returned in GET /v1/actors after restart")
+		}
+		if a.ID == "newbot" && a.Active {
+			foundNewbot = true
+		}
+	}
+	if !foundNewbot {
+		t.Errorf("newbot missing from GET /v1/actors after restart: %+v", activeList.Items)
+	}
+
+	resp = doOwner(base2, "GET", "/v1/actors?include_inactive=true", "")
+	var allList struct {
+		Items []model.Actor `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&allList); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	foundInactiveWorker := false
+	for _, a := range allList.Items {
+		if a.ID == "worker" && !a.Active {
+			foundInactiveWorker = true
+		}
+	}
+	if !foundInactiveWorker {
+		t.Errorf("worker(active=false) missing from GET /v1/actors?include_inactive=true: %+v", allList.Items)
 	}
 }

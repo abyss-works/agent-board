@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useApi } from '@/app/state'
 import { QUERY_ROOT } from './queries'
-import type { ContextRequest, ContextResponse, EdgeCandidate, Epic, SpecRevision, SpecSummary, StageMilestone, StageStatus } from './context-types'
+import type { ContextRequest, ContextResponse, EdgeCandidate, Epic, SpecDocument, SpecRevision, SpecSummary, StageMilestone, StageStatus } from './context-types'
 import type { Page } from './types'
 
 /** 통합 조회는 POST지만 읽기 전용이다. 같은 질문은 질의 캐시로 다시 받지 않는다. */
@@ -43,6 +43,19 @@ export function useEpics(project: string | null) {
   })
 }
 
+export function epicQueryKey(key: string) {
+  return [QUERY_ROOT, 'epic', key] as const
+}
+
+export function useEpic(key: string) {
+  const api = useApi()
+  return useQuery<Epic>({
+    queryKey: epicQueryKey(key),
+    queryFn: ({ signal }) => api.get<Epic>(`/epics/${encodeURIComponent(key)}`, undefined, signal),
+    enabled: key !== '',
+  })
+}
+
 export function useStageMilestones(project: string | null) {
   const api = useApi()
   return useQuery({
@@ -67,6 +80,15 @@ export function useSpecs(project: string | null) {
     queryKey: [QUERY_ROOT, 'specs', project],
     queryFn: ({ signal }) => api.get<Page<SpecSummary>>(`/projects/${project}/specs`, { limit: 200 }, signal),
     enabled: project !== null,
+  })
+}
+
+export function useSpec(project: string, slug: string) {
+  const api = useApi()
+  return useQuery({
+    queryKey: [QUERY_ROOT, 'spec', project, slug],
+    queryFn: ({ signal }) => api.get<SpecDocument>(`/projects/${project}/specs/${encodeURIComponent(slug)}`, undefined, signal),
+    enabled: project !== '' && slug !== '',
   })
 }
 

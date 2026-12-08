@@ -123,31 +123,38 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 				return ErrProjectNotActive
 			}
 			now := s.now()
+			sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+			if err != nil {
+				return err
+			}
 			var docID int64
 			var createdAt time.Time
 			var createdBy string
+			var createdSessionID *int64
 			var archived bool
 			var created bool
 			var revNo int
 
 			err = tx.QueryRow(ctx,
-				`SELECT id, created_at, created_by, archived
+				`SELECT id, created_at, created_by, created_session_id, archived
 				 FROM spec_document
 				 WHERE project_id = $1 AND slug = $2
 				 FOR UPDATE`,
 				proj.ID, slug,
-			).Scan(&docID, &createdAt, &createdBy, &archived)
+			).Scan(&docID, &createdAt, &createdBy, &createdSessionID, &archived)
 			switch {
 			case errors.Is(err, pgx.ErrNoRows):
 				created = true
 				createdAt = now
 				createdBy = tr.Actor
+				pkCopy := sessionPK
+				createdSessionID = &pkCopy
 				revNo = 1
 				if err := tx.QueryRow(ctx,
-					`INSERT INTO spec_document (project_id, slug, kind, title, tags, archived, created_at, created_by, updated_at, updated_by)
-					 VALUES ($1, $2, $3, $4, $5::jsonb, FALSE, $6, $7, $6, $7)
+					`INSERT INTO spec_document (project_id, slug, kind, title, tags, archived, created_at, created_by, updated_at, updated_by, created_session_id, updated_session_id)
+					 VALUES ($1, $2, $3, $4, $5::jsonb, FALSE, $6, $7, $6, $7, $8, $8)
 					 RETURNING id`,
-					proj.ID, slug, kind, title, tagsJSON, now, tr.Actor,
+					proj.ID, slug, kind, title, tagsJSON, now, tr.Actor, sessionPK,
 				).Scan(&docID); err != nil {
 					return err
 				}
@@ -167,19 +174,19 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 			if err := tx.QueryRow(ctx,
 				`INSERT INTO spec_revision (
 					spec_document_id, revision_no, title, content, sha256, size_bytes,
-					change_summary, created_at, created_by, session_id, client_host
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+					change_summary, created_at, created_by, session_id, client_host, session_pk, user_id
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 				RETURNING id`,
 				docID, revNo, title, in.Content, hash, sizeBytes,
-				in.ChangeSummary, now, tr.Actor, tr.SessionID, tr.ClientHost,
+				in.ChangeSummary, now, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID,
 			).Scan(&revID); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx,
 				`UPDATE spec_document
-				 SET kind = $1, title = $2, tags = $3::jsonb, current_revision_id = $4, updated_at = $5, updated_by = $6
-				 WHERE id = $7`,
-				kind, title, tagsJSON, revID, now, tr.Actor, docID,
+				 SET kind = $1, title = $2, tags = $3::jsonb, current_revision_id = $4, updated_at = $5, updated_by = $6, updated_session_id = $7
+				 WHERE id = $8`,
+				kind, title, tagsJSON, revID, now, tr.Actor, sessionPK, docID,
 			); err != nil {
 				return err
 			}
@@ -189,7 +196,7 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 				"sha256":      makeChange(nil, hash),
 				"title":       makeChange(nil, title),
 			}
-			actID, err := insertDocumentActivityTx(ctx, tx, "spec", docID, tr, now, changes)
+			actID, err := insertDocumentActivityTx(ctx, tx, "spec", docID, tr, sessionPK, userID, now, changes)
 			if err != nil {
 				return err
 			}
@@ -205,6 +212,11 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 				return err
 			}
 			jobID, err := enqueueIngestJobTx(ctx, tx, model.IngestSourceSpec, docID, hash)
+			if err != nil {
+				return err
+			}
+			updPK := sessionPK
+			summaries, err := LoadSessionSummaries(ctx, tx, appendSessionID([]int64{updPK}, createdSessionID), now)
 			if err != nil {
 				return err
 			}
@@ -227,6 +239,8 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 					CreatedBy:         createdBy,
 					UpdatedAt:         model.NewTime(now),
 					UpdatedBy:         tr.Actor,
+					CreatedSession:    CloneSessionSummary(summaries, createdSessionID),
+					UpdatedSession:    CloneSessionSummary(summaries, &updPK),
 				},
 				Created:      created,
 				IngestJobID:  jobID,
@@ -248,10 +262,12 @@ func (s *Store) GetSpec(ctx context.Context, projectKey, slug string) (model.Spe
 	var tagsRaw []byte
 	var createdAt, updatedAt time.Time
 	var content string
+	var createdSessID, updatedSessID *int64
 	err := s.pool.QueryRow(ctx,
 		`SELECT d.id, p.key, d.slug, d.kind, d.title, d.tags,
 		        d.current_revision_id, r.revision_no, r.sha256, r.size_bytes, r.content,
-		        d.archived, d.created_at, d.created_by, d.updated_at, d.updated_by
+		        d.archived, d.created_at, d.created_by, d.updated_at, d.updated_by,
+		        d.created_session_id, d.updated_session_id
 		 FROM spec_document d
 		 JOIN project p ON p.id = d.project_id
 		 JOIN spec_revision r ON r.id = d.current_revision_id
@@ -261,6 +277,7 @@ func (s *Store) GetSpec(ctx context.Context, projectKey, slug string) (model.Spe
 		&d.ID, &d.Project, &d.Slug, &d.Kind, &d.Title, &tagsRaw,
 		&d.CurrentRevisionID, &d.CurrentRevisionNo, &d.SHA256, &d.SizeBytes, &content,
 		&d.Archived, &createdAt, &d.CreatedBy, &updatedAt, &d.UpdatedBy,
+		&createdSessID, &updatedSessID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return model.SpecDocument{}, ErrNotFound
@@ -272,6 +289,13 @@ func (s *Store) GetSpec(ctx context.Context, projectKey, slug string) (model.Spe
 	d.Content = &content
 	d.CreatedAt = model.NewTime(createdAt)
 	d.UpdatedAt = model.NewTime(updatedAt)
+	ids := appendSessionID(appendSessionID(nil, createdSessID), updatedSessID)
+	summaries, err := LoadSessionSummaries(ctx, s.pool, ids, s.now())
+	if err != nil {
+		return model.SpecDocument{}, err
+	}
+	d.CreatedSession = CloneSessionSummary(summaries, createdSessID)
+	d.UpdatedSession = CloneSessionSummary(summaries, updatedSessID)
 	return d, nil
 }
 
@@ -299,7 +323,8 @@ func (s *Store) ListSpecs(ctx context.Context, projectKey string, filter SpecFil
 	}
 	q := `SELECT d.id, p.key, d.slug, d.kind, d.title, d.tags,
 	             r.revision_no, r.sha256, r.size_bytes,
-	             d.archived, d.created_at, d.created_by, d.updated_at, d.updated_by` +
+	             d.archived, d.created_at, d.created_by, d.updated_at, d.updated_by,
+	             d.created_session_id, d.updated_session_id` +
 		fromClause + cond + ` ORDER BY d.updated_at DESC, d.id DESC`
 	if filter.Limit > 0 {
 		args = append(args, filter.Limit)
@@ -313,25 +338,49 @@ func (s *Store) ListSpecs(ctx context.Context, projectKey string, filter SpecFil
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-	items := []model.SpecSummary{}
+	type specRow struct {
+		summary          model.SpecSummary
+		createdSessionID *int64
+		updatedSessionID *int64
+	}
+	var scanned []specRow
+	var sessIDs []int64
 	for rows.Next() {
-		var d model.SpecSummary
+		var sr specRow
 		var tagsRaw []byte
 		var createdAt, updatedAt time.Time
 		if err := rows.Scan(
-			&d.ID, &d.Project, &d.Slug, &d.Kind, &d.Title, &tagsRaw,
-			&d.CurrentRevisionNo, &d.SHA256, &d.SizeBytes,
-			&d.Archived, &createdAt, &d.CreatedBy, &updatedAt, &d.UpdatedBy,
+			&sr.summary.ID, &sr.summary.Project, &sr.summary.Slug, &sr.summary.Kind, &sr.summary.Title, &tagsRaw,
+			&sr.summary.CurrentRevisionNo, &sr.summary.SHA256, &sr.summary.SizeBytes,
+			&sr.summary.Archived, &createdAt, &sr.summary.CreatedBy, &updatedAt, &sr.summary.UpdatedBy,
+			&sr.createdSessionID, &sr.updatedSessionID,
 		); err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		d.Tags = unmarshalStringArray(tagsRaw)
-		d.CreatedAt = model.NewTime(createdAt)
-		d.UpdatedAt = model.NewTime(updatedAt)
-		items = append(items, d)
+		sr.summary.Tags = unmarshalStringArray(tagsRaw)
+		sr.summary.CreatedAt = model.NewTime(createdAt)
+		sr.summary.UpdatedAt = model.NewTime(updatedAt)
+		sessIDs = appendSessionID(sessIDs, sr.createdSessionID)
+		sessIDs = appendSessionID(sessIDs, sr.updatedSessionID)
+		scanned = append(scanned, sr)
 	}
-	return items, total, rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	summaries, err := LoadSessionSummaries(ctx, s.pool, sessIDs, s.now())
+	if err != nil {
+		return nil, 0, err
+	}
+	items := make([]model.SpecSummary, len(scanned))
+	for i := range scanned {
+		it := scanned[i].summary
+		it.CreatedSession = CloneSessionSummary(summaries, scanned[i].createdSessionID)
+		it.UpdatedSession = CloneSessionSummary(summaries, scanned[i].updatedSessionID)
+		items[i] = it
+	}
+	return items, total, nil
 }
 
 // ListSpecRevisions returns all append-only revisions of a spec newest first.
@@ -350,7 +399,7 @@ func (s *Store) ListSpecRevisions(ctx context.Context, projectKey, slug string) 
 	}
 	rows, err := s.pool.Query(ctx,
 		`SELECT id, spec_document_id, revision_no, title, content, sha256, size_bytes,
-		        change_summary, created_at, created_by, session_id, client_host
+		        change_summary, created_at, created_by, session_id, client_host, user_id
 		 FROM spec_revision
 		 WHERE spec_document_id = $1
 		 ORDER BY revision_no DESC`, docID)
@@ -365,7 +414,7 @@ func (s *Store) ListSpecRevisions(ctx context.Context, projectKey, slug string) 
 		if err := rows.Scan(
 			&r.ID, &r.SpecDocumentID, &r.RevisionNo, &r.Title, &r.Content,
 			&r.SHA256, &r.SizeBytes, &r.ChangeSummary,
-			&createdAt, &r.CreatedBy, &r.SessionID, &r.ClientHost,
+			&createdAt, &r.CreatedBy, &r.SessionID, &r.ClientHost, &r.UserID,
 		); err != nil {
 			return nil, err
 		}
@@ -401,9 +450,13 @@ func (s *Store) SetSpecArchived(ctx context.Context, tr Trace, projectKey, slug 
 			return nil
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE spec_document SET archived = $1, updated_at = $2, updated_by = $3 WHERE id = $4`,
-			archived, now, tr.Actor, docID,
+			`UPDATE spec_document SET archived = $1, updated_at = $2, updated_by = $3, updated_session_id = $4 WHERE id = $5`,
+			archived, now, tr.Actor, sessionPK, docID,
 		); err != nil {
 			return err
 		}
@@ -413,7 +466,7 @@ func (s *Store) SetSpecArchived(ctx context.Context, tr Trace, projectKey, slug 
 		); err != nil {
 			return err
 		}
-		actID, err := insertDocumentActivityTx(ctx, tx, "spec", docID, tr, now, map[string]model.Change{
+		actID, err := insertDocumentActivityTx(ctx, tx, "spec", docID, tr, sessionPK, userID, now, map[string]model.Change{
 			"archived": makeChange(curArchived, archived),
 		})
 		if err != nil {

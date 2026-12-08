@@ -18,7 +18,9 @@ const issueCols = `i.id, i.project_id, p.key, i.number, i.key, i.epic_id, e.key,
 	i.recheck_condition, i.decision_needed, i.status_reason,
 	i.verification_state, i.verification_note, i.verified_at, i.verified_by,
 	i.version, i.created_at, i.updated_at, i.closed_at,
-	i.status_changed_at, i.status_changed_by, i.created_by, i.updated_by, e.source_issue_key`
+	i.status_changed_at, i.status_changed_by, i.created_by, i.updated_by, e.source_issue_key,
+	i.created_session_id, i.updated_session_id, i.last_worked_session_id,
+	i.completed_session_id, i.status_changed_session_id, i.verified_session_id`
 
 const issueFrom = ` FROM issue i
 	JOIN project p ON p.id = i.project_id
@@ -26,8 +28,14 @@ const issueFrom = ` FROM issue i
 	LEFT JOIN milestone m ON m.id = i.milestone_id`
 
 type issueRow struct {
-	detail    IssueDetail
-	projectID int64
+	detail                 IssueDetail
+	projectID              int64
+	createdSessionID       *int64
+	updatedSessionID       *int64
+	lastWorkedSessionID    *int64
+	completedSessionID     *int64
+	statusChangedSessionID *int64
+	verifiedSessionID      *int64
 }
 
 func scanIssueRow(row pgx.Row) (issueRow, error) { return scanIssueRowExtra(row) }
@@ -48,6 +56,8 @@ func scanIssueRowExtra(row pgx.Row, extra ...any) (issueRow, error) {
 		&r.detail.Version, &createdAt, &updatedAt, &closedAt,
 		&statusChangedAt, &r.detail.StatusChangedBy, &r.detail.CreatedBy, &r.detail.UpdatedBy,
 		&epicSource,
+		&r.createdSessionID, &r.updatedSessionID, &r.lastWorkedSessionID,
+		&r.completedSessionID, &r.statusChangedSessionID, &r.verifiedSessionID,
 	}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		return issueRow{}, err
@@ -71,9 +81,65 @@ func scanIssueRowExtra(row pgx.Row, extra ...any) (issueRow, error) {
 	return r, nil
 }
 
-type pgQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+type pgQuerier = Querier
+
+func hydrateIssueSessions(ctx context.Context, q pgQuerier, rows []*issueRow, now time.Time) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	issueIDs := make([]int64, len(rows))
+	sessIDs := make([]int64, 0, len(rows)*7)
+	for i, r := range rows {
+		issueIDs[i] = r.detail.ID
+		sessIDs = appendSessionID(sessIDs, r.createdSessionID)
+		sessIDs = appendSessionID(sessIDs, r.updatedSessionID)
+		sessIDs = appendSessionID(sessIDs, r.lastWorkedSessionID)
+		sessIDs = appendSessionID(sessIDs, r.completedSessionID)
+		sessIDs = appendSessionID(sessIDs, r.statusChangedSessionID)
+		sessIDs = appendSessionID(sessIDs, r.verifiedSessionID)
+	}
+	claimedByIssue := make(map[int64]*int64)
+	claimRows, err := q.Query(ctx,
+		`SELECT ic.issue_id, COALESCE(ic.session_pk, s.id)
+		 FROM issue_claim ic
+		 LEFT JOIN session s ON ic.session_pk IS NULL AND s.actor_id = ic.actor_id AND s.session_id = ic.session_id
+		 WHERE ic.issue_id = ANY($1) AND ic.released_at IS NULL
+		 ORDER BY ic.id DESC`, issueIDs)
+	if err != nil {
+		return err
+	}
+	for claimRows.Next() {
+		var iid int64
+		var spk *int64
+		if err := claimRows.Scan(&iid, &spk); err != nil {
+			claimRows.Close()
+			return err
+		}
+		if _, exists := claimedByIssue[iid]; !exists && spk != nil && *spk > 0 {
+			id := *spk
+			claimedByIssue[iid] = &id
+			sessIDs = append(sessIDs, id)
+		}
+	}
+	claimRows.Close()
+	if err := claimRows.Err(); err != nil {
+		return err
+	}
+
+	summaries, err := LoadSessionSummaries(ctx, q, sessIDs, now)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		r.detail.CreatedSession = CloneSessionSummary(summaries, r.createdSessionID)
+		r.detail.UpdatedSession = CloneSessionSummary(summaries, r.updatedSessionID)
+		r.detail.ClaimedSession = CloneSessionSummary(summaries, claimedByIssue[r.detail.ID])
+		r.detail.LastWorkedSession = CloneSessionSummary(summaries, r.lastWorkedSessionID)
+		r.detail.CompletedSession = CloneSessionSummary(summaries, r.completedSessionID)
+		r.detail.StatusChangedSession = CloneSessionSummary(summaries, r.statusChangedSessionID)
+		r.detail.VerifiedSession = CloneSessionSummary(summaries, r.verifiedSessionID)
+	}
+	return nil
 }
 
 func hydrateIssueCollections(ctx context.Context, q pgQuerier, details []*IssueDetail) error {
@@ -88,6 +154,8 @@ func hydrateIssueCollections(ctx context.Context, q pgQuerier, details []*IssueD
 		d.Labels = []string{}
 		d.Refs = []string{}
 		d.DependsOn = []string{}
+		d.WorkSpanCount = 0
+		d.GitCommitCount = 0
 	}
 	rows, err := q.Query(ctx, `SELECT issue_id, label FROM issue_label WHERE issue_id = ANY($1) ORDER BY label ASC`, ids)
 	if err != nil {
@@ -150,7 +218,33 @@ func hydrateIssueCollections(ctx context.Context, q pgQuerier, details []*IssueD
 		}
 	}
 	depRows.Close()
-	return depRows.Err()
+	if err := depRows.Err(); err != nil {
+		return err
+	}
+
+	spanRows, err := q.Query(ctx,
+		`SELECT ws.issue_id, COUNT(DISTINCT ws.id)::int, COALESCE(SUM(r.commit_count), 0)::int
+		 FROM work_span ws
+		 LEFT JOIN work_span_git_range r ON r.span_id = ws.id
+		 WHERE ws.issue_id = ANY($1)
+		 GROUP BY ws.issue_id`, ids)
+	if err != nil {
+		return err
+	}
+	for spanRows.Next() {
+		var iid int64
+		var spanCount, commitCount int
+		if err := spanRows.Scan(&iid, &spanCount, &commitCount); err != nil {
+			spanRows.Close()
+			return err
+		}
+		if d := byID[iid]; d != nil {
+			d.WorkSpanCount = spanCount
+			d.GitCommitCount = commitCount
+		}
+	}
+	spanRows.Close()
+	return spanRows.Err()
 }
 
 func checkEpicForIssueTx(ctx context.Context, tx pgx.Tx, projectID, epicID int64) error {
@@ -249,16 +343,33 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 			return err
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var closedAt *time.Time
 		if cand.Status.Closed() {
 			closedAt = &now
 		}
 		var verifiedAt *time.Time
 		var verifiedBy *string
+		var verifiedSessionID *int64
 		if cand.VerificationState == model.VerificationVerified {
 			verifiedAt = &now
 			actor := tr.Actor
 			verifiedBy = &actor
+			pk := sessionPK
+			verifiedSessionID = &pk
+		}
+		var lastWorkedSessionID *int64
+		if cand.Status == model.StatusDoing {
+			pk := sessionPK
+			lastWorkedSessionID = &pk
+		}
+		var completedSessionID *int64
+		if cand.Status == model.StatusDone || cand.Status == model.StatusReview {
+			pk := sessionPK
+			completedSessionID = &pk
 		}
 		issueKey := model.IssueKey(projectKey, nextNum)
 		var issueID int64
@@ -269,20 +380,25 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 				recheck_condition, decision_needed, status_reason,
 				verification_state, verification_note, verified_at, verified_by,
 				version, created_at, updated_at, closed_at,
-				status_changed_at, status_changed_by, created_by, updated_by
+				status_changed_at, status_changed_by, created_by, updated_by,
+				created_session_id, updated_session_id, last_worked_session_id,
+				completed_session_id, status_changed_session_id, verified_session_id
 			) VALUES (
 				$1, $2, $3, $4, $5,
 				$6, $7, $8, $9, $10,
 				$11, $12, NULL,
 				$13, $14, $15, $16,
 				1, $17, $17, $18,
-				$17, $19, $19, $19
+				$17, $19, $19, $19,
+				$20, $20, $21,
+				$22, $20, $23
 			) RETURNING id`,
 			projectID, nextNum, issueKey, in.EpicID, in.MilestoneID,
 			cand.Title, cand.Body, string(cand.Type), string(cand.Status), string(cand.Priority),
 			cand.RecheckCondition, cand.DecisionNeeded,
 			string(cand.VerificationState), cand.VerificationNote, verifiedAt, verifiedBy,
 			now, closedAt, tr.Actor,
+			sessionPK, lastWorkedSessionID, completedSessionID, verifiedSessionID,
 		).Scan(&issueID); err != nil {
 			return err
 		}
@@ -326,10 +442,10 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 		}
 		var actID int64
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, changes)
-			 VALUES ($1, 'created', $2, $3, $4, $5, $6::jsonb)
+			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, session_pk, user_id, at, changes)
+			 VALUES ($1, 'created', $2, $3, $4, $5, $6, $7, $8::jsonb)
 			 RETURNING id`,
-			issueID, tr.Actor, tr.SessionID, tr.ClientHost, now, string(changesJSON),
+			issueID, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, now, string(changesJSON),
 		).Scan(&actID); err != nil {
 			return err
 		}
@@ -338,6 +454,11 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 			"activity_id": actID,
 		}); err != nil {
 			return err
+		}
+		if cand.Status == model.StatusDoing {
+			if _, err := insertIssueClaimTx(ctx, tx, events, projectID, projectKey, issueID, issueKey, tr, sessionPK, userID, nil, now); err != nil {
+				return err
+			}
 		}
 		jobID, err := enqueueIngestJobTx(ctx, tx, model.IngestSourceIssue, issueID, issueContentHash(cand.Title, cand.Body, cand.Labels, cand.Refs))
 		if err != nil {
@@ -348,6 +469,9 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 			return err
 		}
 		if err := hydrateIssueCollections(ctx, tx, []*IssueDetail{&row.detail}); err != nil {
+			return err
+		}
+		if err := hydrateIssueSessions(ctx, tx, []*issueRow{&row}, now); err != nil {
 			return err
 		}
 		res = IssueWriteResult{Issue: row.detail, IngestJobID: jobID}
@@ -366,6 +490,9 @@ func (s *Store) GetIssue(ctx context.Context, key string) (IssueDetail, error) {
 		return IssueDetail{}, err
 	}
 	if err := hydrateIssueCollections(ctx, s.pool, []*IssueDetail{&row.detail}); err != nil {
+		return IssueDetail{}, err
+	}
+	if err := hydrateIssueSessions(ctx, s.pool, []*issueRow{&row}, s.now()); err != nil {
 		return IssueDetail{}, err
 	}
 	return row.detail, nil
@@ -448,23 +575,34 @@ func (s *Store) ListIssues(ctx context.Context, projectKey string, filter IssueF
 		return nil, 0, err
 	}
 	defer rows.Close()
-	items := []IssueDetail{}
+	var scanned []issueRow
 	for rows.Next() {
 		r, err := scanIssueRow(rows)
 		if err != nil {
+			rows.Close()
 			return nil, 0, err
 		}
-		items = append(items, r.detail)
+		scanned = append(scanned, r)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	ptrs := make([]*IssueDetail, len(items))
-	for i := range items {
-		ptrs[i] = &items[i]
+	ptrs := make([]*IssueDetail, len(scanned))
+	rowPtrs := make([]*issueRow, len(scanned))
+	for i := range scanned {
+		ptrs[i] = &scanned[i].detail
+		rowPtrs[i] = &scanned[i]
 	}
 	if err := hydrateIssueCollections(ctx, s.pool, ptrs); err != nil {
 		return nil, 0, err
+	}
+	if err := hydrateIssueSessions(ctx, s.pool, rowPtrs, s.now()); err != nil {
+		return nil, 0, err
+	}
+	items := make([]IssueDetail, len(scanned))
+	for i := range scanned {
+		items[i] = scanned[i].detail
 	}
 	return items, total, nil
 }
@@ -635,23 +773,85 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 				"reason": forcedReason,
 			})
 		}
-		if len(changes) == 0 {
-			res = IssueWriteResult{Issue: cur}
+		statusChanged := cur.Status != next.Status
+		wantDoing := patch.Status != nil && *patch.Status == model.StatusDoing
+		if len(changes) == 0 && !wantDoing {
+			if err := hydrateIssueSessions(ctx, tx, []*issueRow{&curRow}, s.now()); err != nil {
+				return err
+			}
+			res = IssueWriteResult{Issue: curRow.detail}
 			return nil
 		}
 
 		now := s.now()
+		var openClaim *pgOpenClaim
+		var openValid bool
+		if statusChanged || wantDoing {
+			openClaim, err = getOpenClaimTx(ctx, tx, cur.ID)
+			if err != nil {
+				return err
+			}
+			if openClaim != nil {
+				openValid = openClaim.validAt(now)
+			}
+		}
+
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
+
+		if statusChanged || wantDoing {
+			var actorKindStr string
+			if err := tx.QueryRow(ctx, `SELECT kind FROM actor WHERE id = $1`, tr.Actor).Scan(&actorKindStr); err != nil {
+				return err
+			}
+			var claimReason *string
+			if statusChanged {
+				claimReason = reason
+			}
+			if err := syncClaimOnStatusChangeTx(
+				ctx, tx, events, curRow.projectID, cur.Project, cur.ID, cur.Key,
+				tr, model.ActorKind(actorKindStr), sessionPK, userID,
+				next.Status, claimReason, openClaim, openValid, now,
+			); err != nil {
+				return err
+			}
+		}
+
+		if len(changes) == 0 {
+			if _, err := tx.Exec(ctx, `UPDATE issue SET last_worked_session_id = $1 WHERE id = $2`, sessionPK, cur.ID); err != nil {
+				return err
+			}
+			updated, err := scanIssueRow(tx.QueryRow(ctx, `SELECT `+issueCols+issueFrom+` WHERE i.id = $1`, cur.ID))
+			if err != nil {
+				return err
+			}
+			if err := hydrateIssueCollections(ctx, tx, []*IssueDetail{&updated.detail}); err != nil {
+				return err
+			}
+			if err := hydrateIssueSessions(ctx, tx, []*issueRow{&updated}, now); err != nil {
+				return err
+			}
+			res = IssueWriteResult{Issue: updated.detail}
+			return nil
+		}
+
 		statusChangedAt := cur.StatusChangedAt.Time()
 		statusChangedBy := cur.StatusChangedBy
+		statusChangedSessionID := curRow.statusChangedSessionID
 		statusReason := cur.StatusReason
 		var closedAt *time.Time
 		if cur.ClosedAt != nil {
 			t := cur.ClosedAt.Time()
 			closedAt = &t
 		}
-		if cur.Status != next.Status {
+		completedSessionID := curRow.completedSessionID
+		if statusChanged {
 			statusChangedAt = now
 			statusChangedBy = tr.Actor
+			pk := sessionPK
+			statusChangedSessionID = &pk
 			statusReason = reason
 			switch {
 			case !next.Status.Closed():
@@ -659,6 +859,17 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 			case !cur.Status.Closed() || closedAt == nil:
 				closedAt = &now
 			}
+			if next.Status == model.StatusDone || next.Status == model.StatusReview {
+				cpk := sessionPK
+				completedSessionID = &cpk
+			} else {
+				completedSessionID = nil
+			}
+		}
+		lastWorkedSessionID := curRow.lastWorkedSessionID
+		if cur.Status == model.StatusDoing || next.Status == model.StatusDoing {
+			lpk := sessionPK
+			lastWorkedSessionID = &lpk
 		}
 		var verifiedAt *time.Time
 		if cur.VerifiedAt != nil {
@@ -666,14 +877,18 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 			verifiedAt = &t
 		}
 		verifiedBy := cur.VerifiedBy
+		verifiedSessionID := curRow.verifiedSessionID
 		if cur.VerificationState != next.VerificationState {
 			if next.VerificationState == model.VerificationVerified {
 				verifiedAt = &now
 				a := tr.Actor
 				verifiedBy = &a
+				vpk := sessionPK
+				verifiedSessionID = &vpk
 			} else {
 				verifiedAt = nil
 				verifiedBy = nil
+				verifiedSessionID = nil
 			}
 		}
 
@@ -684,13 +899,17 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 				recheck_condition = $8, decision_needed = $9, status_reason = $10,
 				verification_state = $11, verification_note = $12, verified_at = $13, verified_by = $14,
 				version = version + 1, updated_at = $15, closed_at = $16,
-				status_changed_at = $17, status_changed_by = $18, updated_by = $19
-			 WHERE id = $20`,
+				status_changed_at = $17, status_changed_by = $18, updated_by = $19,
+				updated_session_id = $20, last_worked_session_id = $21,
+				completed_session_id = $22, status_changed_session_id = $23, verified_session_id = $24
+			 WHERE id = $25`,
 			next.EpicID, next.Milestone, next.Title, next.Body,
 			string(next.Type), string(next.Status), string(next.Priority),
 			next.RecheckCondition, next.DecisionNeeded, statusReason,
 			string(next.VerificationState), next.VerificationNote, verifiedAt, verifiedBy,
-			now, closedAt, statusChangedAt, statusChangedBy, tr.Actor, cur.ID,
+			now, closedAt, statusChangedAt, statusChangedBy, tr.Actor,
+			sessionPK, lastWorkedSessionID, completedSessionID, statusChangedSessionID, verifiedSessionID,
+			cur.ID,
 		); err != nil {
 			return err
 		}
@@ -727,10 +946,10 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 		}
 		var actID int64
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, changes)
-			 VALUES ($1, 'updated', $2, $3, $4, $5, $6::jsonb)
+			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, session_pk, user_id, at, changes)
+			 VALUES ($1, 'updated', $2, $3, $4, $5, $6, $7, $8::jsonb)
 			 RETURNING id`,
-			cur.ID, tr.Actor, tr.SessionID, tr.ClientHost, now, string(changesJSON),
+			cur.ID, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, now, string(changesJSON),
 		).Scan(&actID); err != nil {
 			return err
 		}
@@ -749,6 +968,9 @@ func (s *Store) UpdateIssue(ctx context.Context, tr Trace, key string, expectedV
 			return err
 		}
 		if err := hydrateIssueCollections(ctx, tx, []*IssueDetail{&updated.detail}); err != nil {
+			return err
+		}
+		if err := hydrateIssueSessions(ctx, tx, []*issueRow{&updated}, now); err != nil {
 			return err
 		}
 		res = IssueWriteResult{Issue: updated.detail, IngestJobID: jobID}
@@ -801,7 +1023,10 @@ func (s *Store) setIssueVerificationState(ctx context.Context, tr Trace, key str
 			return violation("verification_state", "invalid_value", "검증이 필요하지 않은 이슈입니다.")
 		}
 		if cur.VerificationState == target {
-			out = cur
+			if err := hydrateIssueSessions(ctx, tx, []*issueRow{&curRow}, s.now()); err != nil {
+				return err
+			}
+			out = curRow.detail
 			return nil
 		}
 		var projectStatus string
@@ -812,19 +1037,34 @@ func (s *Store) setIssueVerificationState(ctx context.Context, tr Trace, key str
 			return ErrProjectNotActive
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var verifiedAt *time.Time
 		var verifiedBy *string
+		var verifiedSessionID *int64
 		if target == model.VerificationVerified {
 			verifiedAt = &now
 			actor := tr.Actor
 			verifiedBy = &actor
+			vpk := sessionPK
+			verifiedSessionID = &vpk
+		}
+		lastWorkedSessionID := curRow.lastWorkedSessionID
+		if cur.Status == model.StatusDoing {
+			lpk := sessionPK
+			lastWorkedSessionID = &lpk
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE issue
 			 SET verification_state = $1, verified_at = $2, verified_by = $3,
-			     version = version + 1, updated_at = $4, updated_by = $5
-			 WHERE id = $6`,
-			string(target), verifiedAt, verifiedBy, now, tr.Actor, cur.ID,
+			     verified_session_id = $4, version = version + 1,
+			     updated_at = $5, updated_by = $6, updated_session_id = $7,
+			     last_worked_session_id = $8
+			 WHERE id = $9`,
+			string(target), verifiedAt, verifiedBy, verifiedSessionID,
+			now, tr.Actor, sessionPK, lastWorkedSessionID, cur.ID,
 		); err != nil {
 			return err
 		}
@@ -837,10 +1077,10 @@ func (s *Store) setIssueVerificationState(ctx context.Context, tr Trace, key str
 		}
 		var actID int64
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, changes)
-			 VALUES ($1, 'updated', $2, $3, $4, $5, $6::jsonb)
+			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, session_pk, user_id, at, changes)
+			 VALUES ($1, 'updated', $2, $3, $4, $5, $6, $7, $8::jsonb)
 			 RETURNING id`,
-			cur.ID, tr.Actor, tr.SessionID, tr.ClientHost, now, string(changesJSON),
+			cur.ID, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, now, string(changesJSON),
 		).Scan(&actID); err != nil {
 			return err
 		}
@@ -858,6 +1098,9 @@ func (s *Store) setIssueVerificationState(ctx context.Context, tr Trace, key str
 			return err
 		}
 		if err := hydrateIssueCollections(ctx, tx, []*IssueDetail{&updated.detail}); err != nil {
+			return err
+		}
+		if err := hydrateIssueSessions(ctx, tx, []*issueRow{&updated}, now); err != nil {
 			return err
 		}
 		out = updated.detail
@@ -892,12 +1135,12 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 	var res ActivityWriteResult
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
 		var issueID, projectID int64
-		var projectKey, projectStatus string
+		var issueStatus, projectKey, projectStatus string
 		err := tx.QueryRow(ctx,
-			`SELECT i.id, i.project_id, p.key, p.status
+			`SELECT i.id, i.project_id, i.status, p.key, p.status
 			 FROM issue i JOIN project p ON p.id = i.project_id
-			 WHERE i.key = $1`, issueKey,
-		).Scan(&issueID, &projectID, &projectKey, &projectStatus)
+			 WHERE i.key = $1 FOR UPDATE OF i`, issueKey,
+		).Scan(&issueID, &projectID, &issueStatus, &projectKey, &projectStatus)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -908,6 +1151,10 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 			return ErrProjectNotActive
 		}
 		now := s.now()
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, now)
+		if err != nil {
+			return err
+		}
 		var ck *string
 		if in.CommentKind != nil {
 			s := string(*in.CommentKind)
@@ -916,12 +1163,27 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 		body, rawBody := EncodeActivityBody(&in.Body)
 		var actID int64
 		if err := tx.QueryRow(ctx,
-			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, at, body, body_raw, summary, comment_kind)
-			 VALUES ($1, 'commented', $2, $3, $4, $5, $6, $7, $8, $9)
+			`INSERT INTO activity (issue_id, kind, actor_id, session_id, client_host, session_pk, user_id, at, body, body_raw, summary, comment_kind)
+			 VALUES ($1, 'commented', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			 RETURNING id`,
-			issueID, tr.Actor, tr.SessionID, tr.ClientHost, now, body, rawBody, in.Summary, ck,
+			issueID, tr.Actor, tr.SessionID, tr.ClientHost, sessionPK, userID, now, body, rawBody, in.Summary, ck,
 		).Scan(&actID); err != nil {
 			return err
+		}
+		if model.IssueStatus(issueStatus) == model.StatusDoing {
+			if _, err := tx.Exec(ctx,
+				`UPDATE issue SET updated_at = $1, updated_by = $2, updated_session_id = $3, last_worked_session_id = $3 WHERE id = $4`,
+				now, tr.Actor, sessionPK, issueID,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(ctx,
+				`UPDATE issue SET updated_at = $1, updated_by = $2, updated_session_id = $3 WHERE id = $4`,
+				now, tr.Actor, sessionPK, issueID,
+			); err != nil {
+				return err
+			}
 		}
 		pk := projectKey
 		if err := emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventIssueCommented, issueKey, tr.Actor, tr.SessionID, map[string]any{
@@ -942,6 +1204,7 @@ func (s *Store) AddComment(ctx context.Context, tr Trace, issueKey string, in Ad
 				Actor:       tr.Actor,
 				SessionID:   tr.SessionID,
 				ClientHost:  tr.ClientHost,
+				UserID:      userID,
 				At:          model.NewTime(now),
 				Summary:     in.Summary,
 				CommentKind: in.CommentKind,
@@ -975,7 +1238,7 @@ func (s *Store) ListIssueActivities(ctx context.Context, issueKey string, limit,
 		limit = 50
 	}
 	rows, err := s.pool.Query(ctx,
-		`SELECT id, kind, actor_id, session_id, client_host, at, changes,
+		`SELECT id, kind, actor_id, session_id, client_host, user_id, at, changes,
 		        COALESCE(body_raw, convert_to(body, 'UTF8')), summary, comment_kind
 		 FROM activity
 		 WHERE issue_id = $1
@@ -993,7 +1256,7 @@ func (s *Store) ListIssueActivities(ctx context.Context, issueKey string, limit,
 		var changesRaw, body []byte
 		var commentKind *string
 		if err := rows.Scan(
-			&a.ID, &kind, &a.Actor, &a.SessionID, &a.ClientHost, &at,
+			&a.ID, &kind, &a.Actor, &a.SessionID, &a.ClientHost, &a.UserID, &at,
 			&changesRaw, &body, &a.Summary, &commentKind,
 		); err != nil {
 			return nil, 0, err

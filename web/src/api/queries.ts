@@ -1,22 +1,34 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BASE_URL, useApi } from '@/app/state'
 import { milestoneListParams, normalizeMilestone } from '@/lib/milestones'
-import { issueListQuery, type IssueListFilters, type SessionListParams } from './client'
+import {
+  issueListQuery,
+  type IssueListFilters,
+  type MessageListParams,
+  type RecordListParams,
+  type SessionListParams,
+  type WorkSpanListParams,
+} from './client'
 import type {
   Activity,
-  Actor,
+  ActorCreate,
+  ActorPatch,
   ActorToken,
   ActorTokenFilter,
   Agenda,
   Board,
+  CommitLookupResponse,
   DeviceAuthorization,
   DeviceAuthorizationPatch,
+  EpicWorkSpan,
   Health,
   Issue,
   IssueCreate,
   IssuePatch,
   IssueSummary,
   LabelCount,
+  Message,
+  MessageRead,
   Milestone,
   MilestoneCreate,
   MilestonePatch,
@@ -34,6 +46,7 @@ import type {
   TopicCreate,
   TopicPatch,
   TopicStatus,
+  WorkSpan,
 } from './types'
 
 /** 모든 질의 키는 이 값으로 시작한다. 쓰기 뒤 이 값으로 모든 조회를 다시 불러온다. */
@@ -43,7 +56,7 @@ export const QUERY_ROOT = 'agb'
 export function useHealth(poll = false) {
   return useQuery({
     queryKey: [QUERY_ROOT, 'health'],
-    queryFn: async ({ signal }): Promise<Health & { milestone_target_dates?: boolean }> => {
+    queryFn: async ({ signal }): Promise<Health> => {
       const res = await fetch(`${BASE_URL}/v1/health`, { signal })
       if (!res.ok || !(res.headers.get('content-type') ?? '').includes('application/json')) throw new Error(`HTTP ${res.status}`)
       return await res.json()
@@ -116,6 +129,121 @@ export function useIssueActivity(key: string) {
   return useQuery({
     queryKey: [QUERY_ROOT, 'issue-activity', key],
     queryFn: ({ signal }) => api.get<Page<Activity>>(`/issues/${key}/activity`, { limit: 200 }, signal),
+  })
+}
+
+export function issueSpansQueryKey(key: string, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'issue-spans', key, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 이슈 소속 작업 구간과 Git 커밋 타임라인 조회. */
+export function useIssueSpans(key: string, params?: WorkSpanListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery<Page<WorkSpan>>({
+    queryKey: issueSpansQueryKey(key, params),
+    queryFn: ({ signal }) => api.listIssueSpans(key, params, signal),
+    enabled: key !== '' && (options?.enabled ?? true),
+  })
+}
+
+export function epicSpansQueryKey(key: string, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'epic-spans', key, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 에픽 소속 이슈의 작업 구간 롤업 타임라인 조회. */
+export function useEpicSpans(key: string, params?: WorkSpanListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery<Page<EpicWorkSpan>>({
+    queryKey: epicSpansQueryKey(key, params),
+    queryFn: ({ signal }) => api.listEpicSpans(key, params, signal),
+    enabled: key !== '' && (options?.enabled ?? true),
+  })
+}
+
+export function sessionSpansQueryKey(actor: string | null, sessionId: string | null, params?: WorkSpanListParams) {
+  return [QUERY_ROOT, 'session-spans', actor, sessionId, params?.limit ?? null, params?.offset ?? null] as const
+}
+
+/** 세션별 작업 구간 목록 조회. */
+export function useSessionSpans(
+  actor: string | null,
+  sessionId: string | null,
+  params?: WorkSpanListParams,
+  options?: { enabled?: boolean },
+) {
+  const api = useApi()
+  return useQuery<Page<WorkSpan>>({
+    queryKey: sessionSpansQueryKey(actor, sessionId, params),
+    queryFn: ({ signal }) => api.listSessionSpans(actor!, sessionId!, params, signal),
+    enabled: actor !== null && sessionId !== null && (options?.enabled ?? true),
+  })
+}
+
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/
+
+export function commitLookupQueryKey(sha: string | null, repo?: string | null) {
+  return [QUERY_ROOT, 'commit-lookup', sha?.trim().toLowerCase() || null, repo?.trim() || null] as const
+}
+
+/** 커밋 SHA 접두사(7~40자 16진수) 역조회. */
+export function useCommitLookup(sha: string | null, repo?: string | null, options?: { enabled?: boolean }) {
+  const api = useApi()
+  const normalizedSha = sha?.trim().toLowerCase() ?? ''
+  const normalizedRepo = repo?.trim() || null
+  return useQuery<CommitLookupResponse>({
+    queryKey: commitLookupQueryKey(normalizedSha || null, normalizedRepo),
+    queryFn: ({ signal }) => api.lookupCommit(normalizedSha, normalizedRepo ? { repo: normalizedRepo } : undefined, signal),
+    enabled: COMMIT_SHA_RE.test(normalizedSha) && (options?.enabled ?? true),
+  })
+}
+
+export function messagesQueryKey(project: string | null, params?: MessageListParams) {
+  return [
+    QUERY_ROOT,
+    'messages',
+    project,
+    params?.to?.trim() || null,
+    params?.to_role?.trim() || null,
+    params?.unread_by?.trim() || null,
+    params?.issue?.trim() || null,
+    params?.all ?? null,
+    params?.limit ?? null,
+    params?.offset ?? null,
+  ] as const
+}
+
+/** 프로젝트 메시지 목록 조회. 프로젝트를 고르지 않으면 부르지 않는다. */
+export function useMessages(project: string | null, params?: MessageListParams) {
+  const api = useApi()
+  return useQuery<Page<Message>>({
+    queryKey: messagesQueryKey(project, params),
+    queryFn: ({ signal }) => api.listMessages(project!, params, signal),
+    placeholderData: keepPreviousData,
+    enabled: project !== null,
+  })
+}
+
+export function messageQueryKey(id: number | null) {
+  return [QUERY_ROOT, 'message', id] as const
+}
+
+/** 메시지 단건 조회(본문·읽음 목록·답글 포함). */
+export function useMessage(id: number | null) {
+  const api = useApi()
+  return useQuery<Message>({
+    queryKey: messageQueryKey(id),
+    queryFn: ({ signal }) => api.getMessage(id!, signal),
+    enabled: id !== null,
+  })
+}
+
+/** 메시지 확인 표시. 성공 시 전체 조회 캐시를 무효화한다. */
+export function useAckMessage() {
+  const api = useApi()
+  const invalidate = useInvalidateAll()
+  return useMutation<MessageRead, unknown, { id: number; reader: string }>({
+    mutationFn: ({ id, reader }) => api.ackMessage(id, reader),
+    onSuccess: () => invalidate(),
   })
 }
 
@@ -194,13 +322,38 @@ export interface DocumentFilters {
 }
 
 /** GET /v1/documents. q가 있으면 관련도 순이고 스니펫이 붙는다. 없으면 날짜 최신 먼저다. 종류·상태는 쉼표 OR. */
-export function useDocuments(f: DocumentFilters) {
+export function useDocuments(f: DocumentFilters, options?: { enabled?: boolean }) {
   const api = useApi()
   const params = { project: f.project, q: f.q, kind: f.kind.join(','), state: f.state.join(','), limit: 200 }
   return useQuery({
     queryKey: [QUERY_ROOT, 'documents', params],
     queryFn: ({ signal }) => api.get<Page<RecordDocument>>('/documents', params, signal),
     placeholderData: keepPreviousData,
+    enabled: options?.enabled ?? true,
+  })
+}
+
+export function recordsQueryKey(project: string | null, params?: RecordListParams) {
+  return [
+    QUERY_ROOT,
+    'records',
+    project,
+    Array.isArray(params?.kind) ? params.kind.join(',') : (params?.kind ?? null),
+    params?.session?.trim() || null,
+    params?.include_archived ?? null,
+    params?.limit ?? null,
+    params?.offset ?? null,
+  ] as const
+}
+
+/** GET /v1/projects/{key}/records. 세션 필터(?session=)를 지원한다. */
+export function useRecords(project: string | null, params?: RecordListParams, options?: { enabled?: boolean }) {
+  const api = useApi()
+  return useQuery({
+    queryKey: recordsQueryKey(project, params),
+    queryFn: ({ signal }) => api.listRecords(project!, params, signal),
+    placeholderData: keepPreviousData,
+    enabled: project !== null && (options?.enabled ?? true),
   })
 }
 
@@ -266,17 +419,37 @@ export function useTemplates() {
   })
 }
 
-export function actorsQueryKey() {
-  return [QUERY_ROOT, 'actors'] as const
+export const ACTORS_QUERY_PREFIX = [QUERY_ROOT, 'actors'] as const
+
+export function actorsQueryKey(includeInactive = false) {
+  return includeInactive ? ([QUERY_ROOT, 'actors', 'all'] as const) : ([QUERY_ROOT, 'actors'] as const)
 }
 
-export function useActors() {
+export function useActors(includeInactive = false) {
   const api = useApi()
   return useQuery({
-    queryKey: actorsQueryKey(),
-    queryFn: ({ signal }) => api.get<{ items: Actor[] }>('/actors', undefined, signal),
+    queryKey: actorsQueryKey(includeInactive),
+    queryFn: ({ signal }) => api.listActors(includeInactive ? { include_inactive: true } : undefined, signal),
     refetchInterval: false,
     staleTime: 60_000,
+  })
+}
+
+export function useCreateActor() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (body: ActorCreate) => api.createActor(body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX }),
+  })
+}
+
+export function usePatchActor() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, active }: { id: string } & ActorPatch) => api.patchActor(id, { active }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX }),
   })
 }
 
@@ -506,12 +679,13 @@ export function useDecideDeviceAuthorization() {
   const api = useApi()
   const qc = useQueryClient()
   return useMutation({
+    meta: { ignoreActorRejected: true },
     mutationFn: ({ userCode, status }: { userCode: string; status: DeviceAuthorizationPatch['status'] }) =>
       api.patch<DeviceAuthorization>(`/device-authorizations/${userCode}`, { status }),
     onSuccess: (auth, { userCode }) => {
       qc.setQueryData(deviceAuthorizationKey(userCode), auth)
       if (auth.status === 'approved') {
-        void qc.invalidateQueries({ queryKey: actorsQueryKey() })
+        void qc.invalidateQueries({ queryKey: ACTORS_QUERY_PREFIX })
       }
     },
   })
@@ -524,5 +698,34 @@ export function useRevokeActorToken() {
   return useMutation({
     mutationFn: (id: number) => api.delete<ActorToken>(`/tokens/${id}`),
     onSuccess: () => invalidate(),
+  })
+}
+
+export const PASSKEYS_QUERY_KEY = [QUERY_ROOT, 'passkeys'] as const
+
+/** 현재 로그인한 사용자의 등록된 패스키 목록을 조회한다. */
+export function usePasskeys() {
+  const api = useApi()
+  return useQuery({
+    queryKey: PASSKEYS_QUERY_KEY,
+    queryFn: ({ signal }) => api.listPasskeys(signal),
+  })
+}
+
+/** 등록된 패스키를 삭제하고 패스키 목록 캐시를 무효화한다. */
+export function useDeletePasskey() {
+  const api = useApi()
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => api.deletePasskey(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: PASSKEYS_QUERY_KEY }),
+  })
+}
+
+/** 새 기기 진입 또는 다른 사용자 초대를 위한 1회용 로그인 링크를 발급한다. */
+export function useCreateAuthLink() {
+  const api = useApi()
+  return useMutation({
+    mutationFn: (body?: { actor?: string; ttl_seconds?: number }) => api.createAuthLink(body),
   })
 }

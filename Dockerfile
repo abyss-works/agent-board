@@ -1,4 +1,4 @@
-FROM node:22.22.2-bookworm-slim AS web
+FROM --platform=$BUILDPLATFORM node:22.22.2-bookworm-slim AS web
 # web/package.json names no package manager, so the pnpm version is fixed here.
 RUN corepack enable && corepack prepare pnpm@11.20.0 --activate
 WORKDIR /src/web
@@ -7,14 +7,16 @@ RUN pnpm install --frozen-lockfile
 COPY web/ ./
 RUN pnpm build
 
-FROM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
+ARG TARGETOS=linux
+ARG TARGETARCH
 ARG VERSION=dev
 ARG RELEASE=
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE}" -o /out/agb ./cmd/agb \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags "-s -w -X main.version=${VERSION} -X main.release=${RELEASE}" -o /out/agb ./cmd/agb \
  && mkdir -p /out/data
 
 # PostgreSQL-mode runtime (build with --target runtime-pg). The server's backup runs pg_dump, so this image

@@ -6,14 +6,15 @@ type helpTopic struct {
 	name    string
 	summary string
 	text    string
+	hidden  bool
 }
 
 // helpTopics are the pages that agb help <주제> prints. Their names must not
 // be the name of a command, which agb help <명령> prints.
 var helpTopics = []helpTopic{
-	{"repo-config", "저장소 설정 .agb.json 의 키, 규칙, 예시", repoConfigHelp},
-	{"doc-format", "기록 문서의 형식, 메타데이터, 상태, 참조 표기, 오류와 대처", docFormatHelp},
-	{"migrate-v0.8", "v0.8 에서 v0.9 로 옮겨 오는 절차", migrateV08Help},
+	{name: "repo-config", summary: "저장소 설정 .agb.json 의 키, 규칙, 예시", text: repoConfigHelp},
+	{name: "doc-format", summary: "기록 문서의 형식, 메타데이터, 상태, 참조 표기, 오류와 대처", text: docFormatHelp},
+	{name: "migrate-v0.8", summary: "v0.8 에서 v0.9 로 옮겨 오는 절차", text: migrateV08Help, hidden: true},
 }
 
 // helpTopicText is the text of the topic called name, or "" when there is none.

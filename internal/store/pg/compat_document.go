@@ -215,7 +215,7 @@ func checkSupersedesCycle(ctx context.Context, q docQ, self docSelf, rels []relT
 
 // insertRelation adds a confirmed edge. A removed or still proposed edge to the same
 // target comes back as the confirmed one.
-func insertRelation(ctx context.Context, q docQ, projectID, docID int64, t relTarget) error {
+func insertRelation(ctx context.Context, q docQ, projectID, docID int64, actor string, sessionPK int64, t relTarget) error {
 	var match string
 	var arg any
 	var targetType *string
@@ -235,20 +235,24 @@ func insertRelation(ctx context.Context, q docQ, projectID, docID int64, t relTa
 		tx := t.text
 		text = &tx
 	}
-	tag, err := q.Exec(ctx, `UPDATE graph_edge SET status = 'confirmed', origin = 'explicit'
+	tag, err := q.Exec(ctx, `UPDATE graph_edge
+		SET status = 'confirmed',
+		    origin = 'explicit',
+		    created_by = COALESCE(created_by, $4),
+		    created_session_id = COALESCE(created_session_id, $5)
 		WHERE id = (SELECT id FROM graph_edge WHERE source_type = 'record' AND source_id = $1 AND kind = $2 AND `+match+`
 		            AND status IN ('removed', 'candidate') ORDER BY (status = 'candidate') DESC, id LIMIT 1)
 		  AND NOT EXISTS (SELECT 1 FROM graph_edge WHERE source_type = 'record' AND source_id = $1 AND kind = $2 AND `+match+` AND status = 'confirmed')`,
-		docID, string(t.kind), arg)
+		docID, string(t.kind), arg, actor, sessionPK)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() > 0 {
 		return nil
 	}
-	_, err = q.Exec(ctx, `INSERT INTO graph_edge (project_id, source_type, source_id, target_type, target_id, unresolved_target_text, kind, origin, status)
-		VALUES ($1, 'record', $2, $3, $4, $5, $6, 'explicit', 'confirmed') ON CONFLICT DO NOTHING`,
-		projectID, docID, targetType, targetID, text, string(t.kind))
+	_, err = q.Exec(ctx, `INSERT INTO graph_edge (project_id, source_type, source_id, target_type, target_id, unresolved_target_text, kind, origin, status, created_by, created_session_id)
+		VALUES ($1, 'record', $2, $3, $4, $5, $6, 'explicit', 'confirmed', $7, $8) ON CONFLICT DO NOTHING`,
+		projectID, docID, targetType, targetID, text, string(t.kind), actor, sessionPK)
 	return err
 }
 
@@ -418,7 +422,7 @@ func metadataDiffs(cur *model.Document, meta model.DocumentMeta, rels []relTarge
 }
 
 const docSelectCols = `d.id, p.key, d.name, d.kind, d.recorded_at, NULLIF(d.title, ''), d.tags, d.archived, d.imported, d.source_path, d.sha256, d.size_bytes,
-	d.created_at, d.created_by, d.updated_at, d.updated_by`
+	d.created_at, d.created_by, d.updated_at, d.updated_by, d.created_session_id, d.updated_session_id`
 
 const docFrom = ` FROM record_document d JOIN project p ON p.id = d.project_id`
 
@@ -426,17 +430,23 @@ const docStateExpr = `CASE WHEN d.archived THEN 'archived'
 	WHEN EXISTS (SELECT 1 FROM graph_edge sr WHERE sr.kind = 'supersedes' AND sr.status = 'confirmed' AND sr.target_type = 'record' AND sr.target_id = d.id) THEN 'superseded'
 	ELSE 'current' END`
 
-func scanDoc(row pgx.Row, extra ...any) (*model.Document, int64, error) {
+type docSessionIDs struct {
+	created *int64
+	updated *int64
+}
+
+func scanDoc(row pgx.Row, extra ...any) (*model.Document, int64, docSessionIDs, error) {
 	var d model.Document
 	var id int64
 	var recorded *time.Time
 	var tags []byte
 	var created, updated time.Time
 	var kind string
+	var sids docSessionIDs
 	dest := []any{&id, &d.Project, &d.Name, &kind, &recorded, &d.Title, &tags, &d.Archived, &d.Imported, &d.Path, &d.SHA256, &d.Size,
-		&created, &d.CreatedBy, &updated, &d.UpdatedBy}
+		&created, &d.CreatedBy, &updated, &d.UpdatedBy, &sids.created, &sids.updated}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
-		return nil, 0, err
+		return nil, 0, docSessionIDs{}, err
 	}
 	d.Kind = model.DocumentKind(kind)
 	d.Date = formatDocDate(recorded)
@@ -445,17 +455,28 @@ func scanDoc(row pgx.Row, extra ...any) (*model.Document, int64, error) {
 		d.Tags = []string{}
 	}
 	d.CreatedAt, d.UpdatedAt = model.NewTime(created), model.NewTime(updated)
-	return &d, id, nil
+	return &d, id, sids, nil
 }
 
-func fillDocs(ctx context.Context, q docQ, docs []*model.Document, ids []int64) error {
+func fillDocs(ctx context.Context, q docQ, docs []*model.Document, ids []int64, sessIDs []docSessionIDs, now time.Time) error {
 	rels, err := loadRelations(ctx, q, ids)
+	if err != nil {
+		return err
+	}
+	allSess := make([]int64, 0, len(sessIDs)*2)
+	for _, s := range sessIDs {
+		allSess = appendSessionID(allSess, s.created)
+		allSess = appendSessionID(allSess, s.updated)
+	}
+	summaries, err := LoadSessionSummaries(ctx, q, allSess, now)
 	if err != nil {
 		return err
 	}
 	for i, d := range docs {
 		r := rels[ids[i]]
 		d.Supersedes, d.Related, d.Issues, d.SupersededBy, d.UnresolvedRefs = r.supersedes, r.related, r.issues, r.supersededBy, r.unresolved
+		d.CreatedSession = CloneSessionSummary(summaries, sessIDs[i].created)
+		d.UpdatedSession = CloneSessionSummary(summaries, sessIDs[i].updated)
 		switch {
 		case d.Archived:
 			d.State = model.StateArchived
@@ -468,7 +489,7 @@ func fillDocs(ctx context.Context, q docQ, docs []*model.Document, ids []int64) 
 	return nil
 }
 
-func getDoc(ctx context.Context, q docQ, project, name string, withContent bool) (*model.Document, error) {
+func getDoc(ctx context.Context, q docQ, project, name string, withContent bool, now time.Time) (*model.Document, error) {
 	cols := docSelectCols
 	var content string
 	var extra []any
@@ -476,7 +497,7 @@ func getDoc(ctx context.Context, q docQ, project, name string, withContent bool)
 		cols += `, d.content`
 		extra = []any{&content}
 	}
-	d, id, err := scanDoc(q.QueryRow(ctx, `SELECT `+cols+docFrom+` WHERE p.key = $1 AND d.name = $2`, model.NormalizeProjectKey(project), name), extra...)
+	d, id, sids, err := scanDoc(q.QueryRow(ctx, `SELECT `+cols+docFrom+` WHERE p.key = $1 AND d.name = $2`, model.NormalizeProjectKey(project), name), extra...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -486,7 +507,7 @@ func getDoc(ctx context.Context, q docQ, project, name string, withContent bool)
 	if withContent {
 		d.Content = &content
 	}
-	if err := fillDocs(ctx, q, []*model.Document{d}, []int64{id}); err != nil {
+	if err := fillDocs(ctx, q, []*model.Document{d}, []int64{id}, []docSessionIDs{sids}, now); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -494,11 +515,11 @@ func getDoc(ctx context.Context, q docQ, project, name string, withContent bool)
 
 // CompatGetDocument returns a document with its content.
 func (s *Store) CompatGetDocument(ctx context.Context, project, name string) (*model.Document, error) {
-	return getDoc(ctx, s.pool, project, name, true)
+	return getDoc(ctx, s.pool, project, name, true, s.now())
 }
 
 func (s *Store) docResult(ctx context.Context, q docQ, project, name string, warnings []model.DocumentWarning) (*model.DocumentResult, error) {
-	d, err := getDoc(ctx, q, project, name, false)
+	d, err := getDoc(ctx, q, project, name, false, s.now())
 	if err != nil {
 		return nil, err
 	}
@@ -523,14 +544,14 @@ func (s *Store) loadProjectForWrite(ctx context.Context, tx pgx.Tx, project stri
 	return id, nil
 }
 
-func (s *Store) insertDocument(ctx context.Context, tx pgx.Tx, events *[]model.Event, tr Trace, at time.Time, projectID int64, project, name string, meta model.DocumentMeta, content, hash string) (int64, error) {
+func (s *Store) insertDocument(ctx context.Context, tx pgx.Tx, events *[]model.Event, tr Trace, sessionPK int64, at time.Time, projectID int64, project, name string, meta model.DocumentMeta, content, hash string) (int64, error) {
 	tags := marshalStringArray(nonNilStrings(meta.Tags))
 	var id int64
 	if err := tx.QueryRow(ctx, `INSERT INTO record_document (project_id, name, kind, recorded_at, title, tags, archived, imported, source_path,
-			sha256, size_bytes, content, created_at, created_by, updated_at, updated_by)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $13, $14) RETURNING id`,
+			sha256, size_bytes, content, created_at, created_by, updated_at, updated_by, created_session_id, updated_session_id)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14, $13, $14, $15, $15) RETURNING id`,
 		projectID, name, string(meta.Kind), parseDocDate(meta.Date), derefStr(meta.Title), tags, meta.Archived, meta.Imported, meta.Path,
-		hash, len(content), content, at, tr.Actor).Scan(&id); err != nil {
+		hash, len(content), content, at, tr.Actor, sessionPK).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, err := enqueueIngestJobTx(ctx, tx, model.IngestSourceRecord, id, hash); err != nil {
@@ -582,22 +603,26 @@ func (s *Store) CompatPutDocument(ctx context.Context, tr Trace, project, name s
 		}
 		switch {
 		case !exists:
-			id, err := s.insertDocument(ctx, tx, events, tr, at, projectID, project, name, meta, in.Content, hash)
+			sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, at)
+			if err != nil {
+				return err
+			}
+			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, project, name, meta, in.Content, hash)
 			if err != nil {
 				return err
 			}
 			self.id = id
 			for _, t := range rels {
-				if err := insertRelation(ctx, tx, projectID, id, t); err != nil {
+				if err := insertRelation(ctx, tx, projectID, id, tr.Actor, sessionPK, t); err != nil {
 					return err
 				}
 			}
 			created = true
-			return s.reresolveRelations(ctx, tx, events, tr, at, self)
+			return s.reresolveRelations(ctx, tx, events, tr, sessionPK, userID, at, self)
 		case stored != hash:
 			return &store.ImmutableError{SHA256: stored}
 		}
-		cur, err := getDoc(ctx, tx, project, name, false)
+		cur, err := getDoc(ctx, tx, project, name, false, at)
 		if err != nil {
 			return err
 		}
@@ -682,12 +707,16 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 				return &store.ImmutableError{Name: p.name, Field: fmt.Sprintf("documents[%d].content", i), SHA256: p.stored}
 			}
 		}
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, at)
+		if err != nil {
+			return err
+		}
 		for i := range prep {
 			p := &prep[i]
 			if p.exists {
 				continue
 			}
-			id, err := s.insertDocument(ctx, tx, events, tr, at, projectID, project, p.name, p.meta, p.in.Content, p.hash)
+			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, project, p.name, p.meta, p.in.Content, p.hash)
 			if err != nil {
 				return err
 			}
@@ -715,7 +744,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 			if !p.exists {
 				continue
 			}
-			cur, err := getDoc(ctx, tx, project, p.name, false)
+			cur, err := getDoc(ctx, tx, project, p.name, false, at)
 			if err != nil {
 				return err
 			}
@@ -735,7 +764,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 				return err
 			}
 			for _, t := range relsList[i] {
-				if err := insertRelation(ctx, tx, projectID, p.self.id, t); err != nil {
+				if err := insertRelation(ctx, tx, projectID, p.self.id, tr.Actor, sessionPK, t); err != nil {
 					return err
 				}
 			}
@@ -744,7 +773,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 			if prep[i].exists {
 				continue
 			}
-			if err := s.reresolveRelations(ctx, tx, events, tr, at, prep[i].self); err != nil {
+			if err := s.reresolveRelations(ctx, tx, events, tr, sessionPK, userID, at, prep[i].self); err != nil {
 				return err
 			}
 		}
@@ -768,7 +797,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 // text and name the document that was just stored. A supersedes relation that
 // would close a loop stays as text; a relation that duplicates a resolved one is
 // removed.
-func (s *Store) reresolveRelations(ctx context.Context, tx pgx.Tx, events *[]model.Event, tr Trace, at time.Time, self docSelf) error {
+func (s *Store) reresolveRelations(ctx context.Context, tx pgx.Tx, events *[]model.Event, tr Trace, sessionPK int64, userID *string, at time.Time, self docSelf) error {
 	rows, err := tx.Query(ctx, `SELECT ge.id, ge.source_id, ge.kind, d.project_id, p.key, d.name
 		FROM graph_edge ge JOIN record_document d ON d.id = ge.source_id JOIN project p ON p.id = d.project_id
 		WHERE ge.source_type = 'record' AND ge.status = 'confirmed' AND ge.unresolved_target_text IS NOT NULL AND ge.kind IN ('supersedes', 'related')
@@ -828,7 +857,7 @@ func (s *Store) reresolveRelations(ctx context.Context, tx pgx.Tx, events *[]mod
 			return err
 		}
 		if exists > 0 {
-			_, err = tx.Exec(ctx, `UPDATE graph_edge SET status = 'removed', decided_by = $2, decided_at = $3 WHERE id = $1`, p.id, tr.Actor, at)
+			_, err = tx.Exec(ctx, `UPDATE graph_edge SET status = 'removed', decided_by = $2, decided_at = $3, decided_session_id = $4 WHERE id = $1`, p.id, tr.Actor, at, sessionPK)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE graph_edge SET target_type = 'record', target_id = $2, unresolved_target_text = NULL WHERE id = $1`, p.id, self.id)
 		}
@@ -842,7 +871,7 @@ func (s *Store) reresolveRelations(ctx context.Context, tx pgx.Tx, events *[]mod
 	}
 	for _, id := range docs {
 		if changes := relationChanges(before[id], after[id]); len(changes) > 0 {
-			actID, err := insertDocumentActivityTx(ctx, tx, "record", id, tr, at, changes)
+			actID, err := insertDocumentActivityTx(ctx, tx, "record", id, tr, sessionPK, userID, at, changes)
 			if err != nil {
 				return err
 			}
@@ -856,17 +885,18 @@ func (s *Store) reresolveRelations(ctx context.Context, tx pgx.Tx, events *[]mod
 	return nil
 }
 
-func scanDocs(ctx context.Context, q docQ, rows pgx.Rows, snippets func(*model.Document, string)) ([]model.Document, error) {
+func scanDocs(ctx context.Context, q docQ, rows pgx.Rows, now time.Time, snippets func(*model.Document, string)) ([]model.Document, error) {
 	defer rows.Close()
 	var docs []*model.Document
 	var ids []int64
+	var sessIDs []docSessionIDs
 	for rows.Next() {
 		var text string
 		var extra []any
 		if snippets != nil {
 			extra = []any{&text}
 		}
-		d, id, err := scanDoc(rows, extra...)
+		d, id, sids, err := scanDoc(rows, extra...)
 		if err != nil {
 			return nil, err
 		}
@@ -875,12 +905,13 @@ func scanDocs(ctx context.Context, q docQ, rows pgx.Rows, snippets func(*model.D
 		}
 		docs = append(docs, d)
 		ids = append(ids, id)
+		sessIDs = append(sessIDs, sids)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	rows.Close()
-	if err := fillDocs(ctx, q, docs, ids); err != nil {
+	if err := fillDocs(ctx, q, docs, ids, sessIDs, now); err != nil {
 		return nil, err
 	}
 	items := make([]model.Document, len(docs))
@@ -905,7 +936,7 @@ func (s *Store) CompatListDocuments(ctx context.Context, project string, limit, 
 	if err != nil {
 		return nil, 0, err
 	}
-	items, err := scanDocs(ctx, s.pool, rows, nil)
+	items, err := scanDocs(ctx, s.pool, rows, s.now(), nil)
 	return items, total, err
 }
 
@@ -967,7 +998,7 @@ func (s *Store) CompatSearchDocuments(ctx context.Context, f store.DocumentFilte
 	if err != nil {
 		return nil, 0, err
 	}
-	items, err := scanDocs(ctx, s.pool, rows, snip)
+	items, err := scanDocs(ctx, s.pool, rows, s.now(), snip)
 	return items, total, err
 }
 
@@ -990,8 +1021,8 @@ func loadDocRow(ctx context.Context, tx pgx.Tx, s *Store, project, name string) 
 	return r, err
 }
 
-func touchDocument(ctx context.Context, tx pgx.Tx, id int64, actor string, at time.Time) error {
-	_, err := tx.Exec(ctx, `UPDATE record_document SET updated_at = $2, updated_by = $3 WHERE id = $1`, id, at, actor)
+func touchDocument(ctx context.Context, tx pgx.Tx, id int64, actor string, sessionPK int64, at time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE record_document SET updated_at = $2, updated_by = $3, updated_session_id = $4 WHERE id = $1`, id, at, actor, sessionPK)
 	return err
 }
 
@@ -1006,13 +1037,17 @@ func (s *Store) CompatSetDocumentArchived(ctx context.Context, tr Trace, project
 		if row.archived == archived {
 			return nil
 		}
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, at)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE record_document SET archived = $2 WHERE id = $1`, row.id, archived); err != nil {
 			return err
 		}
-		if err := touchDocument(ctx, tx, row.id, tr.Actor, at); err != nil {
+		if err := touchDocument(ctx, tx, row.id, tr.Actor, sessionPK, at); err != nil {
 			return err
 		}
-		actID, err := insertDocumentActivityTx(ctx, tx, "record", row.id, tr, at, map[string]model.Change{"archived": {From: jsonRaw(row.archived), To: jsonRaw(archived)}})
+		actID, err := insertDocumentActivityTx(ctx, tx, "record", row.id, tr, sessionPK, userID, at, map[string]model.Change{"archived": {From: jsonRaw(row.archived), To: jsonRaw(archived)}})
 		if err != nil {
 			return err
 		}
@@ -1042,6 +1077,10 @@ func (s *Store) CompatChangeDocumentRelation(ctx context.Context, tr Trace, proj
 		if err != nil {
 			return err
 		}
+		sessionPK, userID, err := EnsureSessionAt(ctx, tx, tr, at)
+		if err != nil {
+			return err
+		}
 		if add {
 			switch {
 			case kind != model.RelAbout && !row.imported && !model.IsDocumentName(target):
@@ -1060,14 +1099,14 @@ func (s *Store) CompatChangeDocumentRelation(ctx context.Context, tr Trace, proj
 			if err := checkSupersedesCycle(ctx, tx, row.docSelf, []relTarget{t}); err != nil {
 				return err
 			}
-			if err := insertRelation(ctx, tx, row.projectID, row.id, t); err != nil {
+			if err := insertRelation(ctx, tx, row.projectID, row.id, tr.Actor, sessionPK, t); err != nil {
 				return err
 			}
 		} else {
-			if _, err := tx.Exec(ctx, `UPDATE graph_edge SET status = 'removed', decided_by = $2, decided_at = $3
-				WHERE source_type = 'record' AND source_id = $1 AND kind = $4 AND status = 'confirmed' AND (
-				  (target_type = 'record' AND target_id = $5 AND $5 <> 0) OR (target_type = 'issue' AND target_id = $6 AND $6 <> 0) OR unresolved_target_text = $7)`,
-				row.id, tr.Actor, at, string(kind), t.docID, t.issueID, target); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE graph_edge SET status = 'removed', decided_by = $2, decided_at = $3, decided_session_id = $4
+				WHERE source_type = 'record' AND source_id = $1 AND kind = $5 AND status = 'confirmed' AND (
+				  (target_type = 'record' AND target_id = $6 AND $6 <> 0) OR (target_type = 'issue' AND target_id = $7 AND $7 <> 0) OR unresolved_target_text = $8)`,
+				row.id, tr.Actor, at, sessionPK, string(kind), t.docID, t.issueID, target); err != nil {
 				return err
 			}
 		}
@@ -1079,10 +1118,10 @@ func (s *Store) CompatChangeDocumentRelation(ctx context.Context, tr Trace, proj
 		if len(changes) == 0 {
 			return nil
 		}
-		if err := touchDocument(ctx, tx, row.id, tr.Actor, at); err != nil {
+		if err := touchDocument(ctx, tx, row.id, tr.Actor, sessionPK, at); err != nil {
 			return err
 		}
-		actID, err := insertDocumentActivityTx(ctx, tx, "record", row.id, tr, at, changes)
+		actID, err := insertDocumentActivityTx(ctx, tx, "record", row.id, tr, sessionPK, userID, at, changes)
 		if err != nil {
 			return err
 		}
@@ -1111,7 +1150,7 @@ func (s *Store) CompatListDocumentActivity(ctx context.Context, project, name st
 	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM document_activity WHERE target_type = 'record' AND target_id = $1`, id).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id, actor_id, session_id, client_host, at, changes FROM document_activity WHERE target_type = 'record' AND target_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3`, id, limit, offset)
+	rows, err := s.pool.Query(ctx, `SELECT id, actor_id, session_id, client_host, user_id, at, changes FROM document_activity WHERE target_type = 'record' AND target_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3`, id, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1121,7 +1160,7 @@ func (s *Store) CompatListDocumentActivity(ctx context.Context, project, name st
 		a := model.DocumentActivity{Project: pk, Document: name}
 		var at time.Time
 		var changes []byte
-		if err := rows.Scan(&a.ID, &a.Actor, &a.SessionID, &a.ClientHost, &at, &changes); err != nil {
+		if err := rows.Scan(&a.ID, &a.Actor, &a.SessionID, &a.ClientHost, &a.UserID, &at, &changes); err != nil {
 			return nil, 0, err
 		}
 		a.At = model.NewTime(at)

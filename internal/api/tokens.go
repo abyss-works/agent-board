@@ -60,6 +60,15 @@ func (h *handler) exchangeToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, h.deviceError(r, err))
 		return
 	}
+	a, ok := h.actor(d.actor)
+	if !ok {
+		writeError(w, errActorNotRegistered)
+		return
+	}
+	if !a.Active {
+		writeError(w, errActorInactive)
+		return
+	}
 	secret, err := h.newTokenSecret()
 	if err != nil {
 		writeError(w, h.storeError(r, err))
@@ -132,7 +141,7 @@ func (h *handler) revokeToken(w http.ResponseWriter, r *http.Request) {
 // of its own actor.
 func (h *handler) revokeCurrentToken(w http.ResponseWriter, r *http.Request) {
 	cred := credentialFrom(r.Context())
-	if cred.shared {
+	if cred.shared || cred.isUserSession {
 		writeError(w, errSharedToken)
 		return
 	}

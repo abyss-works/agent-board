@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 const testToken = "test-token-0123456789abcdef0123456789" // 38 chars, dummy
@@ -75,6 +78,65 @@ func TestLoadOverrides(t *testing.T) {
 	}
 }
 
+func TestLoadZeroConfigDefaults(t *testing.T) {
+	cfg, err := Load(env(nil))
+	if err != nil {
+		t.Fatalf("empty env Load: %v", err)
+	}
+	if cfg.Token != "" {
+		t.Errorf("Token = %q, want empty", cfg.Token)
+	}
+	if cfg.LocalMode {
+		t.Error("LocalMode = true, want false")
+	}
+	wantActors := DefaultActors()
+	if !reflect.DeepEqual(cfg.Actors, wantActors) {
+		t.Errorf("Actors = %+v, want %+v", cfg.Actors, wantActors)
+	}
+
+	// Whitespace-only AGB_ACTORS falls back to DefaultActors.
+	cfgWS, err := Load(env(map[string]string{"AGB_ACTORS": "  \t\n "}))
+	if err != nil {
+		t.Fatalf("whitespace AGB_ACTORS Load: %v", err)
+	}
+	if !reflect.DeepEqual(cfgWS.Actors, wantActors) {
+		t.Errorf("whitespace Actors = %+v, want %+v", cfgWS.Actors, wantActors)
+	}
+
+	// DefaultActors returns a fresh slice so mutating it cannot poison later calls.
+	copy1 := DefaultActors()
+	if len(copy1) != 5 ||
+		copy1[0] != (model.Actor{ID: "owner", Kind: model.ActorUser}) ||
+		copy1[1] != (model.Actor{ID: "claude", Kind: model.ActorAgent}) ||
+		copy1[2] != (model.Actor{ID: "codex", Kind: model.ActorAgent}) ||
+		copy1[3] != (model.Actor{ID: "gemini", Kind: model.ActorAgent}) ||
+		copy1[4] != (model.Actor{ID: "system", Kind: model.ActorUser}) {
+		t.Fatalf("unexpected DefaultActors: %+v", copy1)
+	}
+	copy1[0].ID = "mutated"
+	copy2 := DefaultActors()
+	if copy2[0].ID != "owner" {
+		t.Errorf("DefaultActors was mutated through caller slice: %+v", copy2)
+	}
+
+	// Exact MinTokenLength boundary is accepted; MinTokenLength-1 is rejected.
+	if cfg32, err := Load(env(map[string]string{"AGB_TOKEN": strings.Repeat("a", MinTokenLength)})); err != nil || len(cfg32.Token) != MinTokenLength {
+		t.Errorf("32-char token: cfg=%+v err=%v", cfg32, err)
+	}
+	if _, err := Load(env(map[string]string{"AGB_TOKEN": strings.Repeat("a", MinTokenLength-1)})); err == nil || !strings.Contains(err.Error(), "32") {
+		t.Errorf("31-char token: err=%v, want length error", err)
+	}
+
+	// LoadLocal sets LocalMode = true.
+	localCfg, err := LoadLocal(env(nil), LocalOptions{DataDir: filepath.Join(t.TempDir(), "local")})
+	if err != nil {
+		t.Fatalf("LoadLocal: %v", err)
+	}
+	if !localCfg.LocalMode {
+		t.Error("LoadLocal LocalMode = false, want true")
+	}
+}
+
 func TestLoadRejects(t *testing.T) {
 	base := map[string]string{"AGB_TOKEN": testToken, "AGB_ACTORS": "owner:user"}
 	cases := []struct {
@@ -82,9 +144,7 @@ func TestLoadRejects(t *testing.T) {
 		set  map[string]string
 		want string
 	}{
-		{"missing token", map[string]string{"AGB_TOKEN": ""}, "AGB_TOKEN"},
 		{"short token", map[string]string{"AGB_TOKEN": "short"}, "32"},
-		{"missing actors", map[string]string{"AGB_ACTORS": ""}, "AGB_ACTORS"},
 		{"bad actor format", map[string]string{"AGB_ACTORS": "owner"}, "AGB_ACTORS"},
 		{"bad actor id", map[string]string{"AGB_ACTORS": "Owner:user"}, "Owner"},
 		{"bad actor kind", map[string]string{"AGB_ACTORS": "owner:bot"}, "bot"},

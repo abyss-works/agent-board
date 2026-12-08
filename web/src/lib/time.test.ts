@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatKst, formatKstDate, formatKstTime, formatRelative, formatRemaining } from './time'
+import { formatDuration, formatKst, formatKstDate, formatKstTime, formatRelative, formatRemaining } from './time'
 
 describe('formatKst', () => {
   it('UTC 시각을 KST(+9)로 바꿔 날짜와 시각을 적는다', () => {
@@ -60,5 +60,21 @@ describe('formatRemaining', () => {
   })
   it('잘못된 값은 그대로 돌려준다', () => {
     expect(formatRemaining('nope', now)).toBe('nope')
+  })
+})
+
+describe('formatDuration', () => {
+  it('초, 분, 시간, 일 단위로 소요 시간을 적는다', () => {
+    expect(formatDuration('2026-12-04T01:00:00.000Z', '2026-12-04T01:00:45.000Z')).toBe('45초')
+    expect(formatDuration('2026-12-04T01:00:00.000Z', '2026-12-04T01:05:00.000Z')).toBe('5분')
+    expect(formatDuration('2026-12-04T01:00:00.000Z', '2026-12-04T01:05:30.000Z')).toBe('5분 30초')
+    expect(formatDuration('2026-12-04T01:00:00.000Z', '2026-12-04T03:15:00.000Z')).toBe('2시간 15분')
+    expect(formatDuration('2026-12-04T01:00:00.000Z', '2026-12-05T04:00:00.000Z')).toBe('1일 3시간')
+  })
+
+  it('종료 시각이 없거나 역전되었거나 잘못된 값이면 null을 돌려준다', () => {
+    expect(formatDuration('2026-12-04T01:00:00.000Z', null)).toBeNull()
+    expect(formatDuration('2026-12-04T01:10:00.000Z', '2026-12-04T01:00:00.000Z')).toBeNull()
+    expect(formatDuration('invalid', '2026-12-04T01:00:00.000Z')).toBeNull()
   })
 })

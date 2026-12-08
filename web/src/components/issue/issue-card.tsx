@@ -1,5 +1,7 @@
 import { useDraggable } from '@dnd-kit/core'
 import type { IssueSummary } from '@/api/types'
+import { SessionBadge } from '@/components/session/session-badge'
+import { primaryIssueSession } from '@/lib/session-attribution'
 import { formatRelative } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { IssueLink } from './issue-link'
@@ -13,6 +15,7 @@ interface Props {
 }
 
 export function IssueCardBody({ issue, flash, overlay, className }: Props & { className?: string }) {
+  const primarySession = primaryIssueSession(issue)
   return (
     <div
       className={cn(
@@ -38,6 +41,11 @@ export function IssueCardBody({ issue, flash, overlay, className }: Props & { cl
       >
         {issue.title}
       </IssueLink>
+      {primarySession ? (
+        <div className="mt-1.5 flex items-center">
+          <SessionBadge session={primarySession.session} label={primarySession.label} compact className="max-w-full" />
+        </div>
+      ) : null}
       <div className="mt-2 flex flex-wrap items-center gap-1">
         {issue.verification_state === 'pending' ? <VerificationBadge state="pending" note={issue.verification_note} /> : null}
         {issue.decision_needed ? <DecisionBadge question={issue.decision_needed} /> : null}

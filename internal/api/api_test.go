@@ -259,7 +259,6 @@ func TestTraceHeadersRequiredOnEveryRequest(t *testing.T) {
 		{"missing host", map[string]string{"X-Client-Host": "-"}, "X-Client-Host", "missing_header"},
 		{"empty actor", map[string]string{"X-Actor": ""}, "X-Actor", "missing_header"},
 		{"uppercase actor", map[string]string{"X-Actor": "Claude"}, "X-Actor", "invalid_header"},
-		{"unknown actor", map[string]string{"X-Actor": "gemini"}, "X-Actor", "unknown_actor"},
 		{"bad session", map[string]string{"X-Session-Id": "a b"}, "X-Session-Id", "invalid_header"},
 		{"long session", map[string]string{"X-Session-Id": strings.Repeat("a", 129)}, "X-Session-Id", "invalid_header"},
 		{"bad host", map[string]string{"X-Client-Host": "-host"}, "X-Client-Host", "invalid_header"},
@@ -280,13 +279,26 @@ func TestTraceHeadersRequiredOnEveryRequest(t *testing.T) {
 				t.Errorf("%s %s: body = %+v", c.name, target, b.Error)
 			}
 			lg := e.lastLog(t)
-			wantReject := c.reason
-			if c.reason != "unknown_actor" {
-				wantReject = c.reason + ":" + c.field
-			}
+			wantReject := c.reason + ":" + c.field
 			if lg["reject"] != wantReject {
 				t.Errorf("%s %s: log reject = %v, want %s", c.name, target, lg["reject"], wantReject)
 			}
+		}
+	}
+
+	// Unregistered actors are rejected with 422 validation_failed (actor_not_registered).
+	for _, target := range []string{"/v1/actors", "/v1/actors/me", "/v1/nope"} {
+		rec := e.do(t, "GET", target, "", map[string]string{"X-Actor": "gemini"})
+		if rec.Code != 422 {
+			t.Errorf("unregistered actor %s: status = %d: %s", target, rec.Code, rec.Body.String())
+			continue
+		}
+		b := decodeErr(t, rec)
+		if b.Error.Code != "validation_failed" || len(b.Error.Details) != 1 || b.Error.Details[0].Field != "actor" || b.Error.Details[0].Reason != model.ReasonActorNotRegistered {
+			t.Errorf("unregistered actor %s: body = %+v", target, b.Error)
+		}
+		if lg := e.lastLog(t); lg["reject"] != model.ReasonActorNotRegistered {
+			t.Errorf("unregistered actor %s: log reject = %v, want %s", target, lg["reject"], model.ReasonActorNotRegistered)
 		}
 	}
 }
@@ -369,11 +381,11 @@ func TestNotFoundAndMethodNotAllowed(t *testing.T) {
 	if rec.Code != 404 || decodeErr(t, rec).Error.Code != "not_found" {
 		t.Errorf("unknown path: %d %s", rec.Code, rec.Body.String())
 	}
-	rec = e.do(t, "POST", "/v1/actors", "", nil)
+	rec = e.do(t, "DELETE", "/v1/actors", "", nil)
 	if rec.Code != 405 || decodeErr(t, rec).Error.Code != "method_not_allowed" {
-		t.Errorf("POST /v1/actors: %d %s", rec.Code, rec.Body.String())
+		t.Errorf("DELETE /v1/actors: %d %s", rec.Code, rec.Body.String())
 	}
-	if allow := rec.Header().Get("Allow"); allow != "GET" {
+	if allow := rec.Header().Get("Allow"); allow != "GET, POST" {
 		t.Errorf("Allow = %q", allow)
 	}
 	rec = e.do(t, "DELETE", "/v1/health", "", nil)
@@ -430,7 +442,7 @@ func TestActorListWithoutActorHeader(t *testing.T) {
 		"agent token":     {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + e.bearer(t, "claude"), "X-Actor": "-"}, 400},
 		"wrong token":     {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer wrong-token-0123456789abcdef0123456789", "X-Actor": "-"}, 401},
 		"agent X-Actor":   {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}, 403},
-		"unknown X-Actor": {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "nobody"}, 400},
+		"unknown X-Actor": {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "nobody"}, 422},
 		"user X-Actor":    {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "boss"}, 200},
 		"agent mismatch":  {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + e.bearer(t, "claude"), "X-Actor": "codex"}, 403},
 	} {

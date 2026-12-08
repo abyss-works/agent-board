@@ -1,10 +1,35 @@
 import { userActorIds } from '@/lib/actors'
-import type { Actor, Agenda, ErrorDetail, EventListResponse, Issue, Page, Session, VerificationState } from './types'
+import type {
+  Actor,
+  ActorCreate,
+  ActorPatch,
+  Agenda,
+  AuthLinkCreated,
+  AuthSession,
+  CommitLookupResponse,
+  EpicWorkSpan,
+  ErrorDetail,
+  EventListResponse,
+  Issue,
+  Message,
+  MessageRead,
+  Page,
+  PasskeyBeginLoginResponse,
+  PasskeyBeginRegisterResponse,
+  PasskeyLoginCredentialPayload,
+  PasskeyRegisterCredentialPayload,
+  PasskeySummary,
+  RecordSummary,
+  Session,
+  VerificationState,
+  WorkSpan,
+} from './types'
 
 export interface ClientConfig {
   /** 인스턴스 기준 경로. 개발은 '/api/local' 같은 프록시 접두어, 운영은 '' (같은 출처). */
   baseUrl: string
-  token: string
+  /** 쿠키 세션 모드에서는 생략하거나 null로 둔다. 값이 있을 때만 Authorization 헤더를 보낸다. */
+  token?: string | null
   /** 없으면 X-Actor를 보내지 않는다. 사용자 행위자를 알기 전 목록을 받을 때만 비운다. */
   actor?: string
   sessionId: string
@@ -73,12 +98,13 @@ export function isPreconditionFailed(err: unknown): boolean {
   return isApiError(err) && err.status === 412
 }
 
-/** 저장된 행위자를 서버가 거절한 오류: 선언되지 않은 행위자(400)나 토큰과 맞지 않는 행위자(403). */
+/** 저장된 행위자를 서버가 거절한 오류: 미등록(422/400), 비활성(403), 토큰 불일치(403). */
 export function isActorRejected(err: unknown): boolean {
   return (
     isApiError(err) &&
     ((err.status === 400 && err.details.some((d) => d.reason === 'unknown_actor')) ||
-      (err.status === 403 && err.details.some((d) => d.reason === 'actor_mismatch')))
+      (err.status === 422 && err.details.some((d) => d.reason === 'actor_not_registered')) ||
+      (err.status === 403 && err.details.some((d) => d.reason === 'actor_mismatch' || d.reason === 'actor_inactive')))
   )
 }
 
@@ -86,9 +112,38 @@ export function isNotFound(err: unknown): boolean {
   return isApiError(err) && err.status === 404
 }
 
+export function isForbidden(err: unknown): boolean {
+  return isApiError(err) && err.status === 403
+}
+
+export function isValidationFailed(err: unknown): boolean {
+  return isApiError(err) && err.status === 422
+}
+
+export function isDuplicateKey(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.details.some((d) => d.reason === 'duplicate_key')
+}
+
+export function isActorProtected(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.details.some((d) => d.reason === 'protected')
+}
+
+export function isActorNotRegistered(err: unknown): boolean {
+  return isApiError(err) && err.status === 422 && err.details.some((d) => d.reason === 'actor_not_registered')
+}
+
+export function isActorInactive(err: unknown): boolean {
+  return isApiError(err) && err.status === 403 && err.details.some((d) => d.reason === 'actor_inactive')
+}
+
 /** 이미 승인되거나 거부된 기기 승인 요청을 바꾸려 한 오류(409 conflict, `details[].reason`이 not_pending). */
 export function isNotPending(err: unknown): boolean {
   return isApiError(err) && err.status === 409 && err.code === 'conflict' && err.details.some((d) => d.reason === 'not_pending')
+}
+
+/** PostgreSQL 전용 기능에 SQLite 백엔드로 접근했을 때(501 not_implemented). */
+export function isNotImplemented(err: unknown): boolean {
+  return isApiError(err) && err.status === 501
 }
 
 /** 사람이 읽을 오류 문구. */
@@ -157,12 +212,28 @@ export function issueListQuery(f: IssueListFilters): string {
 
 export function headersFor(config: ClientConfig): Record<string, string> {
   const headers: Record<string, string> = {
-    Authorization: `Bearer ${config.token}`,
     'X-Session-Id': config.sessionId,
     'X-Client-Host': config.clientHost,
   }
-  if (config.actor !== undefined) headers['X-Actor'] = config.actor
+  if (config.token && config.token.trim() !== '') {
+    headers.Authorization = `Bearer ${config.token}`
+  }
+  if (config.actor !== undefined && config.actor !== '') {
+    headers['X-Actor'] = config.actor
+  }
   return headers
+}
+
+export interface ActorListParams {
+  include_inactive?: boolean
+}
+
+export interface RecordListParams {
+  kind?: readonly string[] | string
+  session?: string
+  include_archived?: boolean
+  limit?: number
+  offset?: number
 }
 
 export interface SessionListParams {
@@ -193,6 +264,25 @@ export interface EventStreamParams {
   project?: string
   kind?: string
   lastEventId?: string
+}
+
+export interface WorkSpanListParams {
+  limit?: number
+  offset?: number
+}
+
+export interface CommitLookupParams {
+  repo?: string
+}
+
+export interface MessageListParams {
+  to?: string
+  to_role?: string
+  unread_by?: string
+  issue?: string
+  all?: boolean
+  limit?: number
+  offset?: number
 }
 
 export interface RequestOptions {
@@ -238,6 +328,39 @@ export class ApiClient {
     return this.delete<Issue>(`/issues/${key}/verify`, version !== undefined ? { ifMatch: version } : {})
   }
 
+  listActors(params?: ActorListParams, signal?: AbortSignal): Promise<{ items: Actor[] }> {
+    return this.get<{ items: Actor[] }>(
+      '/actors',
+      params?.include_inactive !== undefined ? { include_inactive: params.include_inactive } : undefined,
+      signal,
+    )
+  }
+
+  createActor(body: ActorCreate): Promise<Actor> {
+    return this.post<Actor>('/actors', body)
+  }
+
+  patchActor(id: string, body: ActorPatch): Promise<Actor> {
+    return this.patch<Actor>(`/actors/${encodeURIComponent(id)}`, body)
+  }
+
+  listRecords(project: string, params?: RecordListParams, signal?: AbortSignal): Promise<Page<RecordSummary>> {
+    const kind = Array.isArray(params?.kind) ? params.kind.join(',') : params?.kind
+    return this.get<Page<RecordSummary>>(
+      `/projects/${encodeURIComponent(project)}/records`,
+      params
+        ? {
+            kind,
+            session: params.session?.trim() || undefined,
+            include_archived: params.include_archived,
+            limit: params.limit,
+            offset: params.offset,
+          }
+        : undefined,
+      signal,
+    )
+  }
+
   listSessions(params?: SessionListParams, signal?: AbortSignal): Promise<Page<Session>> {
     return this.get<Page<Session>>('/sessions', params ? { ...params } : undefined, signal)
   }
@@ -252,6 +375,72 @@ export class ApiClient {
 
   listEvents(params?: EventListParams, signal?: AbortSignal): Promise<EventListResponse> {
     return this.get<EventListResponse>('/events', params ? { ...params } : undefined, signal)
+  }
+
+  listIssueSpans(key: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<WorkSpan>> {
+    return this.get<Page<WorkSpan>>(`/issues/${encodeURIComponent(key)}/spans`, params ? { ...params } : undefined, signal)
+  }
+
+  listEpicSpans(key: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<EpicWorkSpan>> {
+    return this.get<Page<EpicWorkSpan>>(`/epics/${encodeURIComponent(key)}/spans`, params ? { ...params } : undefined, signal)
+  }
+
+  listSessionSpans(actor: string, sessionId: string, params?: WorkSpanListParams, signal?: AbortSignal): Promise<Page<WorkSpan>> {
+    return this.get<Page<WorkSpan>>(
+      `/sessions/${encodeURIComponent(actor)}/${encodeURIComponent(sessionId)}/spans`,
+      params ? { ...params } : undefined,
+      signal,
+    )
+  }
+
+  lookupCommit(sha: string, params?: CommitLookupParams, signal?: AbortSignal): Promise<CommitLookupResponse> {
+    const normalizedSha = sha.trim().toLowerCase()
+    const repo = params?.repo?.trim()
+    return this.get<CommitLookupResponse>(
+      `/commits/${encodeURIComponent(normalizedSha)}`,
+      repo ? { repo } : undefined,
+      signal,
+    )
+  }
+
+  listMessages(project: string, params?: MessageListParams, signal?: AbortSignal): Promise<Page<Message>> {
+    return this.get<Page<Message>>(
+      `/projects/${encodeURIComponent(project)}/messages`,
+      params ? { ...params } : undefined,
+      signal,
+    )
+  }
+
+  getMessage(id: number, signal?: AbortSignal): Promise<Message> {
+    return this.get<Message>(`/messages/${id}`, undefined, signal)
+  }
+
+  ackMessage(id: number, reader: string): Promise<MessageRead> {
+    return this.post<MessageRead>(`/messages/${id}/ack`, { reader })
+  }
+
+  listPasskeys(signal?: AbortSignal): Promise<{ items: PasskeySummary[] }> {
+    return this.get<{ items: PasskeySummary[] }>('/auth/passkeys', undefined, signal)
+  }
+
+  beginPasskeyRegister(name?: string): Promise<PasskeyBeginRegisterResponse> {
+    return this.post<PasskeyBeginRegisterResponse>('/auth/passkey/register/begin', name !== undefined ? { name } : {})
+  }
+
+  finishPasskeyRegister(body: {
+    challenge_id: string
+    name?: string
+    credential: PasskeyRegisterCredentialPayload
+  }): Promise<PasskeySummary> {
+    return this.post<PasskeySummary>('/auth/passkey/register/finish', body)
+  }
+
+  deletePasskey(id: number): Promise<void> {
+    return this.delete<void>(`/auth/passkeys/${id}`)
+  }
+
+  createAuthLink(body?: { actor?: string; ttl_seconds?: number }): Promise<AuthLinkCreated> {
+    return this.post<AuthLinkCreated>('/auth/links', body ?? {})
   }
 
   async openEventStream(params?: EventStreamParams, signal?: AbortSignal): Promise<Response> {
@@ -269,7 +458,7 @@ export class ApiClient {
 
     let res: Response
     try {
-      res = await this.fetchFn(url, { method: 'GET', headers, signal })
+      res = await this.fetchFn(url, { method: 'GET', headers, credentials: 'same-origin', signal })
     } catch (e) {
       if (isAbortError(e)) throw e
       throw new NetworkError(e)
@@ -290,6 +479,7 @@ export class ApiClient {
       res = await this.fetchFn(url, {
         method,
         headers,
+        credentials: 'same-origin',
         body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
         signal: opts.signal,
       })
@@ -316,6 +506,92 @@ async function parseResponse<T>(res: Response): Promise<T> {
   const contentType = res.headers.get('content-type') ?? ''
   if (!contentType.includes('application/json')) return undefined as T
   return (await res.json()) as T
+}
+
+const defaultFetch: FetchFn = (input, init) => fetch(input, init)
+
+async function requestAuth<T>(
+  url: string,
+  method: 'GET' | 'POST',
+  opts: { clientHost?: string; body?: unknown } = {},
+  fetchFn: FetchFn = defaultFetch,
+): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (opts.clientHost !== undefined) {
+    headers['X-Client-Host'] = opts.clientHost
+  }
+  if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json; charset=utf-8'
+  }
+
+  let res: Response
+  try {
+    res = await fetchFn(url, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+    })
+  } catch (e) {
+    if (isAbortError(e)) throw e
+    throw new NetworkError(e)
+  }
+  return parseResponse<T>(res)
+}
+
+/** 현재 브라우저의 웹 인증 세션과 서버 인증 상태를 조회한다. */
+export function fetchAuthSession(baseUrl: string, fetchFn?: FetchFn): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/session`, 'GET', {}, fetchFn)
+}
+
+/** 로컬 실행 모드에서 루프백 자동 로그인으로 웹 세션 쿠키를 발급받는다. */
+export function loginLocalSession(baseUrl: string, clientHost: string, fetchFn?: FetchFn): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/local`, 'POST', { clientHost }, fetchFn)
+}
+
+/** 1회용 개통·초대·로그인 코드를 소비해 웹 세션 쿠키를 발급받는다. */
+export function consumeAuthLink(
+  baseUrl: string,
+  clientHost: string,
+  code: string,
+  fetchFn?: FetchFn,
+): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/links/consume`, 'POST', { clientHost, body: { code } }, fetchFn)
+}
+
+/** 패스키 로그인 챌린지와 옵션을 요청한다. */
+export function beginPasskeyLogin(
+  baseUrl: string,
+  clientHost: string,
+  actor?: string,
+  fetchFn?: FetchFn,
+): Promise<PasskeyBeginLoginResponse> {
+  return requestAuth<PasskeyBeginLoginResponse>(
+    `${baseUrl}/v1/auth/passkey/login/begin`,
+    'POST',
+    { clientHost, body: actor ? { actor } : {} },
+    fetchFn,
+  )
+}
+
+/** 브라우저 패스키 서명 응답을 서버에 검증해 웹 세션 쿠키를 발급받는다. */
+export function finishPasskeyLogin(
+  baseUrl: string,
+  clientHost: string,
+  body: { challenge_id: string; credential: PasskeyLoginCredentialPayload },
+  fetchFn?: FetchFn,
+): Promise<AuthSession> {
+  return requestAuth<AuthSession>(`${baseUrl}/v1/auth/passkey/login/finish`, 'POST', { clientHost, body }, fetchFn)
+}
+
+/** 현재 브라우저의 웹 세션 쿠키를 폐기하고 로그아웃한다. */
+export function logoutWebSession(baseUrl: string, clientHost: string, fetchFn?: FetchFn): Promise<void> {
+  return requestAuth<void>(`${baseUrl}/v1/auth/logout`, 'POST', { clientHost }, fetchFn)
+}
+
+/** 레거시 Bearer 토큰을 HttpOnly 웹 세션 쿠키로 승격한다. */
+export function upgradeLegacyTokenSession(config: ClientConfig, fetchFn?: FetchFn): Promise<AuthSession> {
+  return new ApiClient(config, fetchFn).post<AuthSession>('/auth/session/upgrade', {})
 }
 
 /** 공용 토큰으로 서버에 선언된 사용자 행위자의 ID를 받는다. 행위자를 정하기 전이라 X-Actor를 보내지 않는다. */

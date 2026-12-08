@@ -55,7 +55,7 @@ func (a *App) renderDocument(w io.Writer, resp *client.Response) error {
 	if err != nil {
 		return err
 	}
-	fields(w, [][2]string{
+	pairs := [][2]string{
 		{"project", d.Project},
 		{"name", d.Name},
 		{"state", string(d.State)},
@@ -75,7 +75,10 @@ func (a *App) renderDocument(w io.Writer, resp *client.Response) error {
 		{"size", strconv.Itoa(d.Size)},
 		{"created", formatTime(d.CreatedAt, a.Location) + " (" + d.CreatedBy + ")"},
 		{"updated", formatTime(d.UpdatedAt, a.Location) + " (" + d.UpdatedBy + ")"},
-	})
+	}
+	pairs = appendSessionField(pairs, "created_session", d.CreatedSession)
+	pairs = appendSessionField(pairs, "updated_session", d.UpdatedSession)
+	fields(w, pairs)
 	return nil
 }
 
@@ -104,12 +107,33 @@ func (a *App) renderDocumentSearch(w io.Writer, resp *client.Response) error {
 		fmt.Fprintln(w, "검색 결과가 없습니다.")
 		return nil
 	}
-	tb := &table{header: []string{"PROJECT", "NAME", "STATE", "KIND", "DATE", "TITLE", "SNIPPET"}}
+	hasSession := false
+	for _, d := range l.Items {
+		if d.CreatedSession != nil || d.UpdatedSession != nil {
+			hasSession = true
+			break
+		}
+	}
+	header := []string{"PROJECT", "NAME", "STATE", "KIND", "DATE"}
+	if hasSession {
+		header = append(header, "SESSION")
+	}
+	header = append(header, "TITLE", "SNIPPET")
+	tb := &table{header: header}
 	var rel []supersession
 	for _, d := range l.Items {
 		// A snippet cuts the original, so it carries its line breaks.
 		snippet := strings.Join(strings.Fields(deref(d.Snippet, "")), " ")
-		tb.add(d.Project, d.Name, string(d.State), string(d.Kind), deref(d.Date, "-"), deref(d.Title, "-"), snippet)
+		row := []string{d.Project, d.Name, string(d.State), string(d.Kind), deref(d.Date, "-")}
+		if hasSession {
+			sess := d.CreatedSession
+			if sess == nil {
+				sess = d.UpdatedSession
+			}
+			row = append(row, formatSessionSummary(sess))
+		}
+		row = append(row, deref(d.Title, "-"), snippet)
+		tb.add(row...)
 		rel = append(rel, docSupersession(d))
 	}
 	tb.write(w, a.TermWidth)
@@ -175,10 +199,31 @@ func (a *App) renderDocumentList(w io.Writer, resp *client.Response) error {
 		fmt.Fprintln(w, "기록 문서가 없습니다.")
 		return nil
 	}
-	tb := &table{header: []string{"PROJECT", "NAME", "STATE", "KIND", "DATE", "TITLE"}}
+	hasSession := false
+	for _, d := range l.Items {
+		if d.CreatedSession != nil || d.UpdatedSession != nil {
+			hasSession = true
+			break
+		}
+	}
+	header := []string{"PROJECT", "NAME", "STATE", "KIND", "DATE"}
+	if hasSession {
+		header = append(header, "SESSION")
+	}
+	header = append(header, "TITLE")
+	tb := &table{header: header}
 	var rel []supersession
 	for _, d := range l.Items {
-		tb.add(d.Project, d.Name, string(d.State), string(d.Kind), deref(d.Date, "-"), deref(d.Title, "-"))
+		row := []string{d.Project, d.Name, string(d.State), string(d.Kind), deref(d.Date, "-")}
+		if hasSession {
+			sess := d.CreatedSession
+			if sess == nil {
+				sess = d.UpdatedSession
+			}
+			row = append(row, formatSessionSummary(sess))
+		}
+		row = append(row, deref(d.Title, "-"))
+		tb.add(row...)
 		rel = append(rel, docSupersession(d))
 	}
 	tb.write(w, a.TermWidth)
@@ -197,6 +242,7 @@ var docListCmd = &command{
 옵션:
   --project, -p <P>       프로젝트 키. 쉼표로 여러 개(OR). 없으면 모든 프로젝트
   --kind <K>              문서 종류. 쉼표 OR. 종류의 형식은 agb help doc-format
+  --session <세션>        세션 필터 (<세션 ID> 또는 <행위자>/<세션 ID>). 단일 --project 필요
   --state <S>             current(기본, 유효), superseded(대체됨), archived(아카이브), all. 쉼표 OR
   --imported <true|false> 가져온 문서만(true), 일반 문서만(false). 없으면 둘 다
   --limit <N>             최대 200. 기본 50
@@ -205,9 +251,11 @@ var docListCmd = &command{
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("doc list", g)
 		var f client.DocumentFilter
+		var session string
 		fs.StringVar(&f.Project, "project", "", "")
 		fs.StringVar(&f.Project, "p", "", "")
 		fs.StringVar(&f.Kind, "kind", "", "")
+		fs.StringVar(&session, "session", "", "")
 		fs.StringVar(&f.State, "state", "", "")
 		fs.StringVar(&f.Imported, "imported", "", "")
 		fs.IntVar(&f.Limit, "limit", 0, "")
@@ -218,6 +266,36 @@ var docListCmd = &command{
 		}
 		if err := none(pos); err != nil {
 			return err
+		}
+		if session != "" {
+			if f.Project == "" || strings.Contains(f.Project, ",") {
+				return usageErrorf("--session 필터는 단일 --project <KEY>와 함께 써야 합니다.")
+			}
+			if f.Imported != "" {
+				return usageErrorf("--session 은 --imported 와 함께 쓸 수 없습니다. agb record list 를 쓰세요.")
+			}
+			incArchived := false
+			switch f.State {
+			case "", "current":
+			case "all", "archived":
+				incArchived = true
+			default:
+				return usageErrorf("--session 은 --state %q 와 함께 쓸 수 없습니다. agb record list 를 쓰세요.", f.State)
+			}
+			c, err := a.client(g, true)
+			if err != nil {
+				return err
+			}
+			resp, err := c.ListRecords(ctx, f.Project, client.RecordFilter{
+				Kind:            f.Kind,
+				Session:         session,
+				IncludeArchived: incArchived,
+				Page:            f.Page,
+			})
+			if err != nil {
+				return err
+			}
+			return a.emit(g, resp, a.renderRecordList)
 		}
 		c, err := a.client(g, true)
 		if err != nil {

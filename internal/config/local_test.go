@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 )
 
@@ -87,6 +86,9 @@ func TestLoadLocalSeedsAuthIsolatesEnvAndRejectsCorruptFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLocal: %v", err)
 	}
+	if !cfg.LocalMode {
+		t.Error("LocalMode = false, want true")
+	}
 	if cfg.Addr != "127.0.0.1:8420" {
 		t.Errorf("Addr = %q, want 127.0.0.1:8420", cfg.Addr)
 	}
@@ -137,8 +139,13 @@ func TestLoadLocalSeedsAuthIsolatesEnvAndRejectsCorruptFile(t *testing.T) {
 		t.Errorf("corrupt local-auth.json was overwritten: %q", string(afterCorrupt))
 	}
 
-	// Regression check: remote Load still requires AGB_TOKEN and AGB_ACTORS
-	if _, err := Load(env(map[string]string{"AGB_LOCAL_DATA_DIR": dir})); err == nil || !strings.Contains(err.Error(), "AGB_TOKEN") {
-		t.Errorf("remote Load regression: err=%v", err)
+	// Regression check: remote Load ignores AGB_LOCAL_DATA_DIR and local-auth.json.
+	remoteCfg, err := Load(env(map[string]string{"AGB_LOCAL_DATA_DIR": dir}))
+	if err != nil {
+		t.Fatalf("remote Load with AGB_LOCAL_DATA_DIR: %v", err)
+	}
+	if remoteCfg.LocalMode || remoteCfg.Token != "" || len(remoteCfg.SeedTokens) != 0 {
+		t.Errorf("remote Load leaked local auth: LocalMode=%v Token=%q SeedTokens=%d",
+			remoteCfg.LocalMode, remoteCfg.Token, len(remoteCfg.SeedTokens))
 	}
 }

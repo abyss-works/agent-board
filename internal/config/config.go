@@ -41,6 +41,8 @@ type Config struct {
 	// so agent actors can authenticate without a browser login. Empty for a
 	// remote server.
 	SeedTokens map[string]string
+	// LocalMode reports whether the server was started with --local.
+	LocalMode bool
 }
 
 // ContextEngine configures optional external model adapters and retrieval
@@ -120,6 +122,22 @@ func (e Embedding) Enabled() bool { return e.APIKey != "" }
 // MinTokenLength is the shortest AGB_TOKEN the server accepts.
 const MinTokenLength = 32
 
+var defaultActors = []model.Actor{
+	{ID: "owner", Kind: model.ActorUser},
+	{ID: "claude", Kind: model.ActorAgent},
+	{ID: "codex", Kind: model.ActorAgent},
+	{ID: "gemini", Kind: model.ActorAgent},
+	{ID: "system", Kind: model.ActorUser},
+}
+
+// DefaultActors returns a fresh copy of the default actor list used when
+// AGB_ACTORS is unset or empty.
+func DefaultActors() []model.Actor {
+	out := make([]model.Actor, len(defaultActors))
+	copy(out, defaultActors)
+	return out
+}
+
 // Load reads the configuration through getenv (usually os.Getenv).
 func Load(getenv func(string) string) (*Config, error) {
 	cfg := &Config{
@@ -170,17 +188,19 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 
 	var errs []error
-	if cfg.Token == "" {
-		errs = append(errs, errors.New("AGB_TOKEN is required"))
-	} else if len(cfg.Token) < MinTokenLength {
+	if cfg.Token != "" && len(cfg.Token) < MinTokenLength {
 		errs = append(errs, fmt.Errorf("AGB_TOKEN must be at least %d characters", MinTokenLength))
 	}
 
-	actors, err := parseActors(getenv("AGB_ACTORS"))
-	if err != nil {
-		errs = append(errs, err)
+	if rawActors := getenv("AGB_ACTORS"); strings.TrimSpace(rawActors) == "" {
+		cfg.Actors = DefaultActors()
+	} else {
+		actors, err := parseActors(rawActors)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		cfg.Actors = actors
 	}
-	cfg.Actors = actors
 
 	if cfg.DatabaseURL != "" {
 		if err := validateDatabaseURL(cfg.DatabaseURL); err != nil {

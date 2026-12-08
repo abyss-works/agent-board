@@ -42,14 +42,16 @@ type document struct {
 		Field  string `json:"field"`
 		Reason string `json:"reason"`
 	} `json:"warnings"`
-	SHA256    string  `json:"sha256"`
-	Size      int     `json:"size"`
-	Content   *string `json:"content"`
-	CreatedAt string  `json:"created_at"`
-	CreatedBy string  `json:"created_by"`
-	UpdatedAt string  `json:"updated_at"`
-	UpdatedBy string  `json:"updated_by"`
-	Snippet   *string `json:"snippet"`
+	SHA256         string          `json:"sha256"`
+	Size           int             `json:"size"`
+	Content        *string         `json:"content"`
+	CreatedAt      string          `json:"created_at"`
+	CreatedBy      string          `json:"created_by"`
+	UpdatedAt      string          `json:"updated_at"`
+	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *sessionSummary `json:"created_session"`
+	UpdatedSession *sessionSummary `json:"updated_session"`
+	Snippet        *string         `json:"snippet"`
 }
 
 type documentConflict struct {
@@ -189,6 +191,16 @@ func TestDocuments(t *testing.T) {
 		}
 		documentKeys := []string{"archived", "created_at", "created_by", "date", "imported", "issues", "kind", "name", "path", "project", "related", "sha256", "size",
 			"state", "superseded_by", "supersedes", "tags", "title", "unresolved_refs", "updated_at", "updated_by"}
+		if pgMode {
+			documentKeys = append(documentKeys, "created_session", "updated_session")
+			if d.CreatedSession == nil || d.CreatedSession.ID <= 0 || d.CreatedSession.Actor != "claude" || d.CreatedSession.SessionID != sessionID || d.CreatedSession.Host != defaultHost ||
+				d.CreatedSession.UserID == nil || *d.CreatedSession.UserID != "owner" || d.CreatedSession.Stale {
+				t.Errorf("created_session = %+v", d.CreatedSession)
+			}
+			if !reflect.DeepEqual(d.UpdatedSession, d.CreatedSession) {
+				t.Errorf("updated_session = %+v, want %+v", d.UpdatedSession, d.CreatedSession)
+			}
+		}
 		wantKeys := append(append([]string{}, documentKeys...), "warnings")
 		sort.Strings(wantKeys)
 		if got := jsonKeys(t, r.body); !reflect.DeepEqual(got, wantKeys) {
@@ -207,6 +219,9 @@ func TestDocuments(t *testing.T) {
 		full := decode[document](t, one)
 		if full.Content == nil || *full.Content != decision || full.SHA256 != d.SHA256 {
 			t.Errorf("single document = %s", one)
+		}
+		if pgMode && (!reflect.DeepEqual(full.CreatedSession, d.CreatedSession) || !reflect.DeepEqual(full.UpdatedSession, d.UpdatedSession)) {
+			t.Errorf("single document sessions = (%+v, %+v), want (%+v, %+v)", full.CreatedSession, full.UpdatedSession, d.CreatedSession, d.UpdatedSession)
 		}
 		wantFull := append(append([]string{}, documentKeys...), "content")
 		sort.Strings(wantFull)
@@ -591,7 +606,10 @@ func TestDocuments(t *testing.T) {
 			}
 			h := good.Clone()
 			h.Set("X-Actor", "nobody")
-			wantError(t, send(t, tg.method, tg.path, raw, h), 400, "bad_request")
+			e := wantError(t, send(t, tg.method, tg.path, raw, h), 422, "validation_failed")
+			if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
+				t.Errorf("%s %s unknown actor details = %+v", tg.method, tg.path, e.Error.Details)
+			}
 			// An agent works with its own token and not with the shared one.
 			h = good.Clone()
 			h.Set("X-Actor", "claude")

@@ -22,6 +22,7 @@ type Client struct {
 	Actor      string
 	SessionID  string
 	ClientHost string
+	Model      string // optional execution model sent in X-Model
 	Version    string // reported in User-Agent as agb/<Version>
 	HTTP       *http.Client
 }
@@ -72,6 +73,20 @@ func (c *Client) Request(ctx context.Context, method, path string, body any, ext
 	return c.send(ctx, method, path, body, extra, true)
 }
 
+// WithSession returns a shallow copy of c that sends sessionID in X-Session-Id.
+func (c *Client) WithSession(sessionID string) *Client {
+	cp := *c
+	cp.SessionID = sessionID
+	return &cp
+}
+
+// WithModel returns a shallow copy of c that sends modelName in X-Model.
+func (c *Client) WithModel(modelName string) *Client {
+	cp := *c
+	cp.Model = modelName
+	return &cp
+}
+
 // send is Request, with the token and the trace headers only when
 // authenticated is true. The two calls that start a login are made before the
 // client has a token and send none of them.
@@ -95,6 +110,9 @@ func (c *Client) send(ctx context.Context, method, path string, body any, extra 
 		req.Header.Set("X-Actor", c.Actor)
 		req.Header.Set("X-Session-Id", c.SessionID)
 		req.Header.Set("X-Client-Host", c.ClientHost)
+		if c.Model != "" {
+			req.Header.Set("X-Model", c.Model)
+		}
 	}
 	req.Header.Set("User-Agent", "agb/"+c.Version)
 	req.Header.Set("Accept", "application/json")
@@ -163,6 +181,9 @@ func (c *Client) Stream(ctx context.Context, path string, extra http.Header) (*h
 	req.Header.Set("X-Actor", c.Actor)
 	req.Header.Set("X-Session-Id", c.SessionID)
 	req.Header.Set("X-Client-Host", c.ClientHost)
+	if c.Model != "" {
+		req.Header.Set("X-Model", c.Model)
+	}
 	req.Header.Set("User-Agent", "agb/"+c.Version)
 	req.Header.Set("Accept", "text/event-stream")
 	for k, vs := range extra {

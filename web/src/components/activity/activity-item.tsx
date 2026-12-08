@@ -83,8 +83,12 @@ export function ActivityItem({ activity: a, flash, showIssue = true, compact, to
               <IssueKey issueKey={a.issue} className="text-foreground/80" />
             </IssueLink>
           ) : null}
-          <span className="ml-auto truncate font-mono text-[0.625rem] text-muted-foreground/70" title={`세션 ${a.session_id} · 기기 ${a.client_host}`}>
+          <span
+            className="ml-auto truncate font-mono text-[0.625rem] text-muted-foreground/70"
+            title={`세션 ${a.session_id} · 기기 ${a.client_host}${a.user_id ? ` · 지시 ${a.user_id}` : ''}`}
+          >
             {a.session_id.length > 18 ? `${a.session_id.slice(0, 18)}…` : a.session_id} · {a.client_host}
+            {a.user_id ? ` · 지시 ${a.user_id}` : ''}
           </span>
         </div>
         {a.kind === 'commented' && a.body ? (

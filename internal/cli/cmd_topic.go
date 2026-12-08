@@ -11,9 +11,14 @@ import (
 	"github.com/wsk0715/agent-board/internal/model"
 )
 
-var topicCmd = &command{name: "topic", summary: "대주제·주제 관리", subs: []*command{
-	topicListCmd, topicCreateCmd, topicUpdateCmd, topicDeleteCmd,
-}}
+var topicCmd = &command{
+	name:    "topic",
+	summary: "대주제·주제 관리 (SQLite 호환)",
+	note:    "\n주제는 SQLite 호환 전용입니다. PostgreSQL에서는 이슈 라벨을 씁니다.\n",
+	subs: []*command{
+		topicListCmd, topicCreateCmd, topicUpdateCmd, topicDeleteCmd,
+	},
+}
 
 // topicList is the response of the topic list endpoint.
 type topicList struct {

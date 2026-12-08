@@ -70,6 +70,15 @@ func (f *fakeServer) on(method, path string, c canned) { f.routes[method+" "+pat
 
 func (f *fakeServer) last() recorded { return f.reqs[len(f.reqs)-1] }
 
+func (f *fakeServer) lastMatching(method, path string) recorded {
+	for i := len(f.reqs) - 1; i >= 0; i-- {
+		if f.reqs[i].Method == method && f.reqs[i].Path == path {
+			return f.reqs[i]
+		}
+	}
+	return recorded{}
+}
+
 type harness struct {
 	app    *App
 	stdout *bytes.Buffer
@@ -231,7 +240,7 @@ func TestIssueUpdateSendsMergePatch(t *testing.T) {
 	if code := h.run("issue", "update", "CLI-1", "--status", "doing", "--no-parent", "--title", "새 제목"); code != 0 {
 		t.Fatalf("code=%d stderr=%s", code, h.stderr)
 	}
-	req := srv.last()
+	req := srv.lastMatching("PATCH", "/v1/issues/CLI-1")
 	var got map[string]any
 	json.Unmarshal([]byte(req.Body), &got)
 	if got["status"] != "doing" || got["title"] != "새 제목" {

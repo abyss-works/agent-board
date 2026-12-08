@@ -1,6 +1,27 @@
-import { ActivityIcon, BookOpenIcon, FileTextIcon, GitPullRequestIcon, LayersIcon, SearchIcon, ChevronsUpDownIcon, FolderIcon, FolderTreeIcon, KanbanIcon, KeyRoundIcon, LayoutDashboardIcon, ListIcon, LogOutIcon, MilestoneIcon, PlusIcon, SettingsIcon, TerminalIcon, Trash2Icon } from 'lucide-react'
+import {
+  ActivityIcon,
+  BookOpenIcon,
+  ChevronsUpDownIcon,
+  FileTextIcon,
+  FolderIcon,
+  GitCommitHorizontalIcon,
+  GitPullRequestIcon,
+  KanbanIcon,
+  KeyRoundIcon,
+  LayersIcon,
+  LayoutDashboardIcon,
+  ListIcon,
+  LogOutIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  SearchIcon,
+  SettingsIcon,
+  TerminalIcon,
+  Trash2Icon,
+  UsersIcon,
+} from 'lucide-react'
 import { useState, type ComponentType, type SVGProps } from 'react'
-import { NavLink } from 'react-router'
+import { Link, NavLink } from 'react-router'
 import { useActors, useProjects } from '@/api/queries'
 import type { Project } from '@/api/types'
 import { useConnection } from '@/app/connection'
@@ -8,7 +29,6 @@ import { useAppState } from '@/app/state'
 import { IssueCreateDialog } from '@/components/issue/issue-create-dialog'
 import { ProjectDeleteDialog } from '@/components/project/project-delete-dialog'
 import { ProjectDialog } from '@/components/project/project-dialog'
-import { TopicManageDialog } from '@/components/project/topic-manage-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -33,7 +53,7 @@ const MENU_ICON: Record<string, ComponentType<SVGProps<SVGSVGElement>>> = {
   '/board': KanbanIcon,
   '/issues': ListIcon,
   '/activity': ActivityIcon,
-  '/milestones': MilestoneIcon,
+  '/stages': LayersIcon,
 }
 
 const menuLinkClass = ({ isActive }: { isActive: boolean }) =>
@@ -54,15 +74,47 @@ function Brand() {
   )
 }
 
+export function ProjectMenuActions({
+  current,
+  onCreate,
+  onEdit,
+  onDelete,
+}: {
+  current: Project | null
+  onCreate: () => void
+  onEdit: (p: Project) => void
+  onDelete: (p: Project) => void
+}) {
+  return (
+    <>
+      <DropdownMenuItem onSelect={onCreate}>
+        <PlusIcon />새 프로젝트
+      </DropdownMenuItem>
+      {current ? (
+        <>
+          <DropdownMenuItem onSelect={() => onEdit(current)}>
+            <SettingsIcon />
+            {current.key} 설정
+          </DropdownMenuItem>
+          {current.status !== 'deleted' ? (
+            <DropdownMenuItem variant="destructive" onSelect={() => onDelete(current)}>
+              <Trash2Icon />
+              {current.key} 삭제
+            </DropdownMenuItem>
+          ) : null}
+        </>
+      ) : null}
+    </>
+  )
+}
+
 function ProjectSwitcher({
   onCreate,
   onEdit,
-  onTopics,
   onDelete,
 }: {
   onCreate: () => void
   onEdit: (p: Project) => void
-  onTopics: (p: Project) => void
   onDelete: (p: Project) => void
 }) {
   const { project, selectProject } = useAppState()
@@ -111,38 +163,24 @@ function ProjectSwitcher({
         </DropdownMenuRadioGroup>
         {projects.isError ? <div className="px-2 py-1.5 text-[0.6875rem] text-destructive">프로젝트 목록을 불러오지 못했습니다.</div> : null}
         <DropdownMenuSeparator />
-        <DropdownMenuItem onSelect={onCreate}>
-          <PlusIcon />새 프로젝트
-        </DropdownMenuItem>
-        {current ? (
-          <>
-            <DropdownMenuItem onSelect={() => onEdit(current)}>
-              <SettingsIcon />
-              {current.key} 설정
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => onTopics(current)}>
-              <FolderTreeIcon />
-              {current.key} 주제 관리
-            </DropdownMenuItem>
-            {current.status !== 'deleted' ? (
-              <DropdownMenuItem variant="destructive" onSelect={() => onDelete(current)}>
-                <Trash2Icon />
-                {current.key} 삭제
-              </DropdownMenuItem>
-            ) : null}
-          </>
-        ) : null}
+        <ProjectMenuActions current={current} onCreate={onCreate} onEdit={onEdit} onDelete={onDelete} />
       </DropdownMenuContent>
     </DropdownMenu>
   )
 }
 
-/** 현재 행위자. 사용자 행위자가 둘 이상이면 눌러서 바꿀 수 있다. */
+/** 현재 행위자. 쿠키 세션 인증에서는 본인 사용자로 고정되고, 레거시 모드에서 사용자 행위자가 둘 이상이면 눌러서 바꿀 수 있다. */
 function ActorSwitcher() {
-  const { actor, selectActor } = useAppState()
+  const { actor, authStatus, selectActor } = useAppState()
   const actors = useActors()
   const users = actors.data ? userActorIds(actors.data.items) : []
   const name = <span className="font-mono text-foreground/80">{actor}</span>
+  if (authStatus === 'authenticated')
+    return (
+      <span className="flex min-w-0 items-center gap-1">
+        <span className="truncate">사용자 {name}</span>
+      </span>
+    )
   // 목록이 도착해도 폭이 바뀌지 않도록, 바꿀 수 없을 때도 아이콘 자리를 비워 둔다.
   if (!actor || !canSwitchActor(users))
     return (
@@ -200,12 +238,14 @@ export function ConnectionStatus() {
 }
 
 export function Sidebar() {
-  const { logout, project, selectProject } = useAppState()
+  const { authStatus, authSession, logout, project, selectProject } = useAppState()
   const [newIssue, setNewIssue] = useState(false)
   const [createProject, setCreateProject] = useState(false)
   const [editProject, setEditProject] = useState<Project | null>(null)
-  const [topicProject, setTopicProject] = useState<Project | null>(null)
   const [deleteProject, setDeleteProject] = useState<Project | null>(null)
+  const showPasskeyPrompt =
+    authStatus === 'authenticated' && authSession != null && !authSession.local_mode && !authSession.has_passkey
+  const isLocalMode = authSession?.local_mode === true
 
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
@@ -213,7 +253,7 @@ export function Sidebar() {
         <Brand />
       </div>
       <div className="space-y-2 px-3">
-        <ProjectSwitcher onCreate={() => setCreateProject(true)} onEdit={setEditProject} onTopics={setTopicProject} onDelete={setDeleteProject} />
+        <ProjectSwitcher onCreate={() => setCreateProject(true)} onEdit={setEditProject} onDelete={setDeleteProject} />
         <Button variant="secondary" size="sm" className="w-full justify-start" onClick={() => setNewIssue(true)}>
           <PlusIcon />새 이슈
         </Button>
@@ -235,6 +275,10 @@ export function Sidebar() {
           <TerminalIcon className="size-4" />
           <span className="flex-1">세션</span>
         </NavLink>
+        <NavLink to="/messages" className={menuLinkClass}>
+          <MessageSquareIcon className="size-4" />
+          <span className="flex-1">메시지</span>
+        </NavLink>
         <NavLink to="/documents" className={menuLinkClass}>
           <BookOpenIcon className="size-4" />
           <span className="flex-1">기록</span>
@@ -243,9 +287,9 @@ export function Sidebar() {
           <SearchIcon className="size-4" />
           <span className="flex-1">통합 조회</span>
         </NavLink>
-        <NavLink to="/stages" className={menuLinkClass}>
-          <LayersIcon className="size-4" />
-          <span className="flex-1">에픽·마일스톤</span>
+        <NavLink to="/commits" className={menuLinkClass}>
+          <GitCommitHorizontalIcon className="size-4" />
+          <span className="flex-1">커밋 조회</span>
         </NavLink>
         <NavLink to="/specs" className={menuLinkClass}>
           <FileTextIcon className="size-4" />
@@ -255,6 +299,10 @@ export function Sidebar() {
           <GitPullRequestIcon className="size-4" />
           <span className="flex-1">연결 검토</span>
         </NavLink>
+        <NavLink to="/actors" className={menuLinkClass}>
+          <UsersIcon className="size-4" />
+          <span className="flex-1">행위자</span>
+        </NavLink>
         <NavLink to="/tokens" className={menuLinkClass}>
           <KeyRoundIcon className="size-4" />
           <span className="flex-1">접속 토큰</span>
@@ -263,20 +311,40 @@ export function Sidebar() {
 
       <div className="mt-auto space-y-2 border-t border-sidebar-border p-3">
         <ConnectionStatus />
+        {showPasskeyPrompt ? (
+          <Link
+            to="/actors"
+            className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[0.6875rem] font-medium text-amber-300 transition-colors hover:bg-amber-500/15"
+          >
+            <KeyRoundIcon className="size-3 shrink-0" />
+            <span className="truncate">패스키 등록하기</span>
+          </Link>
+        ) : null}
         <div className="flex items-center gap-2 text-[0.6875rem] text-muted-foreground">
-          <span className="size-2 rounded-full bg-sky-400" />
+          <span className="size-2 shrink-0 rounded-full bg-sky-400" />
           <ActorSwitcher />
-          <Button variant="ghost" size="xs" className="ml-auto" onClick={logout} title="토큰을 지우고 로그인 화면으로">
-            <LogOutIcon />
-            로그아웃
-          </Button>
+          {isLocalMode ? (
+            <span className="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
+              로컬 자동 접속
+            </span>
+          ) : (
+            <Button
+              variant="ghost"
+              size="xs"
+              className="ml-auto"
+              onClick={logout}
+              title={authStatus === 'authenticated' ? '로그아웃하고 로그인 화면으로' : '토큰을 지우고 로그인 화면으로'}
+            >
+              <LogOutIcon />
+              로그아웃
+            </Button>
+          )}
         </div>
       </div>
 
       <IssueCreateDialog open={newIssue} onOpenChange={setNewIssue} />
       <ProjectDialog open={createProject} onOpenChange={setCreateProject} onCreated={(p) => selectProject(p.key)} />
       <ProjectDialog open={editProject !== null} onOpenChange={(o) => !o && setEditProject(null)} project={editProject ?? undefined} />
-      <TopicManageDialog open={topicProject !== null} onOpenChange={(o) => !o && setTopicProject(null)} project={topicProject} />
       <ProjectDeleteDialog
         open={deleteProject !== null}
         onOpenChange={(o) => !o && setDeleteProject(null)}

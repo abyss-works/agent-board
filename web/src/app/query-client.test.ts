@@ -24,6 +24,8 @@ function setup(store: KeyValueStore = memoryStore()) {
 describe('createQueryClient 행위자 거절', () => {
   it.each([
     [400, 'unknown_actor'],
+    [422, 'actor_not_registered'],
+    [403, 'actor_inactive'],
     [403, 'actor_mismatch'],
   ])('%i %s이면 목록 캐시를 버리고 저장된 행위자를 지운 뒤 알린다', async (status, reason) => {
     const { storage, client, onUnauthorized, onActorCleared, fail } = setup()

@@ -216,6 +216,9 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
         [QUERY_ROOT, 'agenda'],
         [QUERY_ROOT, 'labels'],
         [QUERY_ROOT, 'milestones'],
+        [QUERY_ROOT, 'stage-milestones'],
+        [QUERY_ROOT, 'epics'],
+        [QUERY_ROOT, 'epic'],
         [QUERY_ROOT, 'sessions'],
         [QUERY_ROOT, 'session'],
       ]
@@ -243,6 +246,7 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
     case 'milestone':
       return [
         [QUERY_ROOT, 'milestones'],
+        [QUERY_ROOT, 'stage-milestones'],
         [QUERY_ROOT, 'issues'],
         [QUERY_ROOT, 'issue'],
         [QUERY_ROOT, 'overview'],
@@ -256,7 +260,25 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
       return [
         [QUERY_ROOT, 'documents'],
         [QUERY_ROOT, 'document'],
+        [QUERY_ROOT, 'records'],
         [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'record':
+      return [
+        [QUERY_ROOT, 'records'],
+        [QUERY_ROOT, 'documents'],
+        [QUERY_ROOT, 'document'],
+        [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'spec':
+      return [
+        [QUERY_ROOT, 'specs'],
+        [QUERY_ROOT, 'spec'],
+        [QUERY_ROOT, 'spec-revisions'],
         [QUERY_ROOT, 'sessions'],
         [QUERY_ROOT, 'session'],
       ]
@@ -276,6 +298,45 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
         [QUERY_ROOT, 'session'],
         [QUERY_ROOT, 'issue', ev.subject],
         [QUERY_ROOT, 'issues'],
+      ]
+    case 'span': {
+      const keys: (readonly unknown[])[] = [
+        [QUERY_ROOT, 'issue-spans', ev.subject],
+        [QUERY_ROOT, 'epic-spans'],
+        [QUERY_ROOT, 'issue', ev.subject],
+        [QUERY_ROOT, 'issues'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+      if (ev.actor && ev.session_id) {
+        keys.push([QUERY_ROOT, 'session-spans', ev.actor, ev.session_id])
+      } else {
+        keys.push([QUERY_ROOT, 'session-spans'])
+      }
+      if (ev.kind === 'span.git_recorded') {
+        keys.push([QUERY_ROOT, 'commit-lookup'])
+      }
+      return keys
+    }
+    case 'message':
+      return [
+        [QUERY_ROOT, 'messages'],
+        [QUERY_ROOT, 'message'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'epic':
+      return [
+        [QUERY_ROOT, 'epics'],
+        ev.subject ? [QUERY_ROOT, 'epic', ev.subject] : [QUERY_ROOT, 'epic'],
+        ev.subject ? [QUERY_ROOT, 'epic-spans', ev.subject] : [QUERY_ROOT, 'epic-spans'],
+        [QUERY_ROOT, 'issues'],
+        [QUERY_ROOT, 'issue'],
+        [QUERY_ROOT, 'board'],
+        [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'agenda'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
       ]
     default:
       return []

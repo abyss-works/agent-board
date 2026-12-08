@@ -87,9 +87,13 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 
 ### 인증
 
-- 공용 토큰(`AGB_TOKEN`, 32자 이상): `kind=user` 행위자만 씁니다.
+- 웹 사용자 인증(내장): 패스키(WebAuthn), 1회용 개통·로그인·초대 링크(`agbl_` 접두어, `/?login=<코드>`), `HttpOnly` 장기 세션 쿠키(`agb_session`, 90일 유효·잔여 60일 미만 시 자동 연장)로 동작합니다.
+  - 서버를 처음 실행해 등록된 패스키와 활성 웹 세션이 없으면, 서버가 표준 오류에 1회용 개통 링크(24시간 유효)를 출력합니다. 브라우저로 열어 진입한 뒤 패스키를 등록하면 다음부터 패스키로 바로 로그인할 수 있습니다.
+  - `agb serve --local` 로컬 서버는 루프백(`127.0.0.1`) 접속 시 별도 로그인 없이 자동으로 웹 세션을 발급해 진입합니다.
+  - 추가 기기 로그인이나 다른 사용자 초대 링크는 `agb auth link [--for <사용자ID>] [--ttl <기간>]`으로 발급하고, `agb web`으로 현재 접속 대상의 웹 화면을 브라우저로 바로 열 수 있습니다(로컬 모드면 로그인 링크 없이, 원격 모드에서 사용자 토큰이 있으면 1회용 로그인 링크를 발급해 열고, 토큰이 없거나 에이전트 토큰이면 패스키 화면으로 엽니다).
+- 공용 토큰(`AGB_TOKEN`, 선택, 지정 시 32자 이상): `kind=user` 행위자 전용입니다. CLI 관리나 자동화가 필요할 때 선택적으로 설정하며, 비워도 웹 인증과 에이전트 기기 승인으로 서버를 사용할 수 있습니다.
 - 행위자 토큰(`agb_` 접두어): 에이전트가 `agb login`으로 받습니다. 서버가 승인 요청을 만들고(코드 8자, 10분 유효), 사용자가 웹의 `/device` 화면에서 코드를 확인해 승인하면 CLI가 토큰으로 바꿉니다. 같은 기기에서 같은 행위자가 다시 로그인하면 이전 토큰은 폐기됩니다. 서버는 토큰의 해시만 저장합니다.
-- 인증이 필요한 모든 요청은 `X-Actor`, `X-Session-Id`, `X-Client-Host` 헤더가 정확히 하나씩 있어야 합니다. 토큰과 `X-Actor`가 맞지 않으면 403(`actor_mismatch`)입니다. 예외로, 공용 토큰의 `GET /v1/actors`는 `X-Actor` 없이 부를 수 있습니다(`X-Session-Id`와 `X-Client-Host`는 필요합니다). 클라이언트가 사용자 행위자를 알기 전에 목록을 받기 위해서입니다.
+- 인증이 필요한 모든 요청은 `X-Actor`, `X-Session-Id`, `X-Client-Host` 헤더가 정확히 하나씩 있어야 합니다. 토큰과 `X-Actor`가 맞지 않으면 403(`actor_mismatch`)입니다. 예외로, 공용 토큰의 `GET /v1/actors`는 `X-Actor` 없이 부를 수 있고(`X-Session-Id`와 `X-Client-Host`는 필요), 웹 세션 쿠키 인증 요청은 `X-Actor`를 생략하면 세션의 사용자 행위자로 해석됩니다.
 
 ## 구성 요소
 
@@ -109,7 +113,8 @@ plugin/           Claude Code 플러그인. 훅 설정만 담고, 훅은 "agb ho
 .claude-plugin/   이 저장소를 Claude Code 마켓플레이스로 등록하게 하는 목록(marketplace.json)
 web/              React 19 + Vite + TanStack Query 웹 클라이언트
 e2e/              실행 중인 서버에 대고 도는 종단 테스트(빌드 태그 e2e)
-deploy/           전환기 폴백 compose 파일. 운영 매니페스트는 k8s/prod에 있다
+deploy/           운영 Docker Compose 구성과 배포 절차
+k8s/              Kubernetes와 Argo CD 매니페스트
 ```
 
 - CLI는 서버와 HTTP로만 통신합니다.
@@ -221,45 +226,51 @@ claude plugin marketplace remove agent-board
 ### 서버 실행
 
 ```bash
-export AGB_TOKEN="$(openssl rand -hex 32)"
-export AGB_ACTORS=owner:user,claude:agent
 (cd web && pnpm install && pnpm build)
 AGB_WEB_DIR=web/dist ./agb serve
 ```
 
 `./agb`와 `web/`은 저장소를 clone한 폴더 기준입니다.
 
-`AGB_WEB_DIR`을 지정하지 않으면 웹 화면이 없어서 에이전트 로그인(`/device`)을 웹 화면으로 승인할 수 없습니다.
-
-기본 주소는 `127.0.0.1:8420`, 기본 데이터 폴더는 `./data`입니다. 로그는 표준 오류에 JSON 한 줄씩 남습니다. 웹 클라이언트는 서버에 선언된 사용자 행위자(`kind=user`)를 씁니다. 웹을 쓰려면 사용자 행위자를 하나 이상 선언합니다.
+- `AGB_TOKEN`과 `AGB_ACTORS`는 선택입니다. `AGB_ACTORS`를 생략하면 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent,system:user`)가 등록되고, `AGB_TOKEN`을 생략해도 내장 웹 인증(개통 링크·패스키·장기 세션 쿠키)으로 바로 쓸 수 있습니다.
+- 등록된 패스키와 활성 웹 세션이 없는 첫 기동에서는 서버가 표준 오류에 1회용 개통 링크(`/?login=...`, 24시간 유효)를 출력합니다. 브라우저로 열어 진입한 뒤 패스키를 등록하세요.
+- `AGB_WEB_DIR`을 지정하지 않으면 웹 화면이 없어서 개통 링크 진입과 에이전트 로그인(`/device`) 승인을 웹 화면으로 할 수 없습니다.
+- 기본 주소는 `127.0.0.1:8420`, 기본 데이터 폴더는 `./data`입니다. 로그는 표준 오류에 JSON 한 줄씩 남습니다. 웹 클라이언트는 서버에 등록된 활성 사용자 행위자(`kind=user`)를 씁니다.
 
 ### 로컬 서버
 
 `agb serve --local`은 이 기기만 쓰는 로컬 서버를 띄웁니다. `127.0.0.1` 외 주소로는 받지 않고 `AGB_TOKEN`, `AGB_ACTORS`를 묻지 않습니다. 기본 데이터 폴더는 OS 사용자 데이터 폴더(Windows `%LocalAppData%\agb`, macOS `~/Library/Application Support/agb`, Linux `$XDG_DATA_HOME/agb`)이고 `--data-dir`이나 `AGB_LOCAL_DATA_DIR`로 바꿀 수 있습니다.
 
-첫 실행 때 `<data-dir>/local-auth.json`에 랜덤 공용 토큰과 에이전트별 토큰(`claude`, `codex`, `gemini`)을 만듭니다. 재시작하면 같은 파일을 다시 읽어 토큰과 데이터가 그대로 유지됩니다. CLI의 `local` 접속 대상은 설정 파일에 토큰이 없어도 이 시드 파일을 읽어 바로 접속하며, 행위자를 주지 않으면 `owner`로 봅니다. `--actor claude` 등으로 에이전트 행위자를 주면 로그인 없이 그 행위자 토큰을 씁니다.
+- 첫 실행 때 `<data-dir>/local-auth.json`에 랜덤 공용 토큰과 에이전트별 토큰(`claude`, `codex`, `gemini`)을 만듭니다. 재시작하면 같은 파일을 다시 읽어 토큰과 데이터가 그대로 유지됩니다.
+- CLI의 `local` 접속 대상은 설정 파일에 토큰이 없어도 이 시드 파일을 읽어 바로 접속하며, 행위자를 주지 않으면 `owner`로 봅니다. `--actor claude` 등으로 에이전트 행위자를 주면 로그인 없이 그 행위자 토큰을 씁니다.
+- 웹 화면은 루프백(`127.0.0.1`) 접속 시 별도 로그인이나 패스키 없이 자동으로 세션을 발급해 진입합니다. `agb web`으로 바로 브라우저를 열 수 있습니다.
 
 ### Docker
 
+별도의 `.env`나 `AGB_TOKEN` 생성 없이 바로 실행하면 PostgreSQL과 함께 즉시 기동됩니다.
+
 ```bash
-export AGB_TOKEN="$(openssl rand -hex 32)"
-export AGB_ACTORS=owner:user,claude:agent
 docker compose up -d --build
 curl http://127.0.0.1:3000/v1/health
+docker compose logs agb               # 첫 기동 시 출력된 1회용 개통 링크 확인
 ```
 
-응답에 `"status":"ok"`가 있으면 서버가 떠 있습니다. 웹 화면은 `http://127.0.0.1:3000/`에서 열립니다.
+응답에 `"status":"ok"`가 있으면 서버가 떠 있습니다. 웹 화면은 `http://127.0.0.1:3000/`에서 열리며, 첫 기동 로그의 1회용 개통 링크로 진입해 패스키를 등록할 수 있습니다.
 
 - `Dockerfile`은 웹을 빌드한 뒤 Go 바이너리와 함께 distroless 이미지에 담습니다. 컨테이너 안에서는 `AGB_ADDR=0.0.0.0:3000`, `AGB_DATA_DIR=/data`, `AGB_WEB_DIR=/web`이 기본값입니다.
+- `compose.yaml`은 `pg` 서비스(기본 DB·사용자·비밀번호 모두 `agb`, `AGB_PG_*`로 변경 가능)가 준비된 뒤 `agb` 서비스를 띄우고, `AGB_DATABASE_URL`을 자동으로 연결하며 기본 행위자(`owner:user,claude:agent,codex:agent,gemini:agent`)를 설정합니다.
+- 공용 토큰(`AGB_TOKEN`)은 기본 비어 있으며, CLI 관리나 자동화가 필요할 때만 32자 이상으로 지정합니다. 외부 노출 환경에서는 `AGB_PG_PASSWORD`를 안전한 값으로 바꾸고 `AGB_BIND`를 조정하세요.
 - 이미지를 빌드할 때 `AGB_VERSION`을 지정하면 그 값이 `agb version`과 `/v1/health` 응답의 `version`이 됩니다. 기본값은 `dev`입니다.
-- `compose.yaml`은 호스트의 `AGB_BIND`(기본 `0.0.0.0`)와 `AGB_PORT`(기본 `3000`)에 포트를 열고, 데이터를 이름 있는 볼륨 `agb-data`에 둡니다.
+- 호스트의 `AGB_BIND`(기본 `0.0.0.0`)와 `AGB_PORT`(기본 `3000`)에 포트를 열고, 데이터를 이름 있는 볼륨 `pg-data`와 `agb-data`에 둡니다.
 
 ### 서버 환경변수
 
 | 이름 | 필수 | 설명 |
 |---|---|---|
-| `AGB_TOKEN` | 예 | 공용 토큰. 32자 이상 |
-| `AGB_ACTORS` | 예 | `id:kind` 쉼표 목록. kind는 `user` 또는 `agent` |
+| `AGB_TOKEN` | | 공용 토큰(선택). 지정하면 32자 이상이며 사용자 행위자 전용. 비워도 내장 웹 인증(개통 링크·패스키·세션 쿠키)과 에이전트 기기 승인으로 동작 |
+| `AGB_ACTORS` | | `id:kind` 쉼표 목록(선택). kind는 `user` 또는 `agent`. 생략 시 `owner:user,claude:agent,codex:agent,gemini:agent,system:user` |
+| `AGB_DATABASE_URL` | | PostgreSQL 연결 문자열(`postgres://...`). 지정하면 PostgreSQL 모드로 실행, 비우면 SQLite 모드 |
+| `AGB_DB_MAX_CONNS` | | PostgreSQL 커넥션 풀 상한(1~1000, 기본 `16`) |
 | `AGB_ADDR` | | 수신 주소. 기본 `127.0.0.1:8420` |
 | `AGB_DATA_DIR` | | 데이터 폴더. 기본 `./data` |
 | `AGB_WEB_DIR` | | 빌드된 웹 클라이언트 폴더. 비우면 웹을 제공하지 않음 |
@@ -300,11 +311,13 @@ CLI는 옵션, 환경변수, 설정 파일 순으로 값을 정합니다. 설정
 
 에이전트가 기록하고 사용자는 결정한다는 분업을 전제로 합니다. 에이전트의 상세한 사용 절차는 `agb skill install`로 설치되는 스킬 문서에 있습니다.
 
-사용자의 준비(공용 토큰):
+사용자의 준비:
 
 ```bash
 agb config set url http://127.0.0.1:8420
-agb config set-token                 # 표준 입력에서 공용 토큰을 읽음
+agb web                              # 브라우저로 웹 열기 (로컬 자동 진입 또는 1회용 로그인 링크)
+agb auth link --for owner --ttl 15m  # 다른 기기 로그인·사용자 초대용 1회용 링크 발급 (사용자 토큰 필요)
+agb config set-token                 # (선택) 서버에 AGB_TOKEN을 켠 경우 표준 입력에서 공용 토큰을 저장
 agb --actor owner project create APP "예제 앱"
 ```
 
@@ -369,11 +382,12 @@ agb stats
 
 ## API 개요
 
-모든 경로는 `/v1` 아래에 있고 JSON을 주고받습니다. `GET /v1/health`와 로그인 시작 두 요청(`POST /v1/device-authorizations`, `POST /v1/tokens`)만 인증 없이 받습니다.
+모든 경로는 `/v1` 아래에 있고 JSON을 주고받습니다. `GET /v1/health`, 웹 인증 공개 경로(`GET /v1/auth/session`, `POST /v1/auth/local`, `POST /v1/auth/links/consume`, `POST /v1/auth/passkey/login/*`, `POST /v1/auth/logout`), 에이전트 로그인 시작 두 요청(`POST /v1/device-authorizations`, `POST /v1/tokens`)만 인증 없이 받습니다.
 
 | 영역 | 경로 |
 |---|---|
 | 상태 | `GET /health`, `GET /stats`, `GET /actors`, `GET /actors/me` |
+| 웹 인증 | `GET /auth/session`, `POST /auth/local`, `POST /auth/links`(사용자 전용), `POST /auth/links/consume`, `GET /auth/passkeys`(사용자 전용), `POST /auth/passkey/register/*`(사용자 전용), `DELETE /auth/passkeys/{id}`(사용자 전용), `POST /auth/passkey/login/*`, `POST /auth/logout` |
 | 세션 | `GET, POST /sessions`, `GET, PATCH /sessions/{actor}/{session_id}` |
 | 프로젝트 | `GET, POST /projects`, `GET, PATCH, DELETE /projects/{key}`, `GET /projects/{key}/activity`, `GET /projects/{key}/overview` |
 | 주제 | `GET, POST /projects/{key}/topics`, `PATCH, DELETE /topics/{id}` |
@@ -393,7 +407,9 @@ agb stats
 
 `web/`은 React 19, React Router 7, TanStack Query, Tailwind CSS 4, Radix UI로 만든 단일 페이지 앱입니다. 화면은 현황(`/overview`), 보드(`/board`, 드래그로 상태 변경), 이슈 목록과 상세(`/issues`, `/issues/:key`), 활동(`/activity`), 마일스톤, 기록 문서, 기기 승인(`/device`), 토큰 관리(`/tokens`)입니다.
 
-- 로그인은 공용 토큰 입력입니다. 토큰을 넣으면 서버의 사용자 행위자 목록을 받아, 하나면 그것을 쓰고 여럿이면 고르게 합니다. 고른 행위자는 브라우저에 저장되어 모든 요청의 행위자가 되며, 로그아웃해도 남아 다시 로그인할 때 목록에 있으면 묻지 않습니다. 사이드바에서 다른 사용자 행위자로 바꿀 수도 있습니다(둘 이상일 때). 서버가 저장된 행위자를 거절하면(선언에서 빠진 경우) 지우고 다시 정합니다. 기기 이름은 `web`으로 고정됩니다.
+- 로그인은 내장 웹 인증(패스키, 1회용 개통·로그인·초대 링크 `/?login=<코드>`, `HttpOnly` 장기 세션 쿠키 `agb_session` 90일·잔여 60일 미만 자동 연장)으로 동작합니다.
+- 서버가 `--local` 모드이면 루프백 접속 시 별도 로그인 절차 없이 자동으로 세션을 발급해 바로 진입합니다. 원격 서버는 첫 기동 시 서버 로그에 출력되는 1회용 개통 링크나 `agb web`·`agb auth link`로 받은 링크로 진입한 뒤 패스키를 등록해 다음부터 패스키로 로그인합니다.
+- 브라우저에 토큰을 직접 저장하지 않으며 모든 `/v1` API 요청과 SSE 연결은 같은 출처의 `HttpOnly` 세션 쿠키를 사용합니다. 기기 이름은 `web`으로 고정됩니다.
 - 운영 빌드는 같은 출처의 `/v1`을 부릅니다. 개발 서버(`pnpm dev`)는 Vite 프록시로 미리 정한 서버 중 하나를 골라 부릅니다.
 
 ## 개발과 테스트
@@ -425,18 +441,17 @@ pnpm dev         # 개발 서버
 
 ## 배포
 
-`.github/workflows/deploy.yml`은 `main` 브랜치 푸시와 수동 실행에서 돕니다.
+운영 서버는 호스트의 Docker Compose에서 실행합니다. 호스트 설정에 따라 SQLite 또는 PostgreSQL 모드를 사용합니다.
 
-1. Go 형식·vet·테스트와 웹 typecheck·lint·test·build를 실행합니다.
-2. `linux/arm64` 이미지를 빌드해 GHCR에 `git-<커밋 7자>`와 `main` 태그로 올립니다. 커밋 제목이 `vX.Y.Z`이면 그 값을 `release`로 넣습니다.
-3. `k8s/prod/deployment.yaml`의 `image` 태그를 `git-<커밋 7자>`로 고쳐 `main`에 커밋하고 푸시합니다.
-4. Argo CD가 `main`의 `k8s/prod`를 sync해 새 이미지로 파드를 굴립니다.
-5. `/v1/health`의 `version`이 새 빌드인지 확인합니다.
+`main`에 푸시하거나 `main`에서 [배포 워크플로](.github/workflows/deploy.yml)를 수동 실행하면 다음 순서로 진행합니다.
 
-`k8s/prod/`는 k3s 클러스터의 Deployment, Service, Ingress, TLS 인증서, PVC와 Argo CD Application을 모은 매니페스트입니다. Argo CD가 `main`의 이 경로를 감시하므로 워크플로는 클러스터에 직접 적용하지 않습니다.
+1. Go 포맷 검사, `go vet`, `go test`를 실행합니다. 웹은 typecheck, lint, test, build를 실행합니다.
+2. `linux/amd64`와 `linux/arm64` 멀티아키텍처 이미지를 GHCR에 발행합니다. SQLite용은 `git-<커밋 7자>`와 `main`, PostgreSQL용은 `git-<커밋 7자>-pg` 태그를 씁니다.
+3. 셀프 호스티드 러너가 설정된 배포 스크립트에 커밋 태그를 전달합니다. 호스트 배포가 활성화되어 있으면 스크립트가 Compose 구성을 적용하고 `/v1/health`의 `version`을 확인합니다.
+
+Compose 설정, PostgreSQL 전환, 백업 복원은 [운영 배포 안내](deploy/README.md)를 따릅니다. Kubernetes와 Argo CD 매니페스트는 `k8s/`에 있습니다.
 
 ## 관련 문서
 
 - [CHANGELOG.md](CHANGELOG.md): 버전별 변경 사항
 - [web/README.md](web/README.md): 웹 클라이언트 개발 서버, 단축키, 검증 명령
-- [deploy/README.md](deploy/README.md): 운영 배포 구성과 백업 복원 절차

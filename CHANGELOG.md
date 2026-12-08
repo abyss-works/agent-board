@@ -2,6 +2,95 @@
 
 버전마다 바뀐 점을 적는다. 버전은 `vX.Y.Z` 형식이며 `main` 브랜치의 병합 커밋 이름과 같다.
 
+## v0.18.0 (2026-12-08)
+
+### 운영자 확인 사항
+
+- 서버가 시작할 때 PostgreSQL은 `schema_migrations` 2에서 3(`0003_session_attribution_and_actor_registry.sql`), 4(`0004_work_span_and_git_attribution.sql`), 5(`0005_web_auth.sql`)로, SQLite는 `user_version` 26에서 27(`0027_web_auth.sql`)로 자동 이관한다. SQLite와 달리 `v0.17.0`의 PostgreSQL 마이그레이터는 내장 마이그레이션(`0001`, `0002`) 적용 여부만 확인하고 상위 스키마(3~5)에서 구 바이너리 기동을 차단하지 않는다. 태그만 `v0.17.0`으로 되돌리면 구 바이너리가 그대로 기동해 비활성 행위자 차단 우회, 세션 외래 키 누락, 작업 구간 미동기화, 웹 세션 인증 불가 같은 정합성 훼손이 발생한다. 업그레이드 직전에 `pg_dump` 백업을 확보하고, 롤백 시에는 백업 복원과 함께 이전 태그를 적용한다.
+- 호환 단절: 기기 승인(`PATCH /v1/device-authorizations/{user_code}`) 시 미등록 `agent` 행위자 자동 등록을 제거한다. 미등록 행위자 요청과 기기 로그인 시작은 `422 validation_failed`(`actor_not_registered`)로, 비활성 행위자는 `403 forbidden`(`actor_inactive`)으로 거절한다. 새 행위자는 사용자 권한으로 `POST /v1/actors`(`agb actor create <id> --kind agent|user` 또는 웹 `/actors`)에 먼저 등록한다.
+- `AGB_TOKEN`(지정 시 32자 이상 유지)과 `AGB_ACTORS`(생략 시 `owner:user,claude:agent,codex:agent,gemini:agent`와 기본 `system` 행위자)를 선택 설정으로 바꾼다. 운영 Compose(`deploy/compose.pg.prod.yaml`)는 명시적 환경변수 검증을 유지하며 루트 `compose.yaml`은 사전 토큰 생성 없이 바로 기동한다. 등록된 패스키와 활성 웹 세션이 없는 원격 서버가 처음 기동할 때는 24시간 유효한 1회용 개통 링크(`/?login=agbl_...`)를 표준 오류 로그에 출력한다.
+- `.github/workflows/deploy.yml`의 `deploy` 잡 러너 라벨을 `[self-hosted, agb-deploy]`로 통일한다.
+
+### 배포
+
+- GHCR 배포 이미지(`git-<커밋 7자>`, `git-<커밋 7자>-pg`, `main`)를 네이티브 `amd64`와 `arm64` 러너에서 병렬 빌드해 `linux/amd64`와 `linux/arm64` 멀티아키텍처 매니페스트로 동시 발행하고, `Dockerfile`의 빌드 스테이지에 `BUILDPLATFORM`과 `TARGETOS`/`TARGETARCH` 교차 빌드를 적용한다.
+- `.github/workflows/deploy.yml`의 `deploy` 잡 러너 라벨을 `[self-hosted, agb-deploy]`로 변경한다.
+- `deploy/README.md`의 호스트 Compose 배포 조건과 이미지 태그 안내를 정리한다.
+- 루트 `compose.yaml`이 별도 환경 파일이나 `AGB_TOKEN` 생성 없이 기본 설정으로 기동하도록 바꾼다.
+
+### 서버와 API
+
+- 행위자 레지스트리와 전 자원 세션 귀속을 더한다.
+  - `POST /v1/actors`, `PATCH /v1/actors/{id}`, `GET /v1/actors?include_inactive=true`를 더한다. `system`과 자기 자신의 비활성화는 `409 protected`로 막고, 행위자를 비활성화하면 열린 SSE 스트림과 웹 세션을 즉시 종료하며 대기 중인 기기 승인 토큰 교환을 차단한다.
+  - 세션 대리키(`session.id`)와 사용자 귀속(`user_id`)을 도입한다. 상태 자원(`project`, `epic`, `milestone`, `spec_document`, `record_document`, `issue`, `graph_edge`)과 `message.deleted_session` 조회 응답에는 `SessionSummary`를 포함하고, 이력·협업 자원에는 `session_pk`와 `user_id` 등 시점 불변 귀속 필드를 기록한다. `GET /v1/projects/{key}/records?session=` 필터와 `agb migrate`의 시드 행위자 호환, 세션 귀속 백필을 더한다.
+  - 이슈 상태 전이 시 점유 자동 동기화, 댓글 작성 시 이슈 갱신 정보 동기화, 30분(대기 상태 24시간) 유예 생존 판정을 복구한다.
+- 작업 구간(`work_span`, `work_span_git_range`, `work_span_git_commit`)과 단방향 Git 커밋 매핑을 더한다.
+  - `X-Model` 선택 헤더 검증, `issue_claim`과 연동되는 작업 구간 자동 시작·종료, `span.started`, `span.ended`, `span.git_recorded` SSE 이벤트를 더한다.
+  - HTTP API 8종(`GET`/`POST /v1/issues/{key}/spans`, `GET`/`PATCH /v1/spans/{id}`, `POST /v1/spans/{id}/git`, `GET /v1/epics/{key}/spans`, `GET /v1/sessions/{actor}/{session}/spans`, `GET /v1/commits/{sha}?repo=`)을 더한다. SQLite 모드에서는 `501 not_implemented`를 돌려준다.
+- 외부 의존 없는 내장 웹 인증을 더한다.
+  - Go 표준 라이브러리 기반 WebAuthn 검증(`ES256`, `RS256`, `EdDSA`), `agbl_` 1회용 개통, 로그인, 초대 링크, 90일 자동 연장 `HttpOnly` 세션 쿠키(`agb_session`), `--local` 루프백 자동 로그인(`POST /v1/auth/local`)을 더한다.
+  - 공개·보호 `/v1/auth/*` 12개 엔드포인트(`GET /v1/auth/session`, `POST /v1/auth/local`, `POST /v1/auth/links/consume`, `POST /v1/auth/passkey/login/begin`, `POST /v1/auth/passkey/login/finish`, `POST /v1/auth/logout`, `POST /v1/auth/session/upgrade`, `POST /v1/auth/links`, `GET /v1/auth/passkeys`, `POST /v1/auth/passkey/register/begin`, `POST /v1/auth/passkey/register/finish`, `DELETE /v1/auth/passkeys/{id}`)를 더한다.
+  - `Origin`, `Sec-Fetch-Site`, `X-Client-Host` 기반 CSRF 검증, 액세스 로그의 `?login=` 값 마스킹, `Referrer-Policy: no-referrer` 응답 헤더를 적용한다.
+
+### CLI와 MCP
+
+- `agb actor list`, `create`, `enable`, `disable` 명령을 더하고 미등록·비활성 행위자 오류 시 등록·활성화 안내를 출력한다.
+- 전 명령의 출력에 세션 귀속 정보를 표시하고 `record list`와 `doc list`에 `--session` 필터를 더한다.
+- `agb span` 하위 명령과 `agb commit show`를 더한다. 다중 Git 저장소의 커밋 범위를 자동으로 수집해 작업 구간에 기록한다.
+- MCP 도구에 3단 `session_id` 해석(`session_id` 인자, `_meta.session_id`, 기본 세션 순)을 적용하고 `agb_record_list`, `agb_span_start`, `agb_span_end`, `agb_span_list` 도구를 더한다.
+- 웹 진입 명령 `agb web`과 1회용 링크 발급 명령 `agb auth link`를 더하고, 최상위 도움말을 표준 명령 중심으로 재편한다.
+
+### 웹
+
+- 전 화면에 `SessionBadge` 세션 귀속 표시를 더하고, `/actors` 화면에 행위자 활성 관리, 패스키 등록·삭제, 초대 링크 발급 기능을 더한다.
+- 이슈, 에픽, 세션 상세 화면에 작업 구간과 Git 커밋 타임라인을 더한다.
+- 메시지 공간(`/messages`)과 Git 커밋 역조회(`/commits`) 화면을 더한다. `/milestones`를 `/stages`로 통합하고 폐기된 주제 관리 UI를 제거한다.
+- `LoginPage`에서 수동 공용 토큰 입력을 제거하고 패스키, 1회용 링크, 로컬 자동 진입 흐름으로 바꾼다. 기존 `localStorage` 토큰은 1회 쿠키 세션으로 승격한 뒤 삭제한다.
+- `/commits` 화면에서 대문자나 공백이 포함된 SHA 입력을 소문자로 정규화해 조회한다.
+- SSE 실시간 캐시 무효화 대상에 `message.*`, `epic.*` 이벤트와 `stage-milestones`, 에픽 쿼리 갱신을 더한다.
+
+### 스킬과 문서
+
+- 내장 스킬 `tool-agb`와 `README.md`에 행위자 레지스트리, 작업 구간과 커밋 조회, 표준 CLI와 MCP 접점, 내장 웹 인증(`agb web`, `agb auth link`) 안내를 더한다.
+
+## v0.17.0 (2026-12-01)
+
+### 운영자 확인 사항
+
+- PostgreSQL 17(`pgvector`, `PGroonga`) 저장소 모드(`AGB_DATABASE_URL`, `AGB_DB_MAX_CONNS`)와 SQLite에서 PostgreSQL로 1:1 이관하는 `agb migrate --source` 명령을 도입한다.
+- PostgreSQL 모드에서는 기존 SQLite 모드와 의도된 API 차이가 있다. 프로젝트 목록에서 `GLOBAL`을 제외하고, 주제는 라벨로 통합해 쓰기 요청은 `410 topic_removed`, 이슈 `topic` 지정은 `422 topic_removed`로 거절한다. 마일스톤은 3단계(`planned`, `active`, `closed`)로 운영하며 `target_date`를 제거하고, `active` 마일스톤 범위 잠금(`422 milestone_scope_locked`)을 적용한다. 이슈 `parent`는 에픽으로 매핑하고 `depends_on`은 그래프 간선으로 저장한다.
+- PostgreSQL 백업은 `pg_dump -Fc` 형식을 쓰며, SQLite 백업과 분리된 `AGB_BACKUP_PREFIX`와 임시 덤프 볼륨을 사용한다.
+
+### 배포
+
+- `.github/workflows/deploy.yml`에서 기본 SQLite 이미지와 `postgresql-client-17`을 포함한 PostgreSQL 런타임 이미지(`runtime-pg`)를 함께 발행한다.
+- `deploy/compose.pg.prod.yaml`, `deploy/pg/`, `deploy/README.md`를 추가한다.
+
+### 서버와 API
+
+- PostgreSQL 도메인 스토어와 API를 더한다.
+  - 에픽, 3단계 마일스톤, 가변 스펙, 불변 기록(본문 상한 2MiB), 실행 가능 이슈 큐(`ready`), 그래프 간선 생성과 후보 검토(`edges`), 기존 클래식 호환 라우트를 제공한다.
+- 비동기 인제스트 파이프라인(`ingest_job`)을 더한다.
+  - `SKIP LOCKED` 큐, `LISTEN/NOTIFY` 기반 `?wait=true` 대기, 시맨틱 청커, 자동 간선 추출을 제공한다.
+- 하이브리드 컨텍스트 조회(`POST /v1/context/query`)를 더한다.
+  - 한국어 전처리, PGroonga 전문 검색과 `pgvector` HNSW 벡터 검색의 RRF 결합, 리랭킹, 신뢰도 컷오프, 1-hop 이웃 확장을 지원한다.
+  - 임베딩과 리랭킹은 Voyage 직결을 1차 경로로 쓰고 OpenRouter 폴백을 지원한다.
+- 마이그레이션 `0002_activity_body_raw.sql`로 댓글 원본 바이트를 보존하고, PostgreSQL 이벤트 커서의 커밋 순서를 보장하기 위해 트랜잭션 advisory lock을 적용한다.
+
+### CLI와 MCP
+
+- `agb migrate`, `agb context`, `agb ready`, `agb edge`, `agb spec`, `agb record`, `agb epic`, 마일스톤 `plan`과 `start` 명령을 더한다.
+- 표준 입출력 MCP 서버 `agb mcp`를 더한다.
+
+### 웹
+
+- 컨텍스트 검색(`/context`), 간선 후보 검토(`/review`), 스펙 이력(`/specs`), 3단계 에픽·마일스톤(`/stages`) 화면을 더한다.
+- `/v1/health`의 `milestone_target_dates` 값에 따라 마일스톤 목표일 입력을 분기한다.
+
+### 스킬과 문서
+
+- `deploy/README.md`와 내장 스킬 `tool-agb`에 PostgreSQL 모드 차이와 신규 명령을 더한다.
+
 ## v0.16.0 (2026-11-27)
 
 ### 운영자 확인 사항

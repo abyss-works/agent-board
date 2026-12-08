@@ -7,28 +7,35 @@ import (
 
 // Actor is a declared user or agent profile.
 type Actor struct {
-	ID   string    `json:"id"`
-	Kind ActorKind `json:"kind"`
+	ID        string    `json:"id"`
+	Kind      ActorKind `json:"kind"`
+	Active    bool      `json:"active"`
+	UpdatedAt *Time     `json:"updated_at,omitempty"`
+	UpdatedBy *string   `json:"updated_by,omitempty"`
 }
 
-// Trace carries the three mandatory request headers into every write.
+// Trace carries the request attribution fields into every write.
 type Trace struct {
 	Actor      string
 	SessionID  string
 	ClientHost string
+	UserID     string
+	Model      string
 }
 
 // Project is a project resource.
 type Project struct {
-	ID        int64         `json:"id,omitempty"`
-	Key       string        `json:"key"`
-	Name      string        `json:"name"`
-	ScopeKind ScopeKind     `json:"scope_kind,omitempty"`
-	Status    ProjectStatus `json:"status"`
-	CreatedAt Time          `json:"created_at"`
-	UpdatedAt Time          `json:"updated_at"`
-	CreatedBy string        `json:"created_by"`
-	UpdatedBy string        `json:"updated_by"`
+	ID             int64           `json:"id,omitempty"`
+	Key            string          `json:"key"`
+	Name           string          `json:"name"`
+	ScopeKind      ScopeKind       `json:"scope_kind,omitempty"`
+	Status         ProjectStatus   `json:"status"`
+	CreatedAt      Time            `json:"created_at"`
+	UpdatedAt      Time            `json:"updated_at"`
+	CreatedBy      string          `json:"created_by"`
+	UpdatedBy      string          `json:"updated_by"`
+	CreatedSession *SessionSummary `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary `json:"updated_session,omitempty"`
 }
 
 // Topic is one entry of a project's two-level classification list. A topic
@@ -58,18 +65,20 @@ type MilestoneProgress struct {
 // target date is a calendar date written YYYY-MM-DD. ClosedAt is set while the
 // milestone is closed. Progress is computed whenever a milestone is read.
 type Milestone struct {
-	ID          int64             `json:"id"`
-	Project     string            `json:"project"`
-	Name        string            `json:"name"`
-	Description string            `json:"description"`
-	TargetDate  *string           `json:"target_date"`
-	Status      MilestoneStatus   `json:"status"`
-	Progress    MilestoneProgress `json:"progress"`
-	ClosedAt    *Time             `json:"closed_at"`
-	CreatedAt   Time              `json:"created_at"`
-	UpdatedAt   Time              `json:"updated_at"`
-	CreatedBy   string            `json:"created_by"`
-	UpdatedBy   string            `json:"updated_by"`
+	ID             int64             `json:"id"`
+	Project        string            `json:"project"`
+	Name           string            `json:"name"`
+	Description    string            `json:"description"`
+	TargetDate     *string           `json:"target_date"`
+	Status         MilestoneStatus   `json:"status"`
+	Progress       MilestoneProgress `json:"progress"`
+	ClosedAt       *Time             `json:"closed_at"`
+	CreatedAt      Time              `json:"created_at"`
+	UpdatedAt      Time              `json:"updated_at"`
+	CreatedBy      string            `json:"created_by"`
+	UpdatedBy      string            `json:"updated_by"`
+	CreatedSession *SessionSummary   `json:"created_session,omitempty"`
+	UpdatedSession *SessionSummary   `json:"updated_session,omitempty"`
 }
 
 // Token is an actor token as the API lists it. The secret is not part of it;
@@ -119,79 +128,97 @@ type DeviceGrant struct {
 
 // Issue is a full issue resource including the body.
 type Issue struct {
-	Key               string            `json:"key"`
-	Project           string            `json:"project"`
-	Number            int64             `json:"number"`
-	Title             string            `json:"title"`
-	Body              string            `json:"body"`
-	Type              IssueType         `json:"type"`
-	Status            IssueStatus       `json:"status"`
-	Priority          Priority          `json:"priority"`
-	Labels            []string          `json:"labels"`
-	Parent            *string           `json:"parent"`
-	DependsOn         []string          `json:"depends_on"`
-	Refs              []string          `json:"refs"`
-	RecheckCondition  *string           `json:"recheck_condition"`
-	DecisionNeeded    *string           `json:"decision_needed"`
-	Topic             *int64            `json:"topic"`
-	TopicPath         *string           `json:"topic_path"`
-	EpicID            *int64            `json:"epic_id,omitempty"`
-	EpicKey           *string           `json:"epic_key,omitempty"`
-	Milestone         *int64            `json:"milestone"`
-	MilestoneName     *string           `json:"milestone_name"`
-	StatusReason      *string           `json:"status_reason"`
-	VerificationState VerificationState `json:"verification_state"`
-	VerificationNote  *string           `json:"verification_note"`
-	VerifiedAt        *Time             `json:"verified_at"`
-	VerifiedBy        *string           `json:"verified_by"`
-	Version           int64             `json:"version"`
-	CreatedAt         Time              `json:"created_at"`
-	UpdatedAt         Time              `json:"updated_at"`
-	ClosedAt          *Time             `json:"closed_at"`
-	StatusChangedAt   Time              `json:"status_changed_at"`
-	StatusChangedBy   string            `json:"status_changed_by"`
-	CreatedBy         string            `json:"created_by"`
-	UpdatedBy         string            `json:"updated_by"`
-	Dormant           bool              `json:"dormant"` // derived at read time, see IsDormant
+	Key                  string            `json:"key"`
+	Project              string            `json:"project"`
+	Number               int64             `json:"number"`
+	Title                string            `json:"title"`
+	Body                 string            `json:"body"`
+	Type                 IssueType         `json:"type"`
+	Status               IssueStatus       `json:"status"`
+	Priority             Priority          `json:"priority"`
+	Labels               []string          `json:"labels"`
+	Parent               *string           `json:"parent"`
+	DependsOn            []string          `json:"depends_on"`
+	Refs                 []string          `json:"refs"`
+	RecheckCondition     *string           `json:"recheck_condition"`
+	DecisionNeeded       *string           `json:"decision_needed"`
+	Topic                *int64            `json:"topic"`
+	TopicPath            *string           `json:"topic_path"`
+	EpicID               *int64            `json:"epic_id,omitempty"`
+	EpicKey              *string           `json:"epic_key,omitempty"`
+	Milestone            *int64            `json:"milestone"`
+	MilestoneName        *string           `json:"milestone_name"`
+	StatusReason         *string           `json:"status_reason"`
+	VerificationState    VerificationState `json:"verification_state"`
+	VerificationNote     *string           `json:"verification_note"`
+	VerifiedAt           *Time             `json:"verified_at"`
+	VerifiedBy           *string           `json:"verified_by"`
+	Version              int64             `json:"version"`
+	CreatedAt            Time              `json:"created_at"`
+	UpdatedAt            Time              `json:"updated_at"`
+	ClosedAt             *Time             `json:"closed_at"`
+	StatusChangedAt      Time              `json:"status_changed_at"`
+	StatusChangedBy      string            `json:"status_changed_by"`
+	CreatedBy            string            `json:"created_by"`
+	UpdatedBy            string            `json:"updated_by"`
+	CreatedSession       *SessionSummary   `json:"created_session,omitempty"`
+	UpdatedSession       *SessionSummary   `json:"updated_session,omitempty"`
+	ClaimedSession       *SessionSummary   `json:"claimed_session,omitempty"`
+	LastWorkedSession    *SessionSummary   `json:"last_worked_session,omitempty"`
+	CompletedSession     *SessionSummary   `json:"completed_session,omitempty"`
+	StatusChangedSession *SessionSummary   `json:"status_changed_session,omitempty"`
+	VerifiedSession      *SessionSummary   `json:"verified_session,omitempty"`
+	WorkSpanCount        int               `json:"work_span_count,omitempty"`
+	GitCommitCount       int               `json:"git_commit_count,omitempty"`
+	Dormant              bool              `json:"dormant"` // derived at read time, see IsDormant
 }
 
 // IssueSummary is an issue without its body, as returned by list views.
 // Snippet is set only by full text search.
 type IssueSummary struct {
-	Key               string            `json:"key"`
-	Project           string            `json:"project"`
-	Number            int64             `json:"number"`
-	Title             string            `json:"title"`
-	Type              IssueType         `json:"type"`
-	Status            IssueStatus       `json:"status"`
-	Priority          Priority          `json:"priority"`
-	Labels            []string          `json:"labels"`
-	Parent            *string           `json:"parent"`
-	DependsOn         []string          `json:"depends_on"`
-	Refs              []string          `json:"refs"`
-	RecheckCondition  *string           `json:"recheck_condition"`
-	DecisionNeeded    *string           `json:"decision_needed"`
-	Topic             *int64            `json:"topic"`
-	TopicPath         *string           `json:"topic_path"`
-	EpicID            *int64            `json:"epic_id,omitempty"`
-	EpicKey           *string           `json:"epic_key,omitempty"`
-	Milestone         *int64            `json:"milestone"`
-	MilestoneName     *string           `json:"milestone_name"`
-	StatusReason      *string           `json:"status_reason"`
-	VerificationState VerificationState `json:"verification_state"`
-	VerificationNote  *string           `json:"verification_note"`
-	VerifiedAt        *Time             `json:"verified_at"`
-	VerifiedBy        *string           `json:"verified_by"`
-	Version           int64             `json:"version"`
-	CreatedAt         Time              `json:"created_at"`
-	UpdatedAt         Time              `json:"updated_at"`
-	ClosedAt          *Time             `json:"closed_at"`
-	StatusChangedAt   Time              `json:"status_changed_at"`
-	StatusChangedBy   string            `json:"status_changed_by"`
-	CreatedBy         string            `json:"created_by"`
-	UpdatedBy         string            `json:"updated_by"`
-	Dormant           bool              `json:"dormant"`
-	Snippet           *string           `json:"snippet,omitempty"`
+	Key                  string            `json:"key"`
+	Project              string            `json:"project"`
+	Number               int64             `json:"number"`
+	Title                string            `json:"title"`
+	Type                 IssueType         `json:"type"`
+	Status               IssueStatus       `json:"status"`
+	Priority             Priority          `json:"priority"`
+	Labels               []string          `json:"labels"`
+	Parent               *string           `json:"parent"`
+	DependsOn            []string          `json:"depends_on"`
+	Refs                 []string          `json:"refs"`
+	RecheckCondition     *string           `json:"recheck_condition"`
+	DecisionNeeded       *string           `json:"decision_needed"`
+	Topic                *int64            `json:"topic"`
+	TopicPath            *string           `json:"topic_path"`
+	EpicID               *int64            `json:"epic_id,omitempty"`
+	EpicKey              *string           `json:"epic_key,omitempty"`
+	Milestone            *int64            `json:"milestone"`
+	MilestoneName        *string           `json:"milestone_name"`
+	StatusReason         *string           `json:"status_reason"`
+	VerificationState    VerificationState `json:"verification_state"`
+	VerificationNote     *string           `json:"verification_note"`
+	VerifiedAt           *Time             `json:"verified_at"`
+	VerifiedBy           *string           `json:"verified_by"`
+	Version              int64             `json:"version"`
+	CreatedAt            Time              `json:"created_at"`
+	UpdatedAt            Time              `json:"updated_at"`
+	ClosedAt             *Time             `json:"closed_at"`
+	StatusChangedAt      Time              `json:"status_changed_at"`
+	StatusChangedBy      string            `json:"status_changed_by"`
+	CreatedBy            string            `json:"created_by"`
+	UpdatedBy            string            `json:"updated_by"`
+	CreatedSession       *SessionSummary   `json:"created_session,omitempty"`
+	UpdatedSession       *SessionSummary   `json:"updated_session,omitempty"`
+	ClaimedSession       *SessionSummary   `json:"claimed_session,omitempty"`
+	LastWorkedSession    *SessionSummary   `json:"last_worked_session,omitempty"`
+	CompletedSession     *SessionSummary   `json:"completed_session,omitempty"`
+	StatusChangedSession *SessionSummary   `json:"status_changed_session,omitempty"`
+	VerifiedSession      *SessionSummary   `json:"verified_session,omitempty"`
+	WorkSpanCount        int               `json:"work_span_count,omitempty"`
+	GitCommitCount       int               `json:"git_commit_count,omitempty"`
+	Dormant              bool              `json:"dormant"`
+	Snippet              *string           `json:"snippet,omitempty"`
 }
 
 // Summary strips the body from an issue.
@@ -207,7 +234,13 @@ func (i *Issue) Summary() IssueSummary {
 		VerifiedAt: i.VerifiedAt, VerifiedBy: i.VerifiedBy, Version: i.Version,
 		CreatedAt: i.CreatedAt, UpdatedAt: i.UpdatedAt, ClosedAt: i.ClosedAt,
 		StatusChangedAt: i.StatusChangedAt, StatusChangedBy: i.StatusChangedBy,
-		CreatedBy: i.CreatedBy, UpdatedBy: i.UpdatedBy, Dormant: i.Dormant,
+		CreatedBy: i.CreatedBy, UpdatedBy: i.UpdatedBy,
+		CreatedSession: i.CreatedSession, UpdatedSession: i.UpdatedSession,
+		ClaimedSession: i.ClaimedSession, LastWorkedSession: i.LastWorkedSession,
+		CompletedSession: i.CompletedSession, StatusChangedSession: i.StatusChangedSession,
+		VerifiedSession: i.VerifiedSession,
+		WorkSpanCount:   i.WorkSpanCount, GitCommitCount: i.GitCommitCount,
+		Dormant: i.Dormant,
 	}
 }
 
@@ -270,6 +303,7 @@ type Activity struct {
 	Actor      string            `json:"actor"`
 	SessionID  string            `json:"session_id"`
 	ClientHost string            `json:"client_host"`
+	UserID     *string           `json:"user_id,omitempty"`
 	At         Time              `json:"at"`
 	Changes    map[string]Change `json:"changes"`
 	Summary    *string           `json:"summary"`
@@ -316,6 +350,7 @@ type ResourceActivity struct {
 	Actor      string               `json:"actor"`
 	SessionID  string               `json:"session_id"`
 	ClientHost string               `json:"client_host"`
+	UserID     *string              `json:"user_id,omitempty"`
 	At         Time                 `json:"at"`
 	Changes    map[string]Change    `json:"changes"`
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/wsk0715/agent-board/internal/client"
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 var errBadArgument = errors.New("invalid argument")
@@ -15,11 +16,18 @@ type tool struct {
 	Name        string
 	Description string
 	Schema      map[string]any
-	Run         func(ctx context.Context, args map[string]any) ([]byte, error)
+	Run         func(ctx context.Context, c *client.Client, args map[string]any) ([]byte, error)
 }
 
 func obj(required []string, props map[string]any) map[string]any {
-	s := map[string]any{"type": "object", "properties": props}
+	outProps := make(map[string]any, len(props)+1)
+	for k, v := range props {
+		outProps[k] = v
+	}
+	if _, exists := outProps["session_id"]; !exists {
+		outProps["session_id"] = prop("string", "Optional session ID for this call (overrides _meta.session_id and process default)")
+	}
+	s := map[string]any{"type": "object", "properties": outProps}
 	if len(required) > 0 {
 		s["required"] = required
 	}
@@ -94,7 +102,7 @@ func body(r *client.Response, err error) ([]byte, error) {
 	return r.Body, nil
 }
 
-func buildTools(c *client.Client) []tool {
+func buildTools() []tool {
 	return []tool{
 		{
 			Name: "agb_context",
@@ -112,7 +120,7 @@ func buildTools(c *client.Client) []tool {
 				"include_archived":   prop("boolean", "Search archived documents too"),
 				"include_superseded": prop("boolean", "Search superseded documents and report their latest replacement"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				if _, err := reqStr(a, "query"); err != nil {
 					return nil, err
 				}
@@ -131,7 +139,7 @@ func buildTools(c *client.Client) []tool {
 				"include_claimed": prop("boolean", "Include issues claimed by another session"),
 				"limit":           prop("integer", "1-100, default 20"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -167,7 +175,7 @@ func buildTools(c *client.Client) []tool {
 				"kind":    prop("string", "supersedes, about, depends_on or related"),
 				"limit":   prop("integer", "1-200, default 50"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := strArg(a, "project")
 				if err != nil {
 					return nil, err
@@ -190,7 +198,7 @@ func buildTools(c *client.Client) []tool {
 				"id":     prop("integer", "Edge id from agb_edge_candidates"),
 				"action": map[string]any{"type": "string", "enum": []string{"confirm", "reject"}},
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				id, err := intArg(a, "id")
 				if err != nil {
 					return nil, err
@@ -222,7 +230,7 @@ func buildTools(c *client.Client) []tool {
 				"change_summary": prop("string", "Revision summary"),
 				"wait":           prop("boolean", "Wait for indexing (up to 15 s)"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -253,7 +261,7 @@ func buildTools(c *client.Client) []tool {
 				"content": prop("string", "UTF-8 markdown body, at most 2 MiB"),
 				"wait":    prop("boolean", "Wait for indexing (up to 15 s)"),
 			}),
-			Run: func(ctx context.Context, a map[string]any) ([]byte, error) {
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
@@ -272,6 +280,180 @@ func buildTools(c *client.Client) []tool {
 					return nil, err
 				}
 				return body(c.CreateRecord(ctx, project, passthrough(a, "name", "kind", "title", "tags", "content"), wait))
+			},
+		},
+		{
+			Name:        "agb_record_list",
+			Description: "List immutable record documents of a project, optionally filtered by kind or session (<session_id> or <actor>/<session_id>).",
+			Schema: obj([]string{"project"}, map[string]any{
+				"project":          prop("string", "Project key"),
+				"kind":             prop("string", "Kind filter (comma-separated OR)"),
+				"session":          prop("string", "Session attribution filter (<session_id> or <actor>/<session_id>)"),
+				"include_archived": prop("boolean", "Include archived records"),
+				"limit":            prop("integer", "1-200, default 50"),
+				"offset":           prop("integer", "Pagination offset"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				project, err := reqStr(a, "project")
+				if err != nil {
+					return nil, err
+				}
+				kind, err := strArg(a, "kind")
+				if err != nil {
+					return nil, err
+				}
+				session, err := strArg(a, "session")
+				if err != nil {
+					return nil, err
+				}
+				incArchived, err := boolArg(a, "include_archived")
+				if err != nil {
+					return nil, err
+				}
+				limit, err := intArg(a, "limit")
+				if err != nil {
+					return nil, err
+				}
+				offset, err := intArg(a, "offset")
+				if err != nil {
+					return nil, err
+				}
+				return body(c.ListRecords(ctx, project, client.RecordFilter{
+					Kind:            kind,
+					Session:         session,
+					IncludeArchived: incArchived,
+					Page:            client.Page{Limit: int(limit), Offset: int(offset)},
+				}))
+			},
+		},
+		{
+			Name:        "agb_span_start",
+			Description: "Start a work span on an issue for the calling session. Returns 409 if this session already has an open span on the issue.",
+			Schema: obj([]string{"issue"}, map[string]any{
+				"issue":          prop("string", "Issue key"),
+				"summary":        prop("string", "Optional work span summary (1-500 chars)"),
+				"model":          prop("string", "Optional execution model identifier"),
+				"parent_span_id": prop("integer", "Optional parent work span ID"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				issue, err := reqStr(a, "issue")
+				if err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "summary"); err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "model"); err != nil {
+					return nil, err
+				}
+				if v, ok := a["parent_span_id"]; ok && v != nil {
+					pid, err := intArg(a, "parent_span_id")
+					if err != nil {
+						return nil, err
+					}
+					if pid < 1 {
+						return nil, fmt.Errorf("%w: parent_span_id must be a positive integer", errBadArgument)
+					}
+				}
+				return body(c.StartWorkSpan(ctx, issue, passthrough(a, "summary", "model", "parent_span_id")))
+			},
+		},
+		{
+			Name:        "agb_span_end",
+			Description: "End an open work span with an outcome (completed, handed_off, abandoned, expired, taken_over) and optional summary.",
+			Schema: obj([]string{"span_id", "outcome"}, map[string]any{
+				"span_id": prop("integer", "Work span ID to end"),
+				"outcome": map[string]any{"type": "string", "enum": []string{
+					model.SpanOutcomeCompleted,
+					model.SpanOutcomeHandedOff,
+					model.SpanOutcomeAbandoned,
+					model.SpanOutcomeExpired,
+					model.SpanOutcomeTakenOver,
+				}},
+				"summary": prop("string", "Optional closing summary (1-500 chars)"),
+				"model":   prop("string", "Optional model identifier"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				spanID, err := intArg(a, "span_id")
+				if err != nil {
+					return nil, err
+				}
+				if spanID < 1 {
+					return nil, fmt.Errorf("%w: span_id must be a positive integer", errBadArgument)
+				}
+				outcome, err := reqStr(a, "outcome")
+				if err != nil {
+					return nil, err
+				}
+				if !model.ValidSpanOutcome(outcome) {
+					return nil, fmt.Errorf("%w: outcome must be one of completed, handed_off, abandoned, expired, taken_over", errBadArgument)
+				}
+				if _, err := strArg(a, "summary"); err != nil {
+					return nil, err
+				}
+				if _, err := strArg(a, "model"); err != nil {
+					return nil, err
+				}
+				return body(c.UpdateWorkSpan(ctx, spanID, passthrough(a, "outcome", "summary", "model")))
+			},
+		},
+		{
+			Name:        "agb_span_list",
+			Description: "List work spans and their Git ranges/commits by issue, epic, or session (<actor>/<session_id>). Provide exactly one of issue, epic, or session.",
+			Schema: obj(nil, map[string]any{
+				"issue":   prop("string", "Issue key"),
+				"epic":    prop("string", "Epic key"),
+				"session": prop("string", "Session identifier in <actor>/<session_id> format"),
+				"limit":   prop("integer", "1-200, default 50"),
+				"offset":  prop("integer", "Pagination offset"),
+			}),
+			Run: func(ctx context.Context, c *client.Client, a map[string]any) ([]byte, error) {
+				issue, err := strArg(a, "issue")
+				if err != nil {
+					return nil, err
+				}
+				epic, err := strArg(a, "epic")
+				if err != nil {
+					return nil, err
+				}
+				session, err := strArg(a, "session")
+				if err != nil {
+					return nil, err
+				}
+				limit, err := intArg(a, "limit")
+				if err != nil {
+					return nil, err
+				}
+				offset, err := intArg(a, "offset")
+				if err != nil {
+					return nil, err
+				}
+				targets := 0
+				if strings.TrimSpace(issue) != "" {
+					targets++
+				}
+				if strings.TrimSpace(epic) != "" {
+					targets++
+				}
+				if strings.TrimSpace(session) != "" {
+					targets++
+				}
+				if targets != 1 {
+					return nil, fmt.Errorf("%w: provide exactly one of issue, epic, or session", errBadArgument)
+				}
+				p := client.Page{Limit: int(limit), Offset: int(offset)}
+				switch {
+				case strings.TrimSpace(issue) != "":
+					return body(c.ListIssueSpans(ctx, strings.TrimSpace(issue), p))
+				case strings.TrimSpace(epic) != "":
+					return body(c.ListEpicSpans(ctx, strings.TrimSpace(epic), p))
+				default:
+					actor, sessID, ok := strings.Cut(strings.TrimSpace(session), "/")
+					if !ok || actor == "" || sessID == "" {
+						return nil, fmt.Errorf("%w: session must be in <actor>/<session_id> format", errBadArgument)
+					}
+					return body(c.ListSessionSpans(ctx, actor, sessID, p))
+				}
 			},
 		},
 	}

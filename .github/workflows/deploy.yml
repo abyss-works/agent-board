@@ -3,8 +3,9 @@ name: deploy
 # Runs only for pushes to main and manual runs. Never add a pull_request or
 # pull_request_target trigger: the deploy job runs on a self-hosted runner.
 #
-# Build both linux/amd64 images on GitHub-hosted runners before invoking the
-# configured deployment script on the self-hosted runner.
+# Build linux/amd64 (ubuntu-24.04) and linux/arm64 (ubuntu-24.04-arm) images in
+# parallel on GitHub-hosted runners, publish multi-arch OCI manifests, then
+# invoke the configured deployment script on the self-hosted runner.
 on:
   push:
     branches: [main]
@@ -63,16 +64,27 @@ jobs:
         working-directory: web
         run: pnpm build
 
-  image:
-    # A manual run from another branch must not publish the main tag.
+  image-arch:
+    # A manual run from another branch must not publish images for main.
     if: github.ref == 'refs/heads/main'
     needs: test
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/abyss-works/agent-board
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,16 +94,41 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Build and push
+      - name: Build and push ${{ matrix.platform }}
         run: |
           tag="git-${GITHUB_SHA::7}"
           # Use the latest release commit title vX.Y.Z in git history so follow-up CI commits keep the current release.
           release="$(git log --format=%s | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
-          docker build --platform linux/amd64 --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}" -t "${IMAGE}:main" .
-          docker build --platform linux/amd64 --target runtime-pg --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}-pg" .
-          docker push "${IMAGE}:${tag}"
-          docker push "${IMAGE}:${tag}-pg"
-          docker push "${IMAGE}:main"
+          docker build --platform "${{ matrix.platform }}" --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}-${{ matrix.arch }}" .
+          docker build --platform "${{ matrix.platform }}" --target runtime-pg --build-arg "VERSION=${tag}" --build-arg "RELEASE=${release}" -t "${IMAGE}:${tag}-pg-${{ matrix.arch }}" .
+          docker push "${IMAGE}:${tag}-${{ matrix.arch }}"
+          docker push "${IMAGE}:${tag}-pg-${{ matrix.arch }}"
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
+
+  image:
+    # A manual run from another branch must not publish the main tag.
+    if: github.ref == 'refs/heads/main'
+    needs: image-arch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/abyss-works/agent-board
+    steps:
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Create multi-arch manifests
+        run: |
+          tag="git-${GITHUB_SHA::7}"
+          docker buildx imagetools create -t "${IMAGE}:${tag}" -t "${IMAGE}:main" "${IMAGE}:${tag}-amd64" "${IMAGE}:${tag}-arm64"
+          docker buildx imagetools create -t "${IMAGE}:${tag}-pg" "${IMAGE}:${tag}-pg-amd64" "${IMAGE}:${tag}-pg-arm64"
+          docker buildx imagetools inspect "${IMAGE}:${tag}"
+          docker buildx imagetools inspect "${IMAGE}:${tag}-pg"
       - name: Log out of GHCR
         if: always()
         run: docker logout ghcr.io
@@ -100,7 +137,7 @@ jobs:
     # A manual run from another branch must not reach production.
     if: github.ref == 'refs/heads/main'
     needs: image
-    runs-on: [self-hosted, hs-agb]
+    runs-on: [self-hosted, agb-deploy]
     environment: production
     permissions:
       contents: read

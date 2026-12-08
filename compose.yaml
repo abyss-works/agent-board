@@ -8,7 +8,7 @@ services:
     environment:
       POSTGRES_DB: ${AGB_PG_DB:-agb}
       POSTGRES_USER: ${AGB_PG_USER:-agb}
-      POSTGRES_PASSWORD: ${AGB_PG_PASSWORD:?AGB_PG_PASSWORD is required}
+      POSTGRES_PASSWORD: ${AGB_PG_PASSWORD:-agb}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
@@ -23,13 +23,16 @@ services:
       args:
         VERSION: ${AGB_VERSION:-dev}
     restart: unless-stopped
+    depends_on:
+      pg:
+        condition: service_healthy
     ports:
       # Transitional fallback for local runs. Bind to all host addresses by default; narrow it with AGB_BIND.
       - "${AGB_BIND:-0.0.0.0}:${AGB_PORT:-3000}:3000"
     environment:
-      AGB_TOKEN: ${AGB_TOKEN:?AGB_TOKEN is required}
-      AGB_ACTORS: ${AGB_ACTORS:?AGB_ACTORS is required}
-      AGB_DATABASE_URL: ${AGB_DATABASE_URL:-}
+      AGB_DATABASE_URL: ${AGB_DATABASE_URL:-postgres://${AGB_PG_USER:-agb}:${AGB_PG_PASSWORD:-agb}@pg:5432/${AGB_PG_DB:-agb}?sslmode=disable}
+      AGB_TOKEN: ${AGB_TOKEN:-}
+      AGB_ACTORS: ${AGB_ACTORS:-owner:user,claude:agent,codex:agent,gemini:agent}
       AGB_DB_MAX_CONNS: ${AGB_DB_MAX_CONNS:-}
       AGB_BACKUP_BUCKET: ${AGB_BACKUP_BUCKET:-}
       AGB_BACKUP_ENDPOINT: ${AGB_BACKUP_ENDPOINT:-}

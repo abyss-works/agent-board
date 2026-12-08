@@ -4,7 +4,7 @@ export const MENU_SHORTCUTS: ReadonlyArray<{ key: string; path: string; label: s
   { key: '2', path: '/board', label: '보드' },
   { key: '3', path: '/issues', label: '이슈' },
   { key: '4', path: '/activity', label: '활동' },
-  { key: '5', path: '/milestones', label: '마일스톤' },
+  { key: '5', path: '/stages', label: '에픽·마일스톤' },
 ]
 
 export interface EditableLike {

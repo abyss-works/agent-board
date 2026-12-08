@@ -4,9 +4,9 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { describe, expect, it, vi } from 'vitest'
 import { ApiClient, type SessionListParams } from '@/api/client'
-import { activityQueryKey, sessionQueryKey, sessionsQueryKey } from '@/api/queries'
-import { activityFixture, sessionFixture } from '@/api/test-fixtures'
-import type { Activity, Page, Session, SessionRef } from '@/api/types'
+import { activityQueryKey, sessionQueryKey, sessionsQueryKey, sessionSpansQueryKey } from '@/api/queries'
+import { activityFixture, sessionFixture, workSpanFixture, workSpanGitRangeFixture } from '@/api/test-fixtures'
+import type { Activity, Page, Session, SessionRef, WorkSpan } from '@/api/types'
 import { ApiContext, AppStateContext, type AppState } from '@/app/state'
 import { sessionKey } from '@/lib/session-tree'
 import { SessionDetailBody, SessionLocationDetails, SessionsPage } from './sessions-page'
@@ -45,6 +45,7 @@ interface RenderOptions {
   project?: string | null
   detailSession?: Session
   activities?: Activity[]
+  spans?: WorkSpan[]
 }
 
 function renderSessions({
@@ -56,6 +57,7 @@ function renderSessions({
   project = 'APP',
   detailSession,
   activities,
+  spans,
 }: RenderOptions = {}): string {
   const client = new QueryClient()
   const effectiveParams: SessionListParams = listParams ?? {
@@ -95,6 +97,10 @@ function renderSessions({
       activityQueryKey({ project: null, actor: detailSession.actor, kind: null, session: detailSession.session_id, limit: 30 }),
       page,
     )
+  }
+  if (detailSession && spans) {
+    const spanPage: Page<WorkSpan> = { items: spans, total: spans.length, limit: 30, offset: 0 }
+    client.setQueryData(sessionSpansQueryKey(detailSession.actor, detailSession.session_id, { limit: 30 }), spanPage)
   }
 
   return renderToStaticMarkup(
@@ -569,5 +575,73 @@ describe('세션 관제 화면', () => {
     expect(detailHtml).toContain('위치 충돌 1')
     expect(detailHtml).toContain('title="agent-c/sess-other"')
     expect(detailHtml).not.toContain('role="alert"')
+  })
+
+  it('지시 사용자(user_id), 세션 ID, 활성 점유 이슈 표시를 목록과 상세에 렌더링한다', () => {
+    const claimed = sessionFixture({
+      id: 42,
+      actor: 'claude',
+      session_id: 'sess-claim',
+      user_id: 'alice',
+      last_host: 'workstation',
+      last_project: 'DEMO',
+      issue: 'DEMO-7',
+      stale: false,
+    })
+
+    const html = renderSessions({
+      sessions: [claimed],
+      detailSession: claimed,
+      activities: [],
+      project: 'DEMO',
+      initialEntry: '/sessions?actor=claude&session=sess-claim',
+    })
+    expect(html).toContain('지시 alice')
+    expect(html).toContain('활성 점유 이슈 DEMO-7 열기')
+    const detailHtml = html.slice(html.indexOf('aria-label="세션 상세"'))
+    expect(detailHtml).toContain('#42')
+    expect(detailHtml).toContain('지시 사용자')
+    expect(detailHtml).toContain('alice')
+    expect(detailHtml).toContain('활성 점유')
+    expect(detailHtml).toContain('DEMO-7')
+  })
+
+  it('선택 세션의 작업 구간 목록과 Git 커밋 범위를 세션 상세에 렌더링한다', () => {
+    const session = sessionFixture({
+      actor: 'claude',
+      session_id: 'sess-spans',
+      last_host: 'workstation',
+      last_project: 'DEMO',
+    })
+    const span = workSpanFixture({
+      id: 77,
+      issue: 'DEMO-15',
+      actor: 'claude',
+      session_id: 'sess-spans',
+      summary: '세션 상세 작업 구간 연동',
+      git_ranges: [
+        workSpanGitRangeFixture({
+          repo_id: 'github.com/example/demo',
+          branch: 'feat/session-spans',
+          commit_count: 1,
+        }),
+      ],
+    })
+
+    const html = renderSessions({
+      sessions: [session],
+      detailSession: session,
+      activities: [],
+      spans: [span],
+      project: 'DEMO',
+      initialEntry: '/sessions?actor=claude&session=sess-spans',
+    })
+    const detailHtml = html.slice(html.indexOf('aria-label="세션 상세"'))
+    expect(detailHtml).toContain('작업 구간')
+    expect(detailHtml).toContain('1건')
+    expect(detailHtml).toContain('DEMO-15')
+    expect(detailHtml).toContain('href="/issues/DEMO-15"')
+    expect(detailHtml).toContain('세션 상세 작업 구간 연동')
+    expect(detailHtml).toContain('github.com/example/demo')
   })
 })

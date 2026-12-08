@@ -19,6 +19,9 @@ export type DocumentState = 'current' | 'superseded' | 'archived'
 export type ActorTokenFilter = 'active' | 'revoked' | 'all'
 export type SessionRole = 'main' | 'subagent' | 'runner'
 export type SessionState = 'waiting_approval' | 'waiting_input' | 'waiting_external'
+export type SpanOutcome = 'completed' | 'handed_off' | 'abandoned' | 'expired' | 'taken_over'
+export type SpanGitKind = 'work' | 'merged'
+export type MessageState = 'active' | 'expired' | 'deleted'
 
 export const ISSUE_TYPES: IssueType[] = ['feature', 'bug', 'design', 'idea', 'observation']
 export const ISSUE_STATUSES: IssueStatus[] = ['backlog', 'doing', 'review', 'done', 'cancelled', 'deleted']
@@ -33,6 +36,19 @@ export const DOCUMENT_KINDS: DocumentKind[] = ['decision', 'incident', 'report',
 export const DOCUMENT_STATES: DocumentState[] = ['current', 'superseded', 'archived']
 export const SESSION_ROLES: SessionRole[] = ['main', 'subagent', 'runner']
 export const SESSION_STATES: SessionState[] = ['waiting_approval', 'waiting_input', 'waiting_external']
+export const SPAN_OUTCOMES: SpanOutcome[] = ['completed', 'handed_off', 'abandoned', 'expired', 'taken_over']
+export const SPAN_GIT_KINDS: SpanGitKind[] = ['work', 'merged']
+export const MESSAGE_STATES: MessageState[] = ['active', 'expired', 'deleted']
+
+export interface SessionSummary {
+  id: number
+  actor: string
+  session_id: string
+  host: string
+  user_id?: string
+  role?: string
+  stale: boolean
+}
 
 export interface Project {
   key: string
@@ -42,6 +58,8 @@ export interface Project {
   updated_at: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 /** 프로젝트의 두 단계 분류. 상위가 없으면 대주제, 있으면 그 아래 주제다. */
@@ -81,6 +99,8 @@ export interface Milestone {
   updated_at: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 /** 목록, 보드, 큐, 현황에 담기는 요약 이슈. 본문이 없다. */
@@ -103,6 +123,9 @@ export interface IssueSummary {
   topic: number | null
   /** `대주제/주제` 또는 `대주제`. 주제가 없으면 null이다. */
   topic_path: string | null
+  /** 이슈가 속한 에픽의 ID와 키. 없으면 생략되거나 null이다. */
+  epic_id?: number | null
+  epic_key?: string | null
   /** 이슈가 속한 마일스톤의 ID. 마일스톤은 하나만 붙는다. */
   milestone: number | null
   /** 마일스톤 이름. 마일스톤이 없으면 null이다. 삭제된 마일스톤이어도 이름이 온다. */
@@ -124,6 +147,17 @@ export interface IssueSummary {
   status_changed_by: string
   created_by: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
+  claimed_session?: SessionSummary | null
+  last_worked_session?: SessionSummary | null
+  completed_session?: SessionSummary | null
+  status_changed_session?: SessionSummary | null
+  verified_session?: SessionSummary | null
+  /** 이슈에 기록된 작업 구간 수. 없으면 생략된다(0으로 취급). */
+  work_span_count?: number
+  /** 이슈에 귀속된 Git 커밋 수. 없으면 생략된다(0으로 취급). */
+  git_commit_count?: number
   /** 열린 이슈가 30일 넘게 활동(수정, 댓글)이 없었다. 서버가 읽을 때 계산한다. */
   dormant: boolean
   /** q 검색일 때만 붙는다. 일치 부분은 [ ]로 감싼다. */
@@ -137,6 +171,21 @@ export interface Issue extends IssueSummary {
 export interface QueueItem extends IssueSummary {
   ready: boolean
   blocked_by: string[]
+}
+
+/** 실행 가능 이슈 큐(GET /v1/projects/{key}/ready) 항목. */
+export interface ReadyIssue {
+  id: number
+  key: string
+  title: string
+  type: IssueType
+  status: IssueStatus
+  priority: Priority
+  epic_key: string | null
+  milestone_id: number | null
+  claimed_by: string | null
+  claimed_session?: SessionSummary | null
+  unblocked_dependencies: number
 }
 
 /** 진행 중인 이슈를 점유한 세션. 마지막 활동은 그 세션이 어느 이슈에든 남긴 기록이다. */
@@ -180,6 +229,7 @@ export interface Activity {
   actor: string
   session_id: string
   client_host: string
+  user_id?: string | null
   at: string
   changes: Record<string, Change> | null
   /** 댓글의 한 줄 요약. 요약 없는 댓글과 댓글이 아닌 기록은 null이다. */
@@ -192,6 +242,20 @@ export interface Activity {
 export interface Actor {
   id: string
   kind: ActorKind
+  active: boolean
+  updated_at?: string | null
+  updated_by?: string | null
+}
+
+/** POST /v1/actors 본문 */
+export interface ActorCreate {
+  id: string
+  kind: ActorKind
+}
+
+/** PATCH /v1/actors/{id} 본문 */
+export interface ActorPatch {
+  active: boolean
 }
 
 /** 행위자와 세션 ID로 특정하는 세션 참조. */
@@ -212,8 +276,10 @@ export interface SessionLocation {
 
 /** 에이전트 세션. last_project, stale, location_conflicts는 서버가 조회할 때 계산하고, children은 단건 조회에만 붙는다. */
 export interface Session {
+  id?: number
   actor: string
   session_id: string
+  user_id?: string | null
   named: boolean
   first_seen_at: string
   last_seen_at: string
@@ -292,8 +358,32 @@ export interface RecordDocument {
   created_by: string
   updated_at: string
   updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
   /** q 검색일 때만 붙는다. 일치 부분은 [ ]로 감싼다. */
   snippet?: string
+}
+
+/** GET /v1/projects/{key}/records 목록 항목. 본문 없이 메타데이터와 세션 귀속 요약을 담는다. */
+export interface RecordSummary {
+  id: number
+  project: string
+  name: string
+  kind: DocumentKind
+  recorded_at: string | null
+  title: string
+  tags: string[]
+  archived: boolean
+  imported: boolean
+  source_path: string | null
+  sha256: string
+  size_bytes: number
+  created_at: string
+  created_by: string
+  updated_at: string
+  updated_by: string
+  created_session?: SessionSummary | null
+  updated_session?: SessionSummary | null
 }
 
 export interface Page<T> {
@@ -374,6 +464,7 @@ export interface Health {
   status: string
   version: string
   api_version: number
+  milestone_target_dates?: boolean
 }
 
 export interface ErrorDetail {
@@ -479,4 +570,230 @@ export interface EventItem {
 export interface EventListResponse {
   items: EventItem[]
   next_after: number
+}
+
+/** 작업 구간 Git 범위에 속한 단건 커밋 메타데이터. */
+export interface WorkSpanGitCommit {
+  id: number
+  range_id: number
+  seq: number
+  sha: string
+  subject: string
+  files_changed: number
+  committed_at?: string | null
+}
+
+/** 작업 구간 동안 한 저장소에서 만든 Git 커밋 범위. */
+export interface WorkSpanGitRange {
+  id: number
+  span_id: number
+  kind: SpanGitKind
+  repo_id: string
+  branch: string
+  base_sha: string
+  head_sha?: string | null
+  integration_sha?: string | null
+  commit_count: number
+  recorded_at: string
+  commits?: WorkSpanGitCommit[]
+}
+
+/** 한 세션이 이슈에서 작업한 구간과 Git 커밋 범위. */
+export interface WorkSpan {
+  id: number
+  issue: string
+  actor: string
+  session_id: string
+  user_id?: string | null
+  client_host: string
+  model?: string | null
+  claim_id?: number | null
+  parent_span_id?: number | null
+  started_at: string
+  ended_at: string | null
+  outcome: SpanOutcome | null
+  summary?: string | null
+  active: boolean
+  git_ranges?: WorkSpanGitRange[]
+}
+
+/** 에픽 소속 이슈의 작업 구간 롤업 항목. */
+export interface EpicWorkSpan extends WorkSpan {
+  issue_key: string
+  issue_title: string
+}
+
+/** 커밋 SHA 접두사 역조회 결과의 단건 귀속 정보. */
+export interface CommitAttribution {
+  sha: string
+  subject?: string
+  files_changed?: number
+  committed_at?: string | null
+  matched_by: string
+  repo_id: string
+  branch: string
+  kind: SpanGitKind
+  range_id: number
+  span_id: number
+  issue: string
+  epic_key?: string | null
+  actor: string
+  session_id: string
+  user_id?: string | null
+  client_host: string
+  model?: string | null
+  span_started_at: string
+  span_ended_at?: string | null
+  span_outcome?: SpanOutcome | null
+}
+
+/** GET /v1/commits/{sha} 응답. */
+export interface CommitLookupResponse {
+  sha: string
+  items: CommitAttribution[]
+  total: number
+}
+
+/** 메시지 확인(읽음) 기록. */
+export interface MessageRead {
+  message_id: number
+  reader: string
+  read_at: string
+  read_by: string
+  read_session: string
+  read_host: string
+  user_id?: string | null
+}
+
+/** 프로젝트 메시지 공간의 단건 메시지. 목록에서는 body, reads, replies가 생략된다. */
+export interface Message {
+  id: number
+  project: string
+  to: string | null
+  to_session: SessionRef | null
+  to_role: string | null
+  issue: string | null
+  reply_to: number | null
+  reply_count: number
+  title: string
+  body?: string
+  state: MessageState
+  age: string
+  created_at: string
+  created_by: string
+  created_session: string
+  created_host: string
+  user_id?: string | null
+  expires_at: string
+  deleted_at: string | null
+  deleted_by: string | null
+  deleted_session?: SessionSummary | null
+  deleted_host?: string | null
+  reads?: MessageRead[]
+  replies?: Message[]
+}
+
+/** 현재 브라우저의 웹 인증 세션과 서버 인증 상태. */
+export interface AuthSession {
+  authenticated: boolean
+  actor: string | null
+  session_id: number | null
+  expires_at: string | null
+  has_passkey: boolean
+  passkey_count: number
+  local_mode: boolean
+  needs_setup: boolean
+  passkey_available: boolean
+}
+
+export type AuthLinkKind = 'setup' | 'invite' | 'login'
+
+/** 발급된 1회용 개통·초대·로그인 링크. */
+export interface AuthLinkCreated {
+  id: number
+  actor: string
+  kind: AuthLinkKind
+  code: string
+  path: string
+  expires_at: string
+  created_by: string
+}
+
+/** 등록된 패스키의 공개 메타데이터 요약. */
+export interface PasskeySummary {
+  id: number
+  actor: string
+  credential_id: string
+  name: string
+  transports: string[]
+  created_at: string
+  last_used_at: string | null
+}
+
+export interface PasskeyCredentialDescriptor {
+  type: 'public-key'
+  id: string
+  transports?: string[]
+}
+
+export interface PasskeyLoginOptions {
+  challenge: string
+  rpId?: string
+  timeout?: number
+  userVerification?: UserVerificationRequirement
+  allowCredentials?: PasskeyCredentialDescriptor[]
+}
+
+export interface PasskeyBeginLoginResponse {
+  challenge_id: string
+  publicKey: PasskeyLoginOptions
+}
+
+export interface PasskeyLoginCredentialPayload {
+  id: string
+  rawId: string
+  type: string
+  response: {
+    clientDataJSON: string
+    authenticatorData: string
+    signature: string
+    userHandle?: string
+  }
+}
+
+export interface PasskeyRegisterOptions {
+  challenge: string
+  rp: {
+    id?: string
+    name: string
+  }
+  user: {
+    id: string
+    name: string
+    displayName: string
+  }
+  pubKeyCredParams: Array<{
+    type: 'public-key'
+    alg: number
+  }>
+  timeout?: number
+  attestation?: AttestationConveyancePreference
+  authenticatorSelection?: AuthenticatorSelectionCriteria
+  excludeCredentials?: PasskeyCredentialDescriptor[]
+}
+
+export interface PasskeyBeginRegisterResponse {
+  challenge_id: string
+  publicKey: PasskeyRegisterOptions
+}
+
+export interface PasskeyRegisterCredentialPayload {
+  id: string
+  rawId: string
+  type: string
+  transports?: string[]
+  response: {
+    clientDataJSON: string
+    attestationObject: string
+  }
 }

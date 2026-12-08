@@ -80,36 +80,40 @@ func TestUserCodeAlphabetHasNoVowelsOrLookalikes(t *testing.T) {
 
 func TestValidateDeviceRequest(t *testing.T) {
 	actors := map[string]Actor{
-		"owner":  {ID: "owner", Kind: ActorUser},
-		"claude": {ID: "claude", Kind: ActorAgent},
-		"codex":  {ID: "codex", Kind: ActorAgent},
+		"owner":   {ID: "owner", Kind: ActorUser, Active: true},
+		"claude":  {ID: "claude", Kind: ActorAgent, Active: true},
+		"codex":   {ID: "codex", Kind: ActorAgent, Active: true},
+		"agent42": {ID: "agent42", Kind: ActorAgent, Active: true},
 	}
 	cases := []struct {
 		name       string
 		actor      string
 		clientHost string
 		want       []string // field of each violation, in order
+		wantReason string
 	}{
-		{"agent and host", "codex", "DESKTOP-RPLTFHM", nil},
-		{"undeclared agent and host", "devin", "desk", nil},
-		{"alphanumeric agent", "agent42", "desk", nil},
-		{"host with dots", "claude", "desk-win10.local", nil},
-		{"host of 64 characters", "claude", strings.Repeat("h", 62) + ".a", nil},
-		{"user actor", "owner", "desk", []string{"actor"}},
-		{"invalid actor format uppercase", "BadActor", "desk", []string{"actor"}},
-		{"invalid actor format hyphen", "bad-actor", "desk", []string{"actor"}},
-		{"invalid actor format underscore", "Bad_Actor", "desk", []string{"actor"}},
-		{"invalid actor format too long", strings.Repeat("a", 33), "desk", []string{"actor"}},
-		{"empty actor", "", "desk", []string{"actor"}},
-		{"empty host", "claude", "", []string{"client_host"}},
-		{"host with a space", "claude", "my host", []string{"client_host"}},
-		{"host with a leading hyphen", "claude", "-desk", []string{"client_host"}},
-		{"host of 65 characters", "claude", strings.Repeat("h", 65), []string{"client_host"}},
-		{"every violation at once", "owner", "", []string{"actor", "client_host"}},
+		{"agent and host", "codex", "DESKTOP-RPLTFHM", nil, ""},
+		{"alphanumeric registered agent", "agent42", "desk", nil, ""},
+		{"host with dots", "claude", "desk-win10.local", nil, ""},
+		{"host of 64 characters", "claude", strings.Repeat("h", 62) + ".a", nil, ""},
+		{"unregistered agent", "unregbot", "desk", []string{"actor"}, ReasonActorNotRegistered},
+		{"unregistered agent and empty host", "unregbot", "", []string{"actor", "client_host"}, ReasonActorNotRegistered},
+		{"user actor", "owner", "desk", []string{"actor"}, ""},
+		{"invalid actor format uppercase", "BadActor", "desk", []string{"actor"}, ""},
+		{"invalid actor format hyphen", "bad-actor", "desk", []string{"actor"}, ""},
+		{"invalid actor format underscore", "Bad_Actor", "desk", []string{"actor"}, ""},
+		{"invalid actor format too long", strings.Repeat("a", 33), "desk", []string{"actor"}, ""},
+		{"empty actor", "", "desk", []string{"actor"}, ""},
+		{"empty host", "claude", "", []string{"client_host"}, ""},
+		{"host with a space", "claude", "my host", []string{"client_host"}, ""},
+		{"host with a leading hyphen", "claude", "-desk", []string{"client_host"}, ""},
+		{"host of 65 characters", "claude", strings.Repeat("h", 65), []string{"client_host"}, ""},
+		{"every violation at once", "owner", "", []string{"actor", "client_host"}, ""},
 	}
 	for _, c := range cases {
 		err := ValidateDeviceRequest(c.actor, c.clientHost, actors)
 		var got []string
+		var gotReason string
 		if err != nil {
 			ve, ok := err.(*ValidationError)
 			if !ok {
@@ -119,9 +123,15 @@ func TestValidateDeviceRequest(t *testing.T) {
 			for _, f := range ve.Fields {
 				got = append(got, f.Field)
 			}
+			if len(ve.Fields) > 0 {
+				gotReason = ve.Fields[0].Reason
+			}
 		}
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: violations = %v, want %v", c.name, got, c.want)
+		}
+		if c.wantReason != "" && gotReason != c.wantReason {
+			t.Errorf("%s: reason = %q, want %q", c.name, gotReason, c.wantReason)
 		}
 	}
 }
