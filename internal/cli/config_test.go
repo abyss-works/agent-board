@@ -62,28 +62,16 @@ func TestResolveSettingsDefaults(t *testing.T) {
 }
 
 func TestResolveSettingsMissingValues(t *testing.T) {
-	cases := []struct {
-		name string
-		file Config
-		want string
-	}{
-		{"url", Config{Token: "t", Actor: "owner"}, "AGB_URL"},
-		{"token", Config{URL: "http://x", Actor: "owner"}, "AGB_TOKEN"},
-		{"actor", Config{URL: "http://x", Token: "t"}, "AGB_ACTOR"},
+	// Only URL is required locally; actor defaults to "owner" and token may be empty (AGB_AUTH_MODE=none).
+	if _, err := resolveSettings(&globals{}, env(nil), Config{Token: "t", Actor: "owner"}, noon, "desk"); err == nil || !strings.Contains(err.Error(), "AGB_URL") || !strings.Contains(err.Error(), "agb config set") {
+		t.Errorf("missing url: err = %v, want mention of AGB_URL and agb config set", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := resolveSettings(&globals{}, env(nil), tc.file, noon, "desk")
-			if err == nil {
-				err = s.requireAuth()
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "agb config set") {
-				t.Errorf("err = %v, want mention of %s and the config command", err, tc.want)
-			}
-			if err != nil && strings.Contains(err.Error(), "t\"") {
-				t.Errorf("error must not echo values: %v", err)
-			}
-		})
+	s, err := resolveSettings(&globals{}, env(nil), Config{URL: "http://x"}, noon, "desk")
+	if err != nil {
+		t.Fatalf("missing actor and token should succeed: %v", err)
+	}
+	if s.Actor != "owner" || s.Token != "" {
+		t.Errorf("got Actor=%q Token=%q, want owner and empty", s.Actor, s.Token)
 	}
 }
 
@@ -111,7 +99,9 @@ func TestResolveSettingsTokenOrder(t *testing.T) {
 		{"no actor tokens at all uses the shared token", &globals{actor: "codex"}, nil, Config{URL: "http://x", Token: "shared-file-token"}, "shared-file-token"},
 		{"AGB_TOKEN beats the shared token in a named context", &globals{context: "prod", actor: "gemini"}, map[string]string{"AGB_TOKEN": "env-token"}, Config{CurrentContext: "prod", Contexts: map[string]ContextConfig{"prod": {URL: "http://prod:1", Token: "prod-shared", Tokens: map[string]string{"claude": "prod-claude"}}}}, "env-token"},
 		{"the actor token in a named context beats AGB_TOKEN", &globals{context: "prod", actor: "claude"}, map[string]string{"AGB_TOKEN": "env-token"}, Config{CurrentContext: "prod", Contexts: map[string]ContextConfig{"prod": {URL: "http://prod:1", Token: "prod-shared", Tokens: map[string]string{"claude": "prod-claude"}}}}, "prod-claude"},
-		{"no token anywhere", &globals{actor: "codex"}, nil, Config{URL: "http://x", Tokens: map[string]string{"claude": "claude-file-token"}}, ""},
+		{"owner token in tokens map is shared with other agents", &globals{actor: "agy"}, nil, Config{URL: "http://x", Tokens: map[string]string{"claude": "claude-file-token", "owner": "owner-file-token"}}, "owner-file-token"},
+		{"deterministic first non-empty actor token is shared when owner and shared token are absent", &globals{actor: "agy"}, nil, Config{URL: "http://x", Tokens: map[string]string{"codex": "codex-file-token", "claude": "claude-file-token", "alpha": ""}}, "claude-file-token"},
+		{"no token anywhere returns empty string", &globals{actor: "codex"}, nil, Config{URL: "http://x"}, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,20 +116,41 @@ func TestResolveSettingsTokenOrder(t *testing.T) {
 	}
 }
 
-func TestRequireAuthGuidesLogin(t *testing.T) {
-	err := Settings{URL: "http://x", Actor: "codex"}.requireAuth()
-	if err == nil {
-		t.Fatal("a missing token was accepted")
+func TestResolveSettingsDefaultActorAndUser(t *testing.T) {
+	// Default actor is "owner" in every context (default, named remote, local, or flag URL only).
+	for name, tc := range map[string]struct {
+		g    *globals
+		file Config
+	}{
+		"default context": {&globals{}, Config{URL: "http://remote:8420"}},
+		"named remote":    {&globals{context: "prod"}, Config{Contexts: map[string]ContextConfig{"prod": {URL: "https://prod.example.com"}}}},
+		"local context":   {&globals{context: "local"}, Config{}},
+		"flag url only":   {&globals{url: "http://127.0.0.1:8420"}, Config{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := resolveSettings(tc.g, env(nil), tc.file, noon, "desk")
+			if err != nil {
+				t.Fatalf("resolveSettings: %v", err)
+			}
+			if s.Actor != "owner" {
+				t.Errorf("Actor = %q, want owner", s.Actor)
+			}
+		})
 	}
-	for _, want := range []string{"agb login --actor codex", "공용 토큰", "사용자 행위자"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("err = %q, lacks %q", err, want)
-		}
+
+	// --user beats AGB_USER; omitted leaves User empty.
+	base := Config{URL: "http://x"}
+	if s, err := resolveSettings(&globals{}, env(nil), base, noon, "desk"); err != nil || s.User != "" {
+		t.Errorf("no user: s=%+v err=%v", s, err)
 	}
-	// Without an actor the placeholder stays.
-	err = Settings{URL: "http://x"}.requireAuth()
-	if err == nil || !strings.Contains(err.Error(), "agb login --actor <ID>") {
-		t.Errorf("err = %v, want the login command with a placeholder", err)
+	if s, err := resolveSettings(&globals{}, env(map[string]string{"AGB_USER": "alice"}), base, noon, "desk"); err != nil || s.User != "alice" {
+		t.Errorf("AGB_USER: s=%+v err=%v", s, err)
+	}
+	if s, err := resolveSettings(&globals{user: "bob"}, env(map[string]string{"AGB_USER": "alice"}), base, noon, "desk"); err != nil || s.User != "bob" {
+		t.Errorf("--user flag: s=%+v err=%v", s, err)
+	}
+	if _, err := resolveSettings(&globals{user: "Bad_User"}, env(nil), base, noon, "desk"); err == nil {
+		t.Errorf("invalid --user was accepted")
 	}
 }
 

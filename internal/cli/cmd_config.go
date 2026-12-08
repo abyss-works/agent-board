@@ -316,7 +316,7 @@ var configSetTokenCmd = &command{
 토큰을 표준 입력의 첫 줄에서 읽어 선택된 접속 대상에 저장합니다. 터미널에서 실행하면
 입력이 화면에 표시되지 않습니다. 토큰은 어떤 출력에도 쓰지 않습니다.
 
-공용 토큰은 사용자 행위자(owner)만 씁니다. 에이전트 행위자의 토큰은 agb login --actor <ID> 로 받습니다.
+저장한 공용 토큰은 이 PC 의 모든 행위자(--actor)가 함께 씁니다. 브라우저 로그인은 agb login, 직접 발급은 agb auth token --save 를 씁니다.
 `,
 	run: func(a *App, _ context.Context, g *globals, args []string) error {
 		pos, err := parseArgs(leafFlags("config set-token", g), args)

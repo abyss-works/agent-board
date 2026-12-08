@@ -18,22 +18,21 @@ var (
 )
 
 var loginCmd = &command{
-	name: "login", summary: "기기 승인으로 이 행위자의 토큰 받기",
-	usage: `사용법: agb login --actor <ID> [--no-browser]
+	name: "login", summary: "기기 승인으로 토큰 받기 (생략 시 owner)",
+	usage: `사용법: agb login [--actor <ID>] [--no-browser]
 
-기기 승인으로 이 행위자의 토큰을 받아 설정 파일에 행위자별로 저장합니다. 이후 이 행위자의 요청은
-그 토큰을 씁니다. 에이전트는 공용 토큰 대신 이 토큰을 씁니다.
+기기 승인으로 토큰을 받아 설정 파일의 공용 토큰(token)과 행위자별 토큰(tokens)에 저장합니다.
+1회 로그인으로 저장된 토큰을 이 PC 의 모든 에이전트(--actor)가 함께 쓸 수 있습니다.
 
 1. 서버에 승인 요청을 만들고 승인 주소(<서버 주소>/device?code=<코드>)와 코드를 표준 오류에 씁니다.
 2. 브라우저로 승인 주소를 엽니다. 사용자가 웹 화면에서 코드를 확인하고 승인합니다.
-3. 승인되면 토큰을 받아 설정 파일의 tokens에 저장하고 결과를 출력합니다.
+3. 승인되면 토큰을 받아 설정 파일의 token 과 tokens 에 저장하고 결과를 출력합니다.
 
 승인 요청은 서버가 정한 시간(10분) 안에 승인해야 합니다. 거부되거나 시간이 지나면 종료 코드 1로
 끝납니다. 표준 출력에는 결과만 쓰고, 토큰 값은 어떤 출력에도 쓰지 않습니다. 같은 기기에서 같은
 행위자가 다시 로그인하면 서버가 이전 토큰을 폐기합니다.
 
-행위자는 --actor, AGB_ACTOR, 설정의 actor 순으로 정합니다. 사용자 행위자(owner)는 로그인하지 않고
-공용 토큰을 씁니다.
+행위자는 --actor, AGB_ACTOR, 설정의 actor 순으로 정하며 모두 비어 있으면 owner 를 씁니다.
 
 옵션:
   --no-browser    브라우저를 열지 않고 주소만 씁니다
@@ -85,6 +84,7 @@ var loginCmd = &command{
 				cfg.Contexts = map[string]ContextConfig{}
 			}
 			cc := cfg.Contexts[ctxName]
+			cc.Token = issued.Secret
 			if cc.Tokens == nil {
 				cc.Tokens = map[string]string{}
 			}
@@ -206,6 +206,9 @@ var logoutCmd = &command{
 				return err
 			}
 			if cc, ok := file.Contexts[ctxName]; ok {
+				if cc.Token == token {
+					cc.Token = ""
+				}
 				delete(cc.Tokens, s.Actor)
 				if len(cc.Tokens) == 0 {
 					cc.Tokens = nil
