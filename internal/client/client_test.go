@@ -181,14 +181,17 @@ func TestDeviceLoginAgainstRealHandler(t *testing.T) {
 	if me, err := agent.Me(ctx); err != nil || me.ID != "codex" {
 		t.Fatalf("me with the actor token = %+v, %v", me, err)
 	}
-	// The shared token does not serve an agent, and the agent token does not serve the user.
-	wrong := newClient(srv.URL)
-	wrong.Actor = "codex"
-	if _, err := wrong.Me(ctx); !errors.As(err, &apiErr) || apiErr.Status != 403 {
-		t.Errorf("shared token as an agent: %v", err)
+	// The shared token can act as an agent, and an issued token can list tokens.
+	sharedAsAgent := newClient(srv.URL)
+	sharedAsAgent.Actor = "codex"
+	if me, err := sharedAsAgent.Me(ctx); err != nil || me.ID != "codex" || me.Kind != model.ActorAgent {
+		t.Errorf("shared token as an agent = %+v, %v", me, err)
 	}
-	if _, err := agent.ListTokens(ctx, ""); !errors.As(err, &apiErr) || apiErr.Status != 403 || len(apiErr.Details) == 0 || apiErr.Details[0].Reason != "user_only" {
-		t.Errorf("an agent lists the tokens: %v", err)
+	var agentListed struct {
+		Items []model.Token `json:"items"`
+	}
+	if resp, err = agent.ListTokens(ctx, ""); err != nil || resp.Decode(&agentListed) != nil || len(agentListed.Items) != 1 || agentListed.Items[0].ID != issued.ID {
+		t.Errorf("agent lists tokens = %+v, %v", agentListed, err)
 	}
 
 	resp, err = user.ListTokens(ctx, "")
@@ -218,5 +221,98 @@ func TestDeviceLoginAgainstRealHandler(t *testing.T) {
 	}
 	if _, err := user.RevokeToken(ctx, 9999); !errors.As(err, &apiErr) || apiErr.Status != 404 {
 		t.Errorf("revoke a missing token: %v", err)
+	}
+
+	// Direct token issuance via POST /v1/auth/tokens works end-to-end against the real handler.
+	unauth := &Client{BaseURL: srv.URL, Actor: "codex", SessionID: "sess-unauth", ClientHost: "desk", Version: "t"}
+	if _, err := unauth.CreateAuthToken(ctx, "codex", "desk"); !errors.As(err, &apiErr) || apiErr.Status != 401 {
+		t.Errorf("unauthenticated CreateAuthToken = %v, want 401", err)
+	}
+	direct, err := user.CreateAuthToken(ctx, "directbot", "runner-1")
+	if err != nil || direct.ID == 0 || direct.Actor != "directbot" || direct.ClientHost != "runner-1" || direct.CreatedBy != "owner" || !strings.HasPrefix(direct.Secret, model.TokenPrefix) {
+		t.Fatalf("CreateAuthToken = %+v, %v", direct, err)
+	}
+	directClient := &Client{BaseURL: srv.URL, Token: direct.Secret, Actor: "directbot", SessionID: "sess-direct", ClientHost: "runner-1", Version: "t"}
+	if me, err := directClient.Me(ctx); err != nil || me.ID != "directbot" || me.Kind != model.ActorAgent {
+		t.Fatalf("me with direct token = %+v, %v", me, err)
+	}
+	var activeListed struct {
+		Items []model.Token `json:"items"`
+	}
+	if resp, err = directClient.ListTokens(ctx, "active"); err != nil || resp.Decode(&activeListed) != nil || len(activeListed.Items) != 1 || activeListed.Items[0].ID != direct.ID || activeListed.Items[0].LastUsedAt == nil {
+		t.Fatalf("list active tokens after CreateAuthToken = %+v, %v", activeListed, err)
+	}
+}
+
+func TestClientEmptyTokenOmitsAuthorizationAndSendsOptionalUser(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"claude","kind":"agent"}`))
+	}))
+	defer srv.Close()
+
+	// Empty Token must NOT send an Authorization header; empty User must NOT send X-User.
+	c := &Client{BaseURL: srv.URL, Actor: "claude", SessionID: "s1", ClientHost: "desk", Version: "t"}
+	if _, err := c.Me(context.Background()); err != nil {
+		t.Fatalf("Me with empty token: %v", err)
+	}
+	if vals, present := got["Authorization"]; present {
+		t.Errorf("Authorization header sent for empty token: %q", vals)
+	}
+	if vals, present := got["X-User"]; present {
+		t.Errorf("X-User header sent for empty User: %q", vals)
+	}
+
+	// Non-empty User sends X-User header while empty Token still omits Authorization.
+	c.User = "owner"
+	if _, err := c.Me(context.Background()); err != nil {
+		t.Fatalf("Me with User set: %v", err)
+	}
+	if vals, present := got["Authorization"]; present {
+		t.Errorf("Authorization header sent for empty token: %q", vals)
+	}
+	if got.Get("X-User") != "owner" {
+		t.Errorf("X-User = %q, want owner", got.Get("X-User"))
+	}
+}
+
+func TestClientCreateAuthToken(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody []byte
+	var gotHeader http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		gotHeader = r.Header.Clone()
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":42,"actor":"claude","client_host":"laptop","created_at":"2026-12-08T10:00:00.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"revoked_session":null,"revoked_host":null,"token":"agb_0123456789abcdef0123456789abcdef0123456789abcdef"}`))
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL)
+	c.User = "owner"
+	issued, err := c.CreateAuthToken(context.Background(), "claude", "laptop")
+	if err != nil {
+		t.Fatalf("CreateAuthToken: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/auth/tokens" {
+		t.Errorf("request = %s %s, want POST /v1/auth/tokens", gotMethod, gotPath)
+	}
+	if gotHeader.Get("X-User") != "owner" || gotHeader.Get("Authorization") != "Bearer "+testToken {
+		t.Errorf("headers = Authorization:%q X-User:%q", gotHeader.Get("Authorization"), gotHeader.Get("X-User"))
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(gotBody, &payload); err != nil {
+		t.Fatalf("unmarshal body %q: %v", gotBody, err)
+	}
+	if payload["actor"] != "claude" || payload["client_host"] != "laptop" {
+		t.Errorf("payload = %v", payload)
+	}
+	if issued.ID != 42 || issued.Actor != "claude" || issued.ClientHost != "laptop" || issued.Secret != "agb_0123456789abcdef0123456789abcdef0123456789abcdef" {
+		t.Errorf("issued = %+v", issued)
 	}
 }

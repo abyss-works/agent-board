@@ -170,7 +170,6 @@ func TestHookSessionStartIsSilentWhenThereIsNothingToSay(t *testing.T) {
 		}},
 		"cwd does not exist":   {cwd: func(t *testing.T) string { return filepath.Join(t.TempDir(), "gone") }},
 		"broken JSON on stdin": {stdin: `{"cwd":`},
-		"no token":             {cwd: repo, setup: func(t *testing.T, h *harness, srv *fakeServer) { delete(h.env, "AGB_TOKEN") }},
 		"no url":               {cwd: repo, setup: func(t *testing.T, h *harness, srv *fakeServer) { delete(h.env, "AGB_URL") }},
 		"server unreachable":   {cwd: repo, setup: func(t *testing.T, h *harness, srv *fakeServer) { srv.srv.Close() }},
 		"server says 400": {cwd: repo, setup: func(t *testing.T, h *harness, srv *fakeServer) {
@@ -350,25 +349,18 @@ func TestHookSessionStartActsAsTheHookActorOfTheTool(t *testing.T) {
 func TestHookSessionStartActorOrder(t *testing.T) {
 	both := Config{Actor: "base", HookActors: map[string]string{"claude": "reviewer"}}
 	cases := map[string]struct {
-		cfg        Config
-		env        string
-		args       []string
-		want       string // the actor of the request; "" when no request is made
-		wantNotice string
+		cfg  Config
+		env  string
+		args []string
+		want string
 	}{
 		"the flag comes first":                     {cfg: both, env: "fromenv", args: []string{"--tool", "claude", "--actor", "fromflag"}, want: "fromflag"},
 		"AGB_ACTOR comes before the hook actor":    {cfg: both, env: "fromenv", args: []string{"--tool", "claude"}, want: "fromenv"},
 		"the hook actor comes before the default":  {cfg: both, args: []string{"--tool", "claude"}, want: "reviewer"},
 		"without --tool the default actor is used": {cfg: both, args: nil, want: "base"},
 		"a tool without a hook actor":              {cfg: both, args: []string{"--tool", "other"}, want: "base"},
-		"without --tool and without a default": {
-			cfg:        Config{HookActors: map[string]string{"claude": "reviewer"}},
-			wantNotice: "agb: 프로젝트 CLI의 미확인 메시지를 확인하지 못했습니다(행위자 미설정). --actor 또는 `agb setup <도구> --actor <ID>`로 설정하세요.\n",
-		},
-		"no actor anywhere": {
-			args:       []string{"--tool", "claude"},
-			wantNotice: "agb: 프로젝트 CLI의 미확인 메시지를 확인하지 못했습니다(훅 행위자 미설정). `agb setup claude --actor <ID>`로 설정하세요.\n",
-		},
+		"without --tool and without a default":     {cfg: Config{HookActors: map[string]string{"claude": "reviewer"}}, want: "owner"},
+		"no actor anywhere defaults to owner":      {args: []string{"--tool", "claude"}, want: "owner"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -377,12 +369,6 @@ func TestHookSessionStartActorOrder(t *testing.T) {
 				h.env["AGB_ACTOR"] = c.env
 			}
 			out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), c.args...)
-			if c.want == "" {
-				if out != c.wantNotice || len(srv.reqs) != 0 {
-					t.Errorf("stdout = %q (want %q), requests = %+v", out, c.wantNotice, srv.reqs)
-				}
-				return
-			}
 			if out == "" || srv.last().Header.Get("X-Actor") != c.want {
 				t.Errorf("stdout = %q, X-Actor = %q, want %q", out, srv.last().Header.Get("X-Actor"), c.want)
 			}
@@ -413,68 +399,16 @@ func TestHookSessionStartHookActorCaseAndEmptyConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("empty hook_actors emits one-line notice regardless of token", func(t *testing.T) {
-		for _, tc := range []struct {
-			name     string
-			hasToken bool
-			args     []string
-			want     string
-		}{
-			{
-				name:     "without token and with tool",
-				hasToken: false,
-				args:     []string{"--tool", "Claude"},
-				want:     "agb: 프로젝트 CLI의 미확인 메시지를 확인하지 못했습니다(훅 행위자 미설정). `agb setup claude --actor <ID>`로 설정하세요.\n",
-			},
-			{
-				name:     "with shared token and with tool",
-				hasToken: true,
-				args:     []string{"--tool", "claude"},
-				want:     "agb: 프로젝트 CLI의 미확인 메시지를 확인하지 못했습니다(훅 행위자 미설정). `agb setup claude --actor <ID>`로 설정하세요.\n",
-			},
-			{
-				name:     "without token and without tool",
-				hasToken: false,
-				args:     nil,
-				want:     "agb: 프로젝트 CLI의 미확인 메시지를 확인하지 못했습니다(행위자 미설정). --actor 또는 `agb setup <도구> --actor <ID>`로 설정하세요.\n",
-			},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				h, srv := newHookActorHarness(t, Config{HookActors: map[string]string{}})
-				if !tc.hasToken {
-					delete(h.env, "AGB_TOKEN")
-				}
-				out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), tc.args...)
-				if out != tc.want || len(srv.reqs) != 0 {
-					t.Errorf("stdout = %q (want %q), reqs=%d", out, tc.want, len(srv.reqs))
-				}
-			})
-		}
-	})
-
-	t.Run("missing-actor notice sanitizes control characters in --tool", func(t *testing.T) {
+	t.Run("empty hook_actors defaults to owner and works without token on auth-none server", func(t *testing.T) {
 		h, srv := newHookActorHarness(t, Config{HookActors: map[string]string{}})
 		delete(h.env, "AGB_TOKEN")
-		out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), "--tool", "Claude\nfake\x1b[2J\u2028z")
-		if len(srv.reqs) != 0 {
-			t.Fatalf("unexpected requests: %+v", srv.reqs)
+		out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), "--tool", "claude")
+		if !strings.HasPrefix(out, "확인하지 않은 메시지 2건 (프로젝트 CLI)\n") {
+			t.Fatalf("stdout = %q", out)
 		}
-		if strings.Count(out, "\n") != 1 {
-			t.Errorf("notice must remain a single line: %q", out)
-		}
-		for _, r := range strings.TrimSuffix(out, "\n") {
-			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-				t.Errorf("notice contains control character %U: %q", r, out)
-				break
-			}
-		}
-		if !strings.Contains(out, "agb setup claude fake") {
-			t.Errorf("sanitized tool name missing from notice: %q", out)
-		}
-		// Control-only --tool becomes empty and falls back to the generic notice.
-		outOnlyCtrl := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), "--tool", "\n\x1b\u2028")
-		if !strings.Contains(outOnlyCtrl, "`agb setup <도구> --actor <ID>`") {
-			t.Errorf("control-only --tool = %q, want generic notice", outOnlyCtrl)
+		req := srv.last()
+		if req.Header.Get("X-Actor") != "owner" || req.Header.Get("Authorization") != "" {
+			t.Errorf("headers = %v, want X-Actor=owner and empty Authorization", req.Header)
 		}
 	})
 
@@ -490,15 +424,19 @@ func TestHookSessionStartHookActorCaseAndEmptyConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("actor present without token stays silent", func(t *testing.T) {
+	t.Run("missing token stays silent when server rejects with 401", func(t *testing.T) {
 		h, srv := newHookActorHarness(t, Config{HookActors: map[string]string{"claude": "reviewer"}})
 		delete(h.env, "AGB_TOKEN")
-		if out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), "--tool", "claude"); out != "" || len(srv.reqs) != 0 {
+		srv.on("GET", "/v1/projects/CLI/messages", canned{status: 401, body: errJSON})
+		if out := runHook(t, h, hookInput(t, hookRepo(t, "CLI")), "--tool", "claude"); out != "" || len(srv.reqs) != 1 {
 			t.Errorf("stdout = %q, reqs = %d", out, len(srv.reqs))
+		}
+		if got := srv.last().Header.Get("Authorization"); got != "" {
+			t.Errorf("Authorization = %q, want empty", got)
 		}
 	})
 
-	t.Run("local context defaults actor to owner without missing-actor notice", func(t *testing.T) {
+	t.Run("local context defaults actor to owner", func(t *testing.T) {
 		h, srv := newHookActorHarness(t, Config{
 			CurrentContext: "local",
 			Contexts:       map[string]ContextConfig{"local": {URL: srvURLPlaceholder(t), Token: "local-shared"}},
@@ -527,16 +465,17 @@ func srvURLPlaceholder(t *testing.T) string {
 }
 
 // The hook actor is for the hook alone: another command without an actor
-// still has none.
+// defaults to owner instead of using hook_actors.
 func TestHookActorIsNotTheActorOfOtherCommands(t *testing.T) {
 	h, srv := newHookActorHarness(t, Config{HookActors: map[string]string{"claude": "reviewer"}})
-	for _, args := range [][]string{{"msg", "list", "-p", "CLI"}, {"msg", "list", "-p", "CLI", "--tool", "claude"}} {
-		if code := h.run(args...); code != 2 || len(srv.reqs) != 0 {
-			t.Errorf("%v: code=%d requests=%+v stderr=%s", args, code, srv.reqs, h.stderr)
-		}
+	if code := h.run("msg", "list", "-p", "CLI"); code != 0 {
+		t.Fatalf("msg list: code=%d stderr=%s", code, h.stderr)
 	}
-	if code := h.run("msg", "list", "-p", "CLI"); code != 2 || !strings.Contains(h.stderr.String(), "행위자가 없습니다") {
-		t.Errorf("code=%d stderr=%s", code, h.stderr)
+	if got := srv.last().Header.Get("X-Actor"); got != "owner" {
+		t.Errorf("X-Actor = %q, want owner (not hook_actors reviewer)", got)
+	}
+	if code := h.run("msg", "list", "-p", "CLI", "--tool", "claude"); code != 2 {
+		t.Errorf("msg list --tool: code=%d, want 2", code)
 	}
 }
 

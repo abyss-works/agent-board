@@ -861,4 +861,22 @@ describe('쿠키 세션과 웹 인증 API 호출', () => {
     expect(linkFake.calls[0].init.method).toBe('POST')
     expect(linkFake.calls[0].init.body).toBe('{"actor":"alice","ttl_seconds":900}')
   })
+
+  it('fetchAuthSession은 auth_mode가 none인 무인증 세션 응답을 그대로 반환한다', async () => {
+    const noAuthFake = fakeFetch(200, {
+      ...sessionFixture,
+      session_id: null,
+      expires_at: null,
+      has_passkey: false,
+      passkey_count: 0,
+      local_mode: false,
+      auth_mode: 'none',
+      passkey_available: false,
+    })
+    const session = await fetchAuthSession('/api', noAuthFake.fetchFn)
+    expect(session.authenticated).toBe(true)
+    expect(session.actor).toBe('owner')
+    expect(session.auth_mode).toBe('none')
+    expect(session.local_mode).toBe(false)
+  })
 })

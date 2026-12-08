@@ -878,9 +878,6 @@ var issueCommentCmd = &command{
 		if err != nil {
 			return err
 		}
-		if err := s.requireAuth(); err != nil {
-			return err
-		}
 		c := a.newClient(s)
 		// The repositories are looked up only when the comment records a
 		// location or links merges, so a plain comment never reads .agb.json.

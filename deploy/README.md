@@ -23,7 +23,9 @@
 
 ## 호스트 구성
 
-- 비밀값은 접근 권한을 제한한 환경 파일로 전달한다. `AGB_TOKEN`과 `AGB_ACTORS`의 의미는 [환경 변수 표](../README.md)를 따른다.
+- 비밀값은 접근 권한을 제한한 환경 파일로 전달한다. `AGB_AUTH_MODE`, `AGB_TOKEN`, `AGB_ACTORS`의 의미는 [환경 변수 표](../README.md)를 따른다.
+- 운영 및 외부 공개 환경에서는 `AGB_AUTH_MODE=required`(기본값)를 유지해 외부 인증 경계를 켠다. `AGB_AUTH_MODE=none`은 루프백 전용 로컬 실행(`compose.yaml`)에서만 사용한다.
+- 인증된 단일 토큰(`AGB_TOKEN` 또는 `POST /v1/auth/tokens`·`agb auth token` 발급 토큰)은 여러 에이전트가 `--actor`/`X-Actor`를 지정해 공유할 수 있으며, 유효한 미등록 행위자 ID는 첫 요청 시 `agent`로 자동 등록된다(명시 비활성화한 행위자는 `403 actor_inactive`로 차단).
 - `AGB_BIND`와 `AGB_PORT`는 실제 프록시가 사용할 주소와 포트로 명시한다. 포트 기본값은 3000이다.
 - SQLite 데이터는 SQLite Compose 프로젝트의 `agb-data` 볼륨에 보관한다.
 - PostgreSQL 데이터는 PostgreSQL Compose 프로젝트의 `agb-pg-data` 볼륨에 보관한다. `agb-pg-scratch`는 백업 임시 파일에 쓴다.

@@ -3,9 +3,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -377,5 +379,85 @@ func TestSnapshotCarriesTokens(t *testing.T) {
 	}
 	if version != SchemaVersion || tokens != 2 || revoked != 1 || used != 1 || hashed != 2 {
 		t.Errorf("snapshot: version %d, tokens %d (revoked %d, used %d), rows with the hash of a secret %d", version, tokens, revoked, used, hashed)
+	}
+}
+
+func TestIssueDirectTokenAndAuthenticateRoundTrip(t *testing.T) {
+	s, ctx := tokenStore(t)
+
+	// Issuing for an unregistered actor creates the actor and stores only the hash.
+	issued, err := s.IssueDirectToken(ctx, "directbot", "workstation", "owner")
+	if err != nil {
+		t.Fatalf("IssueDirectToken: %v", err)
+	}
+	if issued.ID < 1 || issued.Actor != "directbot" || issued.ClientHost != "workstation" || issued.CreatedBy != "owner" || issued.CreatedAt.IsZero() {
+		t.Fatalf("issued metadata = %+v", issued)
+	}
+	if !strings.HasPrefix(issued.Secret, model.TokenPrefix) {
+		t.Fatalf("secret %q missing prefix %q", issued.Secret, model.TokenPrefix)
+	}
+	hexPart := strings.TrimPrefix(issued.Secret, model.TokenPrefix)
+	if len(hexPart) != 48 {
+		t.Fatalf("hex part len = %d, want 48", len(hexPart))
+	}
+	if _, err := hex.DecodeString(hexPart); err != nil {
+		t.Fatalf("hex part %q is not valid hex: %v", hexPart, err)
+	}
+
+	// Secret is stored hashed, never in plaintext.
+	var storedHash string
+	if err := s.db.QueryRow(`select token_hash from token where id = ?`, issued.ID).Scan(&storedHash); err != nil {
+		t.Fatal(err)
+	}
+	if storedHash == issued.Secret || storedHash != hashToken(issued.Secret) {
+		t.Errorf("stored token_hash = %q, want SHA-256 of secret", storedHash)
+	}
+
+	// AuthenticateToken round-trip succeeds.
+	authTok, err := s.AuthenticateToken(ctx, issued.Secret)
+	if err != nil {
+		t.Fatalf("AuthenticateToken: %v", err)
+	}
+	if authTok.ID != issued.ID || authTok.Actor != "directbot" || authTok.ClientHost != "workstation" {
+		t.Errorf("authenticated = %+v, want ID=%d Actor=directbot ClientHost=workstation", authTok, issued.ID)
+	}
+
+	// Issuing for an existing user actor with empty createdBy preserves kind=user and defaults createdBy to actor.
+	userIssued, err := s.IssueDirectToken(ctx, "owner", "laptop", "")
+	if err != nil {
+		t.Fatalf("IssueDirectToken(owner): %v", err)
+	}
+	if userIssued.Actor != "owner" || userIssued.CreatedBy != "owner" || userIssued.Secret == issued.Secret {
+		t.Errorf("userIssued = %+v", userIssued)
+	}
+	ownerActor, err := s.EnsureActorIfAbsent(ctx, "owner", model.ActorAgent)
+	if err != nil || ownerActor.Kind != model.ActorUser {
+		t.Errorf("owner actor after IssueDirectToken = %+v, err=%v; want Kind=user", ownerActor, err)
+	}
+	if _, err := s.AuthenticateToken(ctx, userIssued.Secret); err != nil {
+		t.Fatalf("AuthenticateToken(userIssued): %v", err)
+	}
+
+	// A second direct token for the same actor/host coexists without revoking the first.
+	second, err := s.IssueDirectToken(ctx, "directbot", "workstation", "owner")
+	if err != nil {
+		t.Fatalf("second IssueDirectToken: %v", err)
+	}
+	if second.Secret == issued.Secret || second.ID == issued.ID {
+		t.Fatalf("second token collided with first: %+v vs %+v", second, issued)
+	}
+	if _, err := s.AuthenticateToken(ctx, issued.Secret); err != nil {
+		t.Errorf("first token revoked unexpectedly: %v", err)
+	}
+	if _, err := s.AuthenticateToken(ctx, second.Secret); err != nil {
+		t.Errorf("second token failed auth: %v", err)
+	}
+
+	// Invalid actor or createdBy returns *model.ValidationError.
+	if _, err := s.IssueDirectToken(ctx, "BadActor", "pc", "owner"); err == nil {
+		t.Error("invalid actor was accepted")
+	}
+	if _, err := s.IssueDirectToken(ctx, "directbot", "pc", "BadCreator"); err == nil {
+		t.Error("invalid createdBy was accepted")
 	}
 }

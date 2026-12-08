@@ -595,3 +595,60 @@ func TestLoadRetrievalTuningConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAuthModeConfig(t *testing.T) {
+	// Unset or whitespace-only defaults to required.
+	for name, raw := range map[string]string{
+		"unset":      "",
+		"whitespace": "  \t\n ",
+		"explicit":   "required",
+		"mixed case": "  ReQuIrEd  ",
+	} {
+		m := map[string]string{}
+		if name != "unset" {
+			m["AGB_AUTH_MODE"] = raw
+		}
+		cfg, err := Load(env(m))
+		if err != nil {
+			t.Fatalf("%s: Load error: %v", name, err)
+		}
+		if cfg.AuthMode != AuthModeRequired {
+			t.Errorf("%s: AuthMode = %q, want %q", name, cfg.AuthMode, AuthModeRequired)
+		}
+	}
+
+	// "none" is accepted case-insensitively with surrounding whitespace.
+	for _, raw := range []string{"none", "NONE", "  None\t"} {
+		cfg, err := Load(env(map[string]string{"AGB_AUTH_MODE": raw}))
+		if err != nil {
+			t.Fatalf("AGB_AUTH_MODE=%q: %v", raw, err)
+		}
+		if cfg.AuthMode != AuthModeNone {
+			t.Errorf("AGB_AUTH_MODE=%q: AuthMode = %q, want %q", raw, cfg.AuthMode, AuthModeNone)
+		}
+	}
+
+	// Invalid values are rejected with an AGB_AUTH_MODE error.
+	for _, bad := range []string{"off", "disabled", "optional", "true", strings.Repeat("x", 200)} {
+		_, err := Load(env(map[string]string{"AGB_AUTH_MODE": bad}))
+		if err == nil || !strings.Contains(err.Error(), "AGB_AUTH_MODE") {
+			t.Errorf("AGB_AUTH_MODE=%q: err = %v, want AGB_AUTH_MODE error", bad, err)
+		}
+	}
+
+	// LoadLocal preserves LocalMode=true and respects default/explicit AGB_AUTH_MODE.
+	localDefault, err := LoadLocal(env(nil), LocalOptions{DataDir: filepath.Join(t.TempDir(), "local-default")})
+	if err != nil {
+		t.Fatalf("LoadLocal default: %v", err)
+	}
+	if !localDefault.LocalMode || localDefault.AuthMode != AuthModeRequired {
+		t.Errorf("LoadLocal default: LocalMode=%v AuthMode=%q, want true %q", localDefault.LocalMode, localDefault.AuthMode, AuthModeRequired)
+	}
+	localNone, err := LoadLocal(env(map[string]string{"AGB_AUTH_MODE": "none"}), LocalOptions{DataDir: filepath.Join(t.TempDir(), "local-none")})
+	if err != nil {
+		t.Fatalf("LoadLocal none: %v", err)
+	}
+	if !localNone.LocalMode || localNone.AuthMode != AuthModeNone {
+		t.Errorf("LoadLocal none: LocalMode=%v AuthMode=%q, want true %q", localNone.LocalMode, localNone.AuthMode, AuthModeNone)
+	}
+}

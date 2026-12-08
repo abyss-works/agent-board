@@ -489,8 +489,10 @@ type DomainStore interface {
 	DeleteMessage(ctx context.Context, tr Trace, messageID int64) (model.Message, error)
 	ListEvents(ctx context.Context, filter EventFilter) ([]model.Event, int64, error)
 	EnsureAgentActor(ctx context.Context, actorID string) (bool, error)
+	EnsureActorIfAbsent(ctx context.Context, id string, kind model.ActorKind) (model.Actor, error)
 	ListActors(ctx context.Context) ([]model.Actor, error)
 	CreateToken(ctx context.Context, tr Trace, in CreateTokenInput) (model.Token, error)
+	IssueDirectToken(ctx context.Context, actor, clientHost, createdBy string) (model.IssuedToken, error)
 	GetTokenByHash(ctx context.Context, tokenHash string) (model.Token, error)
 	RevokeToken(ctx context.Context, tr Trace, tokenID int64) (model.Token, error)
 }

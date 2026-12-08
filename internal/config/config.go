@@ -21,6 +21,11 @@ const (
 	MaxDBMaxConns                  = 1000
 	DefaultContextConfidenceCutoff = 0.15
 	DefaultRerankTimeout           = 1500 * time.Millisecond
+
+	// AuthModeRequired requires credentials on authenticated endpoints (default).
+	AuthModeRequired = "required"
+	// AuthModeNone disables credential checks on API endpoints.
+	AuthModeNone = "none"
 )
 
 // Config is the complete server configuration.
@@ -29,6 +34,7 @@ type Config struct {
 	DataDir     string
 	DatabaseURL string // PostgreSQL connection URL; empty keeps SQLite mode
 	DBMaxConns  int    // PostgreSQL connection pool limit
+	AuthMode    string // "required" (default) or "none"
 	Token       string
 	Actors      []model.Actor
 	WebDir      string // folder with the built web client; empty means it is not served
@@ -188,6 +194,18 @@ func Load(getenv func(string) string) (*Config, error) {
 	}
 
 	var errs []error
+	if rawAuthMode := strings.TrimSpace(getenv("AGB_AUTH_MODE")); rawAuthMode == "" {
+		cfg.AuthMode = AuthModeRequired
+	} else {
+		switch strings.ToLower(rawAuthMode) {
+		case AuthModeRequired:
+			cfg.AuthMode = AuthModeRequired
+		case AuthModeNone:
+			cfg.AuthMode = AuthModeNone
+		default:
+			errs = append(errs, fmt.Errorf("AGB_AUTH_MODE must be %q or %q, got %q", AuthModeRequired, AuthModeNone, previewValue(rawAuthMode)))
+		}
+	}
 	if cfg.Token != "" && len(cfg.Token) < MinTokenLength {
 		errs = append(errs, fmt.Errorf("AGB_TOKEN must be at least %d characters", MinTokenLength))
 	}

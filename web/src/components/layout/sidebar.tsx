@@ -243,9 +243,10 @@ export function Sidebar() {
   const [createProject, setCreateProject] = useState(false)
   const [editProject, setEditProject] = useState<Project | null>(null)
   const [deleteProject, setDeleteProject] = useState<Project | null>(null)
-  const showPasskeyPrompt =
-    authStatus === 'authenticated' && authSession != null && !authSession.local_mode && !authSession.has_passkey
   const isLocalMode = authSession?.local_mode === true
+  const isNoAuth = authSession?.auth_mode === 'none' || isLocalMode
+  const showPasskeyNudge =
+    authStatus === 'authenticated' && authSession != null && !isNoAuth && !authSession.has_passkey
 
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
@@ -311,7 +312,7 @@ export function Sidebar() {
 
       <div className="mt-auto space-y-2 border-t border-sidebar-border p-3">
         <ConnectionStatus />
-        {showPasskeyPrompt ? (
+        {showPasskeyNudge ? (
           <Link
             to="/actors"
             className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[0.6875rem] font-medium text-amber-300 transition-colors hover:bg-amber-500/15"
@@ -327,7 +328,7 @@ export function Sidebar() {
             <span className="ml-auto shrink-0 rounded bg-muted px-1.5 py-0.5 text-[0.625rem] text-muted-foreground">
               로컬 자동 접속
             </span>
-          ) : (
+          ) : isNoAuth ? null : (
             <Button
               variant="ghost"
               size="xs"

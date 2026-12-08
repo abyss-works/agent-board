@@ -719,17 +719,14 @@ func TestWebAuthMultiUserIsolationAndDeviceAttribution(t *testing.T) {
 		t.Fatal("missing alice cookie")
 	}
 
-	// alice's cookie with X-Actor: owner MUST fail with 403 actor_mismatch.
+	// alice's cookie with explicit X-Actor: owner succeeds (shared credential across actors).
 	spoofRec := doRaw(e.h, "GET", "http://localhost:8420/v1/actors/me", "", map[string]string{
 		"X-Actor":       "owner",
 		"X-Session-Id":  "web-1",
 		"X-Client-Host": "browser",
 	}, []*http.Cookie{aliceCookie}, "")
-	if spoofRec.Code != http.StatusForbidden {
-		t.Fatalf("spoof status = %d, want 403: %s", spoofRec.Code, spoofRec.Body.String())
-	}
-	if eb := decodeErr(t, spoofRec); eb.Error.Code != "forbidden" || len(eb.Error.Details) == 0 || eb.Error.Details[0].Reason != "actor_mismatch" {
-		t.Fatalf("spoof err = %+v", eb)
+	if spoofRec.Code != http.StatusOK {
+		t.Fatalf("cookie with explicit X-Actor status = %d, want 200: %s", spoofRec.Code, spoofRec.Body.String())
 	}
 
 	// CSRF guard on state-changing cookie request.
@@ -778,12 +775,12 @@ func TestWebAuthMultiUserIsolationAndDeviceAttribution(t *testing.T) {
 	}
 	for _, a := range actors {
 		a.Active = true
-		probe.actors[a.ID] = a
+		probe.upsertCachedActor(a)
 	}
-	inspectHandler := probe.auth(probe.trace(probe.bind(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	inspectHandler := probe.auth(probe.trace(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedTrace = TraceFrom(r.Context())
 		w.WriteHeader(http.StatusOK)
-	}))))
+	})))
 	agentRec := doRaw(inspectHandler, "GET", "http://localhost:8420/v1/actors/me", "", map[string]string{
 		"Authorization": "Bearer " + issued.Secret,
 		"X-Actor":       "claude",
@@ -898,23 +895,30 @@ func TestWebAuthSlidingRenewal405UserOnlyAndSSELogout(t *testing.T) {
 		t.Fatalf("405 body = %+v", eb)
 	}
 
-	// Agent token is rejected with 403 user_only on protected auth endpoints.
+	// Any authenticated credential may issue links or list/revoke passkeys without 403 user_only,
+	// while user-only web session/passkey registration keeps forbidden_actor for non-user actors.
+	if rec := e.do(t, "POST", "/v1/auth/links", `{}`, map[string]string{"X-Actor": "claude"}); rec.Code != http.StatusCreated {
+		t.Fatalf("agent POST /v1/auth/links = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do(t, "GET", "/v1/auth/passkeys", "", map[string]string{"X-Actor": "claude"}); rec.Code != http.StatusOK {
+		t.Fatalf("agent GET /v1/auth/passkeys = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do(t, "DELETE", "/v1/auth/passkeys/1", "", map[string]string{"X-Actor": "claude"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("agent DELETE /v1/auth/passkeys/1 = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
 	for _, tc := range []struct {
 		method string
 		path   string
 		body   string
 	}{
 		{"POST", "/v1/auth/session/upgrade", ""},
-		{"POST", "/v1/auth/links", `{}`},
-		{"GET", "/v1/auth/passkeys", ""},
 		{"POST", "/v1/auth/passkey/register/begin", `{}`},
-		{"DELETE", "/v1/auth/passkeys/1", ""},
 	} {
 		rec := e.do(t, tc.method, tc.path, tc.body, map[string]string{"X-Actor": "claude"})
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("agent %s %s = %d, want 403: %s", tc.method, tc.path, rec.Code, rec.Body.String())
 		}
-		if eb := decodeErr(t, rec); len(eb.Error.Details) == 0 || eb.Error.Details[0].Reason != "user_only" {
+		if eb := decodeErr(t, rec); len(eb.Error.Details) == 0 || eb.Error.Details[0].Reason != "forbidden_actor" {
 			t.Fatalf("agent %s %s err = %+v", tc.method, tc.path, eb)
 		}
 	}
@@ -1345,7 +1349,7 @@ func TestWebAuthInactiveAndSystemUserRejectedOnUnnamedActors(t *testing.T) {
 	}
 }
 
-func TestWebAuthCreateLinkIsolatesOnboardedUsers(t *testing.T) {
+func TestWebAuthCreateLinkAllowsOnboardedUsers(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	actors := []model.Actor{
 		{ID: "owner", Kind: model.ActorUser},
@@ -1379,17 +1383,14 @@ func TestWebAuthCreateLinkIsolatesOnboardedUsers(t *testing.T) {
 		t.Fatal("missing bob cookie")
 	}
 
-	// bob's cookie MUST NOT issue a login link for onboarded owner -> 403 target_already_onboarded.
-	blockedRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/links", `{"actor":"owner"}`, map[string]string{
+	// bob's cookie can issue a login link for onboarded owner too (target_already_onboarded removed).
+	ownerRec := doRaw(e.h, "POST", "http://localhost:8420/v1/auth/links", `{"actor":"owner"}`, map[string]string{
 		"X-Session-Id":  "web-bob",
 		"X-Client-Host": "browser",
 		"Origin":        "http://localhost:8420",
 	}, []*http.Cookie{bobCookie}, "")
-	if blockedRec.Code != http.StatusForbidden {
-		t.Fatalf("bob link for onboarded owner = %d, want 403: %s", blockedRec.Code, blockedRec.Body.String())
-	}
-	if eb := decodeErr(t, blockedRec); eb.Error.Code != "forbidden" || len(eb.Error.Details) == 0 || eb.Error.Details[0].Field != "actor" || eb.Error.Details[0].Reason != "target_already_onboarded" {
-		t.Fatalf("bob link for onboarded owner err = %+v", eb)
+	if ownerRec.Code != http.StatusCreated {
+		t.Fatalf("bob link for onboarded owner = %d, want 201: %s", ownerRec.Code, ownerRec.Body.String())
 	}
 
 	// bob's cookie CAN invite charlie who has no passkey yet -> 201.

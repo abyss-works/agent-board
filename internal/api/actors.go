@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -65,6 +66,42 @@ func (h *handler) upsertCachedActor(a model.Actor) {
 	}
 	h.actors[a.ID] = a
 	h.actorOrder = append(h.actorOrder, a)
+}
+
+// resolveOrRegisterActor returns the cached actor or, on cache miss, validates
+// the ID and inserts it with defaultKind if absent in the backing store before
+// updating the in-memory cache.
+func (h *handler) resolveOrRegisterActor(ctx context.Context, id string, defaultKind model.ActorKind) (model.Actor, error) {
+	if a, ok := h.actor(id); ok {
+		return a, nil
+	}
+	if !model.ValidActorID(id) {
+		return model.Actor{}, &model.ValidationError{Fields: []model.FieldError{
+			{Field: "actor", Message: "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다."},
+		}}
+	}
+	h.actorWriteMu.Lock()
+	defer h.actorWriteMu.Unlock()
+	if a, ok := h.actor(id); ok {
+		return a, nil
+	}
+	var (
+		a   model.Actor
+		err error
+	)
+	switch {
+	case h.pgStore != nil:
+		a, err = h.pgStore.EnsureActorIfAbsent(ctx, id, defaultKind)
+	case h.store != nil:
+		a, err = h.store.EnsureActorIfAbsent(ctx, id, defaultKind)
+	default:
+		a = model.Actor{ID: id, Kind: defaultKind, Active: true}
+	}
+	if err != nil {
+		return model.Actor{}, err
+	}
+	h.upsertCachedActor(a)
+	return a, nil
 }
 
 func (h *handler) listActors(w http.ResponseWriter, r *http.Request) {

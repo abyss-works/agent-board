@@ -120,7 +120,7 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	for i := range persisted {
 		persisted[i].Active = true
 	}
-	if !cfg.LocalMode {
+	if !cfg.LocalMode && cfg.AuthMode != config.AuthModeNone {
 		if err := ensureInitialSetupLink(context.Background(), st, persisted, opts.Logger); err != nil {
 			st.Close()
 			return nil, fmt.Errorf("ensure initial setup link: %w", err)
@@ -144,7 +144,7 @@ func New(cfg *config.Config, opts Options) (*Server, error) {
 	if cfg.WebDir != "" {
 		web = os.DirFS(cfg.WebDir)
 	}
-	apiOpts := api.Options{Token: cfg.Token, Actors: persisted, Version: opts.Version, Release: opts.Release, Logger: opts.Logger, Store: st, Web: web, LocalMode: cfg.LocalMode}
+	apiOpts := api.Options{Token: cfg.Token, AuthMode: cfg.AuthMode, Actors: persisted, Version: opts.Version, Release: opts.Release, Logger: opts.Logger, Store: st, Web: web, LocalMode: cfg.LocalMode}
 	if searcher != nil {
 		apiOpts.Semantic = searcher
 		apiOpts.SimilarModel = cfg.Embedding.Model
@@ -190,7 +190,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 		_ = pgs.Close()
 		return nil, fmt.Errorf("list actors: %w", err)
 	}
-	if !cfg.LocalMode {
+	if !cfg.LocalMode && cfg.AuthMode != config.AuthModeNone {
 		if err := ensureInitialSetupLink(ctx, pgs, persisted, opts.Logger); err != nil {
 			_ = pgs.Close()
 			return nil, fmt.Errorf("ensure initial setup link: %w", err)
@@ -260,6 +260,7 @@ func newPostgresServer(cfg *config.Config, opts Options) (*Server, error) {
 
 	h := api.New(api.Options{
 		Token:         cfg.Token,
+		AuthMode:      cfg.AuthMode,
 		Actors:        persisted,
 		Version:       opts.Version,
 		Release:       opts.Release,

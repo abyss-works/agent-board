@@ -247,3 +247,32 @@ func TestActorRegistryErrorsIncludeActionHint(t *testing.T) {
 		t.Errorf("403 actor_inactive hint missing: isErr=%v txt=%q", isErr, txt)
 	}
 }
+
+func TestMCPWorksWithAuthModeNoneAndXUser(t *testing.T) {
+	var gotAuth, gotActor, gotUser, gotSession string
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotActor = r.Header.Get("X-Actor")
+		gotUser = r.Header.Get("X-User")
+		gotSession = r.Header.Get("X-Session-Id")
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":[]}`)
+	}
+	base := client.Client{
+		Token:      "",
+		Actor:      "mcpbot",
+		User:       "alice",
+		SessionID:  "mcp-none-1",
+		ClientHost: "devbox",
+	}
+	res := serveWithClient(t, base, h, call(1, "agb_ready", `{"project":"DEMO"}`))
+	if txt, isErr := resultText(t, res[0]); isErr {
+		t.Fatalf("unexpected error: %s", txt)
+	}
+	if gotAuth != "" {
+		t.Errorf("Authorization = %q, want empty in no-auth mode", gotAuth)
+	}
+	if gotActor != "mcpbot" || gotUser != "alice" || gotSession != "mcp-none-1" {
+		t.Errorf("headers = actor:%q user:%q session:%q, want mcpbot/alice/mcp-none-1", gotActor, gotUser, gotSession)
+	}
+}

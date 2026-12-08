@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"log/slog"
@@ -216,8 +215,11 @@ func TestActorRegistryCRUDAndFiltering(t *testing.T) {
 			wantErr(t, a.do(t, "POST", "/v1/actors", `{"id":"bot1","kind":"agent"}`, ownerHdr), http.StatusConflict, "conflict", "duplicate_key")
 			wantErr(t, a.do(t, "POST", "/v1/actors", `{"id":"claude","kind":"agent"}`, ownerHdr), http.StatusConflict, "conflict", "duplicate_key")
 
-			// 3. Non-user caller -> 403 forbidden (user_only).
-			wantErr(t, a.do(t, "POST", "/v1/actors", `{"id":"bot2","kind":"agent"}`, agentHdr), http.StatusForbidden, "forbidden", "user_only")
+			// 3. Any authenticated credential can register actors.
+			rec = a.do(t, "POST", "/v1/actors", `{"id":"agentbot","kind":"agent"}`, agentHdr)
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("agent POST /v1/actors = %d %s", rec.Code, rec.Body.String())
+			}
 
 			// 4. Validation & unknown fields on POST /v1/actors.
 			for name, payload := range map[string]string{
@@ -327,9 +329,11 @@ func TestActorRegistryCRUDAndFiltering(t *testing.T) {
 				t.Errorf("PATCH self active=true = %d %s", rec.Code, rec.Body.String())
 			}
 
-			// 7. Missing actor -> 404, non-user -> 403, bad payloads -> 422/400.
+			// 7. Missing actor -> 404, any authenticated credential can PATCH, bad payloads -> 422/400.
 			wantErr(t, a.do(t, "PATCH", "/v1/actors/ghost", `{"active":false}`, ownerHdr), http.StatusNotFound, "not_found", "")
-			wantErr(t, a.do(t, "PATCH", "/v1/actors/bot1", `{"active":false}`, agentHdr), http.StatusForbidden, "forbidden", "user_only")
+			if rec := a.do(t, "PATCH", "/v1/actors/agentbot", `{"active":false}`, agentHdr); rec.Code != http.StatusOK {
+				t.Fatalf("agent PATCH /v1/actors/agentbot = %d %s", rec.Code, rec.Body.String())
+			}
 			wantErr(t, a.do(t, "PATCH", "/v1/actors/bot1", `{}`, ownerHdr), http.StatusUnprocessableEntity, "validation_failed", "")
 			wantErr(t, a.do(t, "PATCH", "/v1/actors/bot1", `{"active":null}`, ownerHdr), http.StatusUnprocessableEntity, "validation_failed", "")
 			wantErr(t, a.do(t, "PATCH", "/v1/actors/bot1", `{"active":false,"extra":1}`, ownerHdr), http.StatusBadRequest, "bad_request", "unknown_field")
@@ -364,20 +368,23 @@ func TestUnregisteredAndInactiveActorBlocking(t *testing.T) {
 			a := b.make(t)
 			ownerHdr := map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "owner"}
 
-			// 1. Unregistered X-Actor -> 422 validation_failed (actor_not_registered).
-			eb := wantErr(t, a.do(t, "GET", "/v1/actors/me", "", map[string]string{
+			// 1. Unregistered X-Actor is auto-registered as an active agent on first request.
+			rec := a.do(t, "GET", "/v1/actors/me", "", map[string]string{
 				"Authorization": "Bearer " + testToken,
 				"X-Actor":       "unregbot",
-			}), http.StatusUnprocessableEntity, "validation_failed", model.ReasonActorNotRegistered)
-			if eb.Error.Details[0].Field != "actor" {
-				t.Errorf("unregistered X-Actor details = %+v", eb.Error.Details)
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("unregistered X-Actor = %d %s", rec.Code, rec.Body.String())
+			}
+			var autoAct model.Actor
+			decodeJSON(t, rec, &autoAct)
+			if autoAct.ID != "unregbot" || autoAct.Kind != model.ActorAgent || !autoAct.Active {
+				t.Fatalf("auto-registered actor = %+v", autoAct)
 			}
 
-			// 2. Unregistered actor on POST /v1/device-authorizations -> 422 (actor_not_registered).
-			eb = wantErr(t, a.do(t, "POST", "/v1/device-authorizations", `{"actor":"unregbot","client_host":"desk"}`, noCredentials),
-				http.StatusUnprocessableEntity, "validation_failed", model.ReasonActorNotRegistered)
-			if eb.Error.Details[0].Field != "actor" {
-				t.Errorf("unregistered device auth details = %+v", eb.Error.Details)
+			// 2. Unregistered actor on POST /v1/device-authorizations succeeds as an auto-registered agent.
+			if rec := a.do(t, "POST", "/v1/device-authorizations", `{"actor":"unregdev","client_host":"desk"}`, noCredentials); rec.Code != http.StatusCreated {
+				t.Fatalf("unregistered device auth = %d %s", rec.Code, rec.Body.String())
 			}
 
 			// 3. Inactive agent with existing token is blocked on API requests (403 actor_inactive).
@@ -399,7 +406,7 @@ func TestUnregisteredAndInactiveActorBlocking(t *testing.T) {
 			}
 
 			// Normal endpoint -> 403 forbidden (actor_inactive).
-			eb = wantErr(t, a.do(t, "GET", "/v1/actors/me", "", withToken(claudeTok.Secret, "claude")),
+			eb := wantErr(t, a.do(t, "GET", "/v1/actors/me", "", withToken(claudeTok.Secret, "claude")),
 				http.StatusForbidden, "forbidden", model.ReasonActorInactive)
 			if eb.Error.Details[0].Field != "actor" {
 				t.Errorf("inactive agent X-Actor details = %+v", eb.Error.Details)
@@ -514,14 +521,14 @@ func TestTraceUserIDPropagation(t *testing.T) {
 		}
 		for _, a := range actors {
 			a.Active = true
-			h.actors[a.ID] = a
+			h.upsertCachedActor(a)
 		}
 
 		var gotTrace model.Trace
-		probe := h.auth(h.trace(h.bind(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe := h.auth(h.trace(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotTrace = TraceFrom(r.Context())
 			w.WriteHeader(http.StatusOK)
-		}))))
+		})))
 
 		cases := []struct {
 			name       string
@@ -574,14 +581,14 @@ func TestTraceUserIDPropagation(t *testing.T) {
 			pgStore: a.pg,
 		}
 		for _, act := range persisted {
-			h.actors[act.ID] = act
+			h.upsertCachedActor(act)
 		}
 
 		var gotTrace model.Trace
-		probe := h.auth(h.trace(h.bind(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probe := h.auth(h.trace(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotTrace = TraceFrom(r.Context())
 			w.WriteHeader(http.StatusOK)
-		}))))
+		})))
 
 		for _, tc := range []struct {
 			name, token, actor, wantUserID string
@@ -818,39 +825,25 @@ func TestTokenExchangeBlockedAfterActorDeactivation(t *testing.T) {
 		})
 	}
 
-	t.Run("UnregisteredActor", func(t *testing.T) {
-		for _, isPG := range []bool{false, true} {
-			name := "SQLite"
-			if isPG {
-				name = "PostgreSQL"
-			}
-			t.Run(name, func(t *testing.T) {
-				h := &handler{
-					opts:    Options{Token: testToken, Logger: slog.New(slog.NewJSONHandler(io.Discard, nil)), Now: time.Now, Rand: rand.Reader},
-					actors:  map[string]model.Actor{},
-					devices: newDeviceStore(time.Now, rand.Reader),
-				}
-				d, err := h.devices.create("ghost", "desk")
-				if err != nil {
-					t.Fatalf("devices.create: %v", err)
-				}
-				if _, err := h.devices.decide(d.userCode, model.DeviceApproved, model.Trace{Actor: "owner", SessionID: "s1", ClientHost: "desk"}); err != nil {
-					t.Fatalf("devices.decide: %v", err)
-				}
-
-				req := httptest.NewRequest("POST", "/v1/tokens", strings.NewReader(fmt.Sprintf(`{"device_code":%q}`, d.deviceCode)))
-				req.Header.Set("Content-Type", "application/json")
-				rec := httptest.NewRecorder()
-				if isPG {
-					h.pgExchangeToken(rec, req)
-				} else {
-					h.exchangeToken(rec, req)
-				}
-				eb := wantErr(t, rec, http.StatusUnprocessableEntity, "validation_failed", model.ReasonActorNotRegistered)
-				if eb.Error.Details[0].Field != "actor" {
-					t.Errorf("unregistered exchange details = %+v, want field actor", eb.Error.Details)
-				}
-			})
+	t.Run("UnregisteredActorAutoRegisters", func(t *testing.T) {
+		e := newEnvWith(t, loginActors, nil)
+		rec := e.anon(t, "POST", "/v1/device-authorizations", `{"actor":"ghost","client_host":"desk"}`)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create device auth for ghost = %d %s", rec.Code, rec.Body.String())
+		}
+		var grant model.DeviceGrant
+		decodeJSON(t, rec, &grant)
+		if rec := e.decide(t, grant.UserCode, "approved", "owner"); rec.Code != http.StatusOK {
+			t.Fatalf("approve ghost = %d %s", rec.Code, rec.Body.String())
+		}
+		exRec := e.exchange(t, grant.DeviceCode)
+		if exRec.Code != http.StatusCreated {
+			t.Fatalf("exchange ghost = %d %s", exRec.Code, exRec.Body.String())
+		}
+		var issued model.IssuedToken
+		decodeJSON(t, exRec, &issued)
+		if issued.Actor != "ghost" {
+			t.Fatalf("issued = %+v, want Actor=ghost", issued)
 		}
 	})
 }

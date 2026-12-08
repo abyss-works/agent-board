@@ -16,8 +16,8 @@ import (
 
 var authCmd = &command{
 	name:    "auth",
-	summary: "웹 1회용 로그인·초대 링크 발급",
-	subs:    []*command{authLinkCmd},
+	summary: "웹 로그인·초대 링크 발급 및 API 토큰 직발급",
+	subs:    []*command{authLinkCmd, authTokenCmd},
 }
 
 type authLinkAPIResp struct {
@@ -93,12 +93,6 @@ var authLinkCmd = &command{
 		if err != nil {
 			return err
 		}
-		if s.Token != "" && s.Actor == "" {
-			s.Actor = "owner"
-		}
-		if err := s.requireAuth(); err != nil {
-			return err
-		}
 
 		raw, err := a.newClient(s).CreateAuthLink(ctx, forActor, ttlSeconds)
 		if err != nil {
@@ -128,8 +122,119 @@ var authLinkCmd = &command{
 	},
 }
 
+type authTokenSavedOutput struct {
+	ID         int64      `json:"id"`
+	Actor      string     `json:"actor"`
+	ClientHost string     `json:"client_host"`
+	CreatedAt  model.Time `json:"created_at"`
+	SavedPath  string     `json:"saved_path"`
+}
+
+var authTokenCmd = &command{
+	name:    "token",
+	summary: "브라우저 승인 없이 API 토큰 직접 발급",
+	usage: `사용법: agb auth token [--for <행위자ID>] [--client-host <기기>] [--save]
+
+브라우저 승인 없이 서버(POST /v1/auth/tokens)에서 API 토큰을 직접 발급합니다.
+발급된 토큰은 PC 에 한 개만 저장해 두면 모든 행위자(--actor)가 함께 인증할 수 있습니다.
+
+옵션:
+  --for <행위자ID>       토큰 대상 행위자 ID (생략 시 현재 행위자, 기본 owner)
+  --client-host <기기>   토큰에 기록할 기기 이름 (생략 시 현재 기기 이름)
+  --save                 발급된 토큰을 화면에 출력하지 않고 현재 접속 대상의 공용 토큰(token)으로 저장
+`,
+	run: func(a *App, ctx context.Context, g *globals, args []string) error {
+		fs := leafFlags("auth token", g, "client-host")
+		var forActor, tokenHost string
+		var save bool
+		fs.StringVar(&forActor, "for", "", "")
+		fs.StringVar(&tokenHost, "client-host", "", "")
+		fs.BoolVar(&save, "save", false, "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		if err := none(pos); err != nil {
+			return err
+		}
+		if isSet(fs, "for") {
+			forActor = strings.TrimSpace(forActor)
+			if forActor == "" {
+				return usageErrorf("--for 값이 비어 있습니다.")
+			}
+			if !model.ValidActorID(forActor) {
+				return usageErrorf("대상 행위자 ID 형식이 아닙니다 (소문자와 숫자 1~32자).")
+			}
+		}
+		if isSet(fs, "client-host") {
+			tokenHost = strings.TrimSpace(tokenHost)
+			if tokenHost == "" {
+				return usageErrorf("--client-host 값이 비어 있습니다.")
+			}
+			if !model.ValidClientHost(tokenHost) {
+				return usageErrorf("클라이언트 호스트 형식이 아닙니다 (점으로 나뉜 영숫자·하이픈 라벨, 64자 이내).")
+			}
+		}
+
+		_, s, err := a.settings(g)
+		if err != nil {
+			return err
+		}
+		targetActor := forActor
+		if targetActor == "" {
+			targetActor = s.Actor
+		}
+		clientHost := tokenHost
+		if clientHost == "" {
+			clientHost = s.ClientHost
+		}
+
+		issued, err := a.newClient(s).CreateAuthToken(ctx, targetActor, clientHost)
+		if err != nil {
+			return err
+		}
+		if save {
+			if strings.TrimSpace(issued.Secret) == "" {
+				return errors.New("서버 응답에 발급된 토큰이 없습니다.")
+			}
+			savedPath, err := a.modifyConfig(g, func(cfg *Config) error {
+				ctxName, err := writableContextName(g, a.Getenv, cfg)
+				if err != nil {
+					return err
+				}
+				if cfg.Contexts == nil {
+					cfg.Contexts = map[string]ContextConfig{}
+				}
+				cc := cfg.Contexts[ctxName]
+				cc.Token = issued.Secret
+				cc.Tokens = nil
+				cfg.Contexts[ctxName] = cc
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			out := authTokenSavedOutput{
+				ID:         issued.ID,
+				Actor:      issued.Actor,
+				ClientHost: issued.ClientHost,
+				CreatedAt:  issued.CreatedAt,
+				SavedPath:  savedPath,
+			}
+			return a.emitValue(g, out, func(w io.Writer) {
+				fmt.Fprintf(w, "토큰을 발급해 저장했습니다: %s (토큰 %d, 기기 %s, 경로 %s)\n", issued.Actor, issued.ID, issued.ClientHost, savedPath)
+			})
+		}
+		return a.emitValue(g, issued, func(w io.Writer) {
+			fmt.Fprintln(w, issued.Secret)
+			fmt.Fprintf(a.Stderr, "토큰 발급: %s (토큰 %d, 기기 %s) — 한 번만 표시됩니다.\n", issued.Actor, issued.ID, issued.ClientHost)
+		})
+	},
+}
+
 type authSessionAPIResp struct {
-	LocalMode bool `json:"local_mode"`
+	LocalMode bool   `json:"local_mode"`
+	AuthMode  string `json:"auth_mode"`
 }
 
 type webOutput struct {
@@ -144,7 +249,7 @@ var webCmd = &command{
 	usage: `사용법: agb web [--for <사용자ID>] [--no-browser]
 
 현재 접속 대상의 웹 화면을 브라우저로 엽니다.
-- 서버가 --local 모드이면 로그인 링크 없이 웹 주소를 바로 엽니다.
+- 서버가 --local 또는 무인증(AGB_AUTH_MODE=none) 모드이면 로그인 링크 없이 웹 주소를 바로 엽니다.
 - 원격 서버이고 사용자 토큰이 있으면 1회용 로그인 링크를 발급해 바로 로그인되는 주소로 엽니다.
 - 토큰이 없거나 에이전트 토큰이면 패스키 로그인 화면(/)으로 엽니다.
 
@@ -187,15 +292,15 @@ var webCmd = &command{
 		targetURL := baseURL + "/"
 		authenticatedLink := false
 
-		localMode := false
+		skipAuthLink := false
 		if raw, err := a.newClient(s).GetAuthSession(ctx); err == nil {
 			var sess authSessionAPIResp
-			if json.Unmarshal(raw, &sess) == nil && sess.LocalMode {
-				localMode = true
+			if json.Unmarshal(raw, &sess) == nil && (sess.LocalMode || sess.AuthMode == "none") {
+				skipAuthLink = true
 			}
 		}
 
-		if !localMode && s.Token != "" {
+		if !skipAuthLink && s.Token != "" {
 			if s.Actor == "" {
 				s.Actor = "owner"
 			}

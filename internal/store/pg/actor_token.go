@@ -2,6 +2,8 @@ package pg
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -10,6 +12,14 @@ import (
 
 	"github.com/wsk0715/agent-board/internal/model"
 )
+
+func newDirectTokenSecret() (string, error) {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return model.TokenPrefix + hex.EncodeToString(b[:]), nil
+}
 
 const tokenUseInterval = time.Minute
 
@@ -87,6 +97,30 @@ func (s *Store) GetActor(ctx context.Context, id string) (model.Actor, error) {
 		return model.Actor{}, ErrNotFound
 	}
 	return a, err
+}
+
+// EnsureActorIfAbsent inserts an actor with the given kind if absent without
+// modifying any existing row, then returns the stored actor.
+func (s *Store) EnsureActorIfAbsent(ctx context.Context, id string, kind model.ActorKind) (model.Actor, error) {
+	if !model.ValidActorID(id) {
+		return model.Actor{}, violation("actor", "invalid_value", "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다.")
+	}
+	if _, ok := model.ParseActorKind(string(kind)); !ok {
+		return model.Actor{}, violation("kind", "invalid_value", "행위자 종류는 user 또는 agent여야 합니다.")
+	}
+	if err := s.withTx(ctx, func(tx pgx.Tx, _ *[]model.Event) error {
+		now := s.now()
+		_, err := tx.Exec(ctx,
+			`INSERT INTO actor (id, kind, active, created_at, updated_at)
+			 VALUES ($1, $2, TRUE, $3, $3)
+			 ON CONFLICT (id) DO NOTHING`,
+			id, string(kind), now,
+		)
+		return err
+	}); err != nil {
+		return model.Actor{}, err
+	}
+	return s.GetActor(ctx, id)
 }
 
 // ListActors returns all persisted actors (including inactive ones), users first, then agents.
@@ -259,6 +293,58 @@ func (s *Store) CreateTokenReplacing(ctx context.Context, tr Trace, in CreateTok
 		return err2
 	})
 	return tok, revokedIDs, err
+}
+
+// IssueDirectToken generates an agb_<48hex> bearer token, stores its SHA-256
+// hash in the token table without requiring a device authorization code, and
+// returns the stored token metadata together with the one-time secret.
+func (s *Store) IssueDirectToken(ctx context.Context, actor, clientHost, createdBy string) (model.IssuedToken, error) {
+	if !model.ValidActorID(actor) {
+		return model.IssuedToken{}, violation("actor", "invalid_value", "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다.")
+	}
+	if createdBy == "" {
+		createdBy = actor
+	} else if !model.ValidActorID(createdBy) {
+		return model.IssuedToken{}, violation("created_by", "invalid_value", "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다.")
+	}
+	secret, err := newDirectTokenSecret()
+	if err != nil {
+		return model.IssuedToken{}, err
+	}
+	var tok model.Token
+	err = s.withTx(ctx, func(tx pgx.Tx, _ *[]model.Event) error {
+		now := s.now()
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO actor (id, kind, active, created_at, updated_at)
+			 VALUES ($1, 'agent', TRUE, $2, $2)
+			 ON CONFLICT (id) DO NOTHING`,
+			actor, now,
+		); err != nil {
+			return err
+		}
+		if createdBy != actor {
+			if _, err := tx.Exec(ctx,
+				`INSERT INTO actor (id, kind, active, created_at, updated_at)
+				 VALUES ($1, 'agent', TRUE, $2, $2)
+				 ON CONFLICT (id) DO NOTHING`,
+				createdBy, now,
+			); err != nil {
+				return err
+			}
+		}
+		var err2 error
+		tok, err2 = scanToken(tx.QueryRow(ctx,
+			`INSERT INTO token (actor_id, client_host, token_hash, created_at, created_by)
+			 VALUES ($1, $2, $3, $4, $5)
+			 RETURNING `+tokenCols,
+			actor, clientHost, sha256Hex(secret), now, createdBy,
+		))
+		return err2
+	})
+	if err != nil {
+		return model.IssuedToken{}, err
+	}
+	return model.IssuedToken{Token: tok, Secret: secret}, nil
 }
 
 // GetTokenByHash looks up a token by its SHA-256 hex digest.
