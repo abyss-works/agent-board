@@ -9,7 +9,7 @@
 - 서버가 시작할 때 PostgreSQL은 `schema_migrations` 2에서 3(`0003_session_attribution_and_actor_registry.sql`), 4(`0004_work_span_and_git_attribution.sql`), 5(`0005_web_auth.sql`)로, SQLite는 `user_version` 26에서 27(`0027_web_auth.sql`)로 자동 이관한다. SQLite와 달리 `v0.17.0`의 PostgreSQL 마이그레이터는 내장 마이그레이션(`0001`, `0002`) 적용 여부만 확인하고 상위 스키마(3~5)에서 구 바이너리 기동을 차단하지 않는다. 태그만 `v0.17.0`으로 되돌리면 구 바이너리가 그대로 기동해 비활성 행위자 차단 우회, 세션 외래 키 누락, 작업 구간 미동기화, 웹 세션 인증 불가 같은 정합성 훼손이 발생한다. 업그레이드 직전에 `pg_dump` 백업을 확보하고, 롤백 시에는 백업 복원과 함께 이전 태그를 적용한다.
 - 호환 단절: 기기 승인(`PATCH /v1/device-authorizations/{user_code}`) 시 미등록 `agent` 행위자 자동 등록을 제거한다. 미등록 행위자 요청과 기기 로그인 시작은 `422 validation_failed`(`actor_not_registered`)로, 비활성 행위자는 `403 forbidden`(`actor_inactive`)으로 거절한다. 새 행위자는 사용자 권한으로 `POST /v1/actors`(`agb actor create <id> --kind agent|user` 또는 웹 `/actors`)에 먼저 등록한다.
 - `AGB_TOKEN`(지정 시 32자 이상 유지)과 `AGB_ACTORS`(생략 시 `owner:user,claude:agent,codex:agent,gemini:agent`와 기본 `system` 행위자)를 선택 설정으로 바꾼다. 운영 Compose(`deploy/compose.pg.prod.yaml`)는 명시적 환경변수 검증을 유지하며 루트 `compose.yaml`은 사전 토큰 생성 없이 바로 기동한다. 등록된 패스키와 활성 웹 세션이 없는 원격 서버가 처음 기동할 때는 24시간 유효한 1회용 개통 링크(`/?login=agbl_...`)를 표준 오류 로그에 출력한다.
-- `.github/workflows/deploy.yml`의 `deploy` 잡 러너 라벨을 `[self-hosted, hs-agb]`에서 `[self-hosted, agb-deploy]`로 변경한다.
+- `.github/workflows/deploy.yml`의 `deploy` 잡 러너 라벨을 `[self-hosted, agb-deploy]`로 통일한다.
 
 ### 배포
 
@@ -21,7 +21,7 @@
 
 - 행위자 레지스트리와 전 자원 세션 귀속을 더한다.
   - `POST /v1/actors`, `PATCH /v1/actors/{id}`, `GET /v1/actors?include_inactive=true`를 더한다. `system`과 자기 자신의 비활성화는 `409 protected`로 막고, 행위자를 비활성화하면 열린 SSE 스트림과 웹 세션을 즉시 종료하며 대기 중인 기기 승인 토큰 교환을 차단한다.
-  - 세션 대리키(`session.id`)와 사용자 귀속(`user_id`)을 도입하고 이력·상태 자원의 조회 응답에 `SessionSummary`를 포함한다. `GET /v1/projects/{key}/records?session=` 필터와 `agb migrate`의 시드 행위자 호환, 세션 귀속 백필을 더한다.
+  - 세션 대리키(`session.id`)와 사용자 귀속(`user_id`)을 도입한다. 상태 자원(`project`, `epic`, `milestone`, `spec_document`, `record_document`, `issue`, `graph_edge`)과 `message.deleted_session` 조회 응답에는 `SessionSummary`를 포함하고, 이력·협업 자원에는 `session_pk`와 `user_id` 등 시점 불변 귀속 필드를 기록한다. `GET /v1/projects/{key}/records?session=` 필터와 `agb migrate`의 시드 행위자 호환, 세션 귀속 백필을 더한다.
   - 이슈 상태 전이 시 점유 자동 동기화, 댓글 작성 시 이슈 갱신 정보 동기화, 30분(대기 상태 24시간) 유예 생존 판정을 복구한다.
 - 작업 구간(`work_span`, `work_span_git_range`, `work_span_git_commit`)과 단방향 Git 커밋 매핑을 더한다.
   - `X-Model` 선택 헤더 검증, `issue_claim`과 연동되는 작업 구간 자동 시작·종료, `span.started`, `span.ended`, `span.git_recorded` SSE 이벤트를 더한다.
@@ -36,7 +36,7 @@
 - `agb actor list`, `create`, `enable`, `disable` 명령을 더하고 미등록·비활성 행위자 오류 시 등록·활성화 안내를 출력한다.
 - 전 명령의 출력에 세션 귀속 정보를 표시하고 `record list`와 `doc list`에 `--session` 필터를 더한다.
 - `agb span` 하위 명령과 `agb commit show`를 더한다. 다중 Git 저장소의 커밋 범위를 자동으로 수집해 작업 구간에 기록한다.
-- MCP 도구에 3단 `session_id` 해석(`session_id` 인자, `_meta.session_id`, 기본 세션 순)을 적용하고 `agb_record_list`와 작업 구간, 커밋 조회 도구를 더한다.
+- MCP 도구에 3단 `session_id` 해석(`session_id` 인자, `_meta.session_id`, 기본 세션 순)을 적용하고 `agb_record_list`, `agb_span_start`, `agb_span_end`, `agb_span_list` 도구를 더한다.
 - 웹 진입 명령 `agb web`과 1회용 링크 발급 명령 `agb auth link`를 더하고, 최상위 도움말을 표준 명령 중심으로 재편한다.
 
 ### 웹
