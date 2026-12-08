@@ -216,6 +216,9 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
         [QUERY_ROOT, 'agenda'],
         [QUERY_ROOT, 'labels'],
         [QUERY_ROOT, 'milestones'],
+        [QUERY_ROOT, 'stage-milestones'],
+        [QUERY_ROOT, 'epics'],
+        [QUERY_ROOT, 'epic'],
         [QUERY_ROOT, 'sessions'],
         [QUERY_ROOT, 'session'],
       ]
@@ -243,6 +246,7 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
     case 'milestone':
       return [
         [QUERY_ROOT, 'milestones'],
+        [QUERY_ROOT, 'stage-milestones'],
         [QUERY_ROOT, 'issues'],
         [QUERY_ROOT, 'issue'],
         [QUERY_ROOT, 'overview'],
@@ -314,6 +318,26 @@ export function queryKeysForEvent(ev: EventItem): readonly (readonly unknown[])[
       }
       return keys
     }
+    case 'message':
+      return [
+        [QUERY_ROOT, 'messages'],
+        [QUERY_ROOT, 'message'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
+    case 'epic':
+      return [
+        [QUERY_ROOT, 'epics'],
+        ev.subject ? [QUERY_ROOT, 'epic', ev.subject] : [QUERY_ROOT, 'epic'],
+        ev.subject ? [QUERY_ROOT, 'epic-spans', ev.subject] : [QUERY_ROOT, 'epic-spans'],
+        [QUERY_ROOT, 'issues'],
+        [QUERY_ROOT, 'issue'],
+        [QUERY_ROOT, 'board'],
+        [QUERY_ROOT, 'overview'],
+        [QUERY_ROOT, 'agenda'],
+        [QUERY_ROOT, 'sessions'],
+        [QUERY_ROOT, 'session'],
+      ]
     default:
       return []
   }
