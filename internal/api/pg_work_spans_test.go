@@ -270,14 +270,23 @@ func TestPGAPIWorkSpansEndToEnd(t *testing.T) {
 		t.Fatalf("issue counts = (%d, %d), want (2, 1)", gotIss.WorkSpanCount, gotIss.GitCommitCount)
 	}
 
-	// 8. Strict actor enforcement on span endpoints: unregistered actor -> 422, inactive actor -> 403.
+	// 8. Actor lifecycle on span endpoints: unregistered actor auto-registers (200), inactive actor -> 403.
 	rec = a.do(t, "GET", "/v1/issues/"+iss.Key+"/spans", "", map[string]string{
 		"Authorization": "Bearer " + testToken,
 		"X-Actor":       "ghost",
 		"X-Session-Id":  "s-ghost",
 		"X-Client-Host": "host-ghost",
 	})
-	wantErr(t, rec, http.StatusUnprocessableEntity, "validation_failed", model.ReasonActorNotRegistered)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unregistered actor GET spans = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	ghostActor, err := a.pg.GetActor(t.Context(), "ghost")
+	if err != nil {
+		t.Fatalf("auto-registered ghost actor lookup: %v", err)
+	}
+	if ghostActor.Kind != model.ActorAgent || !ghostActor.Active {
+		t.Fatalf("auto-registered ghost actor = %+v, want active agent", ghostActor)
+	}
 
 	if rec := a.do(t, "PATCH", "/v1/actors/codex", `{"active":false}`, ownerHdr); rec.Code != http.StatusOK {
 		t.Fatalf("deactivate codex = %d %s", rec.Code, rec.Body.String())

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wsk0715/agent-board/internal/config"
 	"github.com/wsk0715/agent-board/internal/model"
 	"github.com/wsk0715/agent-board/internal/store"
 	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
@@ -17,6 +18,7 @@ import (
 
 const (
 	headerActor      = "X-Actor"
+	headerUser       = "X-User"
 	headerSessionID  = "X-Session-Id"
 	headerClientHost = "X-Client-Host"
 	headerModel      = "X-Model"
@@ -73,11 +75,12 @@ func setTokenID(r *http.Request, id int64) {
 	}
 }
 
-// credential is how a request authenticated: with the shared token, a browser
-// web session cookie, or an actor token tokenID belonging to actor and
-// issued/approved by createdBy.
+// credential is how a request authenticated: with the shared token, no-auth
+// mode, a browser web session cookie, or an actor token tokenID belonging to
+// actor and issued/approved by createdBy.
 type credential struct {
 	shared        bool
+	noAuth        bool
 	isUserSession bool
 	webSessionID  int64
 	tokenID       int64
@@ -207,13 +210,22 @@ func logging(logger *slog.Logger, stats *statsCollector, next http.Handler) http
 }
 
 // auth authenticates requests via either an Authorization Bearer token (shared
-// token or active actor token) or an active agb_session cookie.
+// token or active actor token) or an active agb_session cookie. When auth mode
+// is "none", missing or invalid credentials pass through as credential{noAuth: true}.
 func (h *handler) auth(next http.Handler) http.Handler {
 	want := []byte(h.opts.Token)
+	noAuthMode := h.authMode() == config.AuthModeNone
+	passNoAuth := func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxCredential, credential{noAuth: true})))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if authHeader := r.Header.Get("Authorization"); authHeader != "" {
 			got, ok := strings.CutPrefix(authHeader, "Bearer ")
 			if !ok {
+				if noAuthMode {
+					passNoAuth(w, r)
+					return
+				}
 				setReject(r, "unauthorized")
 				writeError(w, errUnauthorized)
 				return
@@ -223,6 +235,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 				cred = credential{shared: true}
 			} else {
 				if got == "" {
+					if noAuthMode {
+						passNoAuth(w, r)
+						return
+					}
 					setReject(r, "unauthorized")
 					writeError(w, errUnauthorized)
 					return
@@ -234,6 +250,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 				if h.pgStore != nil {
 					tok, err = h.pgStore.AuthenticateToken(r.Context(), got)
 					if errors.Is(err, pgstore.ErrNotFound) {
+						if noAuthMode {
+							passNoAuth(w, r)
+							return
+						}
 						setReject(r, "unauthorized")
 						writeError(w, errUnauthorized)
 						return
@@ -245,6 +265,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 				} else if h.store != nil {
 					tok, err = h.store.AuthenticateToken(r.Context(), got)
 					if errors.Is(err, store.ErrNotFound) {
+						if noAuthMode {
+							passNoAuth(w, r)
+							return
+						}
 						setReject(r, "unauthorized")
 						writeError(w, errUnauthorized)
 						return
@@ -254,6 +278,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 						return
 					}
 				} else {
+					if noAuthMode {
+						passNoAuth(w, r)
+						return
+					}
 					setReject(r, "unauthorized")
 					writeError(w, errUnauthorized)
 					return
@@ -267,12 +295,20 @@ func (h *handler) auth(next http.Handler) http.Handler {
 
 		c, err := r.Cookie(webSessionCookieName)
 		if err != nil || strings.TrimSpace(c.Value) == "" {
+			if noAuthMode {
+				passNoAuth(w, r)
+				return
+			}
 			setReject(r, "unauthorized")
 			writeError(w, errUnauthorized)
 			return
 		}
 		if isStateChangingMethod(r.Method) {
 			if aerr := checkSameOriginCSRF(r); aerr != nil {
+				if noAuthMode {
+					passNoAuth(w, r)
+					return
+				}
 				setReject(r, "cross_origin")
 				writeError(w, aerr)
 				return
@@ -280,6 +316,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 		}
 		as := h.authStore()
 		if as == nil {
+			if noAuthMode {
+				passNoAuth(w, r)
+				return
+			}
 			setReject(r, "unauthorized")
 			writeError(w, errUnauthorized)
 			return
@@ -293,6 +333,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 			now.Add(model.WebSessionRenewBefore),
 		)
 		if isStoreNotFound(err) {
+			if noAuthMode {
+				passNoAuth(w, r)
+				return
+			}
 			setReject(r, "unauthorized")
 			writeError(w, errUnauthorized)
 			return
@@ -302,6 +346,10 @@ func (h *handler) auth(next http.Handler) http.Handler {
 			return
 		}
 		if !h.isActiveHumanUser(ws.Actor) {
+			if noAuthMode {
+				passNoAuth(w, r)
+				return
+			}
 			setReject(r, "unauthorized")
 			writeError(w, errUnauthorized)
 			return
@@ -314,39 +362,13 @@ func (h *handler) auth(next http.Handler) http.Handler {
 	})
 }
 
-// bind ties the credential to the actor named in X-Actor. The shared token is
-// for actors of kind user, a web session is locked to its own user actor, and
-// an actor token is locked to its own actor.
-func (h *handler) bind(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cred, actor := credentialFrom(r.Context()), TraceFrom(r.Context()).Actor
-		a, ok := h.actor(actor)
-		var allowed bool
-		switch {
-		case cred.shared:
-			allowed = ok && a.Kind == model.ActorUser
-		case cred.isUserSession:
-			allowed = ok && a.Kind == model.ActorUser && cred.actor == actor
-		default:
-			allowed = cred.actor == actor
-		}
-		if !allowed {
-			setReject(r, "actor_mismatch")
-			writeError(w, errActorMismatch)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-// listActorsUnnamed answers GET /v1/actors for the shared token or a user web
-// session when the request sends no X-Actor. X-Session-Id and X-Client-Host are
-// still required. An actor token, any other path, and a request that sends
-// X-Actor continue to trace and bind.
+// listActorsUnnamed answers GET /v1/actors for the shared token, a user web
+// session, or no-auth mode when the request sends no X-Actor. X-Session-Id and
+// X-Client-Host are still required.
 func (h *handler) listActorsUnnamed(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cred := credentialFrom(r.Context())
-		if r.Method == http.MethodGet && r.URL.Path == "/v1/actors" && len(r.Header.Values(headerActor)) == 0 && (cred.shared || cred.isUserSession) {
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/actors" && len(r.Header.Values(headerActor)) == 0 && (cred.shared || cred.isUserSession || cred.noAuth) {
 			if _, ok := readTrace(w, r, false); !ok {
 				return
 			}
@@ -358,38 +380,41 @@ func (h *handler) listActorsUnnamed(next http.Handler) http.Handler {
 	})
 }
 
-// userOnly lets a request through only when it authenticated with the shared
-// token or a user web session, which bind has tied to an actor of kind user.
+// userOnly passes requests straight through; authentication is enforced by the
+// preceding auth middleware.
 func (h *handler) userOnly(fn http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		cred := credentialFrom(r.Context())
-		if !cred.shared && !cred.isUserSession {
-			writeError(w, errUserOnly)
-			return
-		}
-		fn(w, r)
-	}
+	return fn
 }
 
-// trace requires the tracking headers, each exactly once and well formed, and
-// the actor to be registered and active. For a web session, an omitted X-Actor
-// defaults to the session's actor. It also resolves Trace.UserID from the
-// authenticated credential.
+// trace requires the tracking headers, each exactly once and well formed,
+// auto-registers unseen actors, and blocks explicitly deactivated actors. For a
+// web session or no-auth request, an omitted or empty X-Actor defaults to the
+// session user or primary user actor. It also resolves Trace.UserID from X-User
+// or the authenticated credential.
 func (h *handler) trace(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cred := credentialFrom(r.Context())
-		withActor := !(cred.isUserSession && len(r.Header.Values(headerActor)) == 0)
+		actorVals := r.Header.Values(headerActor)
+		actorOmitted := len(actorVals) == 0 || (len(actorVals) == 1 && actorVals[0] == "")
+		withActor := !((cred.isUserSession || cred.noAuth) && actorOmitted)
 		t, ok := readTrace(w, r, withActor)
 		if !ok {
 			return
 		}
+		defaultActorKind := model.ActorAgent
 		if !withActor {
-			t.Actor = cred.actor
+			defaultActorKind = model.ActorUser
+			if cred.isUserSession {
+				t.Actor = cred.actor
+			} else if primary, ok := h.primaryUserActor(); ok {
+				t.Actor = primary
+			} else {
+				t.Actor = "owner"
+			}
 		}
-		a, ok := h.actor(t.Actor)
-		if !ok {
-			setReject(r, model.ReasonActorNotRegistered)
-			writeError(w, errActorNotRegistered)
+		a, err := h.resolveOrRegisterActor(r.Context(), t.Actor, defaultActorKind)
+		if err != nil {
+			writeError(w, h.webAuthStoreError(r, err))
 			return
 		}
 		if !a.Active {
@@ -397,18 +422,35 @@ func (h *handler) trace(next http.Handler) http.Handler {
 			writeError(w, errActorInactive)
 			return
 		}
-		switch {
-		case cred.isUserSession:
-			t.UserID = cred.actor
-		case cred.shared && a.Kind == model.ActorUser:
-			t.UserID = t.Actor
-		case cred.shared:
-			t.UserID = "system"
-		default:
-			if cred.createdBy != "" {
-				t.UserID = cred.createdBy
-			} else {
-				t.UserID = "system"
+		if t.UserID != "" {
+			if _, err := h.resolveOrRegisterActor(r.Context(), t.UserID, model.ActorUser); err != nil {
+				writeError(w, h.webAuthStoreError(r, err))
+				return
+			}
+		} else {
+			defaultUser := func() string {
+				if primary, ok := h.primaryUserActor(); ok {
+					return primary
+				}
+				return "system"
+			}
+			switch {
+			case cred.isUserSession:
+				t.UserID = cred.actor
+			case cred.tokenID != 0:
+				if cred.createdBy != "" {
+					t.UserID = cred.createdBy
+				} else if ca, ok := h.actor(cred.actor); ok && ca.Kind == model.ActorUser {
+					t.UserID = cred.actor
+				} else {
+					t.UserID = defaultUser()
+				}
+			default:
+				if a.Kind == model.ActorUser {
+					t.UserID = t.Actor
+				} else {
+					t.UserID = defaultUser()
+				}
 			}
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTrace, t)))
@@ -449,6 +491,18 @@ func readTrace(w http.ResponseWriter, r *http.Request, withActor bool) (model.Tr
 			return t, false
 		}
 		*f.dst = values[0]
+	}
+	userValues := r.Header.Values(headerUser)
+	switch {
+	case len(userValues) > 1:
+		reject(w, r, "duplicate_header", headerUser, headerUser+" 헤더는 하나여야 합니다.")
+		return t, false
+	case len(userValues) == 1 && userValues[0] != "":
+		if !model.ValidActorID(userValues[0]) {
+			reject(w, r, "invalid_header", headerUser, headerUser+" 헤더 값이 규칙에 맞지 않습니다.")
+			return t, false
+		}
+		t.UserID = userValues[0]
 	}
 	modelValues := r.Header.Values(headerModel)
 	switch {

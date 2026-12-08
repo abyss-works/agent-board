@@ -286,19 +286,18 @@ func TestTraceHeadersRequiredOnEveryRequest(t *testing.T) {
 		}
 	}
 
-	// Unregistered actors are rejected with 422 validation_failed (actor_not_registered).
-	for _, target := range []string{"/v1/actors", "/v1/actors/me", "/v1/nope"} {
-		rec := e.do(t, "GET", target, "", map[string]string{"X-Actor": "gemini"})
-		if rec.Code != 422 {
-			t.Errorf("unregistered actor %s: status = %d: %s", target, rec.Code, rec.Body.String())
-			continue
-		}
-		b := decodeErr(t, rec)
-		if b.Error.Code != "validation_failed" || len(b.Error.Details) != 1 || b.Error.Details[0].Field != "actor" || b.Error.Details[0].Reason != model.ReasonActorNotRegistered {
-			t.Errorf("unregistered actor %s: body = %+v", target, b.Error)
-		}
-		if lg := e.lastLog(t); lg["reject"] != model.ReasonActorNotRegistered {
-			t.Errorf("unregistered actor %s: log reject = %v, want %s", target, lg["reject"], model.ReasonActorNotRegistered)
+	// Unregistered actors with valid IDs are auto-registered on first use.
+	for _, tc := range []struct {
+		target string
+		status int
+	}{
+		{"/v1/actors", 200},
+		{"/v1/actors/me", 200},
+		{"/v1/nope", 404},
+	} {
+		rec := e.do(t, "GET", tc.target, "", map[string]string{"X-Actor": "gemini"})
+		if rec.Code != tc.status {
+			t.Errorf("unregistered actor %s: status = %d, want %d: %s", tc.target, rec.Code, tc.status, rec.Body.String())
 		}
 	}
 }
@@ -441,10 +440,10 @@ func TestActorListWithoutActorHeader(t *testing.T) {
 		"other method":    {"POST", "/v1/actors", shared, 400},
 		"agent token":     {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + e.bearer(t, "claude"), "X-Actor": "-"}, 400},
 		"wrong token":     {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer wrong-token-0123456789abcdef0123456789", "X-Actor": "-"}, 401},
-		"agent X-Actor":   {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}, 403},
-		"unknown X-Actor": {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "nobody"}, 422},
+		"agent X-Actor":   {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}, 200},
+		"unknown X-Actor": {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "nobody"}, 200},
 		"user X-Actor":    {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "boss"}, 200},
-		"agent mismatch":  {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + e.bearer(t, "claude"), "X-Actor": "codex"}, 403},
+		"agent mismatch":  {"GET", "/v1/actors", map[string]string{"Authorization": "Bearer " + e.bearer(t, "claude"), "X-Actor": "codex"}, 200},
 	} {
 		if rec := e.do(t, tc.method, tc.target, "", tc.hdr); rec.Code != tc.status {
 			t.Errorf("%s: status = %d, want %d", name, rec.Code, tc.status)

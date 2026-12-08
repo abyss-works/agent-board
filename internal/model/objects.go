@@ -104,6 +104,12 @@ type IssuedToken struct {
 	Secret string `json:"token"`
 }
 
+// IssueTokenRequest is the request body for directly issuing an actor token.
+type IssueTokenRequest struct {
+	Actor      string `json:"actor,omitempty"`
+	ClientHost string `json:"client_host,omitempty"`
+}
+
 // DeviceAuthorization is a request to give an agent actor a token on one
 // device. A user decides it by its user code.
 type DeviceAuthorization struct {

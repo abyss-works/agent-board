@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wsk0715/agent-board/internal/config"
 	"github.com/wsk0715/agent-board/internal/graph"
 	"github.com/wsk0715/agent-board/internal/ingest"
 	"github.com/wsk0715/agent-board/internal/model"
@@ -66,6 +67,9 @@ type Options struct {
 	MaxSSEConnectionsPerActor int
 	// LocalMode enables loopback automatic web login via POST /v1/auth/local.
 	LocalMode bool
+	// AuthMode controls whether API requests require authentication ("required"
+	// default when empty, or "none").
+	AuthMode string
 }
 
 type handler struct {
@@ -202,7 +206,7 @@ func New(o Options) http.Handler {
 	h.registerPublicWebAuth(root)
 	// A request that passed authentication and the trace headers records the
 	// call of its session before the route handles it.
-	authenticated := h.auth(h.listActorsUnnamed(h.trace(h.bind(h.touchSession(protected)))))
+	authenticated := h.auth(h.listActorsUnnamed(h.trace(h.touchSession(protected))))
 	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if startsLogin(r) {
 			protected.ServeHTTP(w, r)
@@ -223,6 +227,13 @@ func New(o Options) http.Handler {
 		Handler: logging(h.opts.Logger, h.stats, root),
 		closeFn: h.broker.Close,
 	}
+}
+
+func (h *handler) authMode() string {
+	if h.opts.AuthMode == "" {
+		return config.AuthModeRequired
+	}
+	return h.opts.AuthMode
 }
 
 // startsLogin reports whether the request is one of the two that start a

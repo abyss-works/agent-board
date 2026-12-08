@@ -472,4 +472,46 @@ describe('액터 레지스트리 관리 화면', () => {
     expect(onCopy).toHaveBeenCalledWith(fullUrl)
     expect(onClose).toHaveBeenCalledTimes(1)
   })
+
+  it('auth_mode가 none이거나 local_mode이면 패스키 미등록 경고 배지를 숨기고 required 모드에서만 표시한다', () => {
+    const baseSession = {
+      authenticated: true,
+      actor: 'alice',
+      session_id: 1,
+      expires_at: '2026-12-31T00:00:00Z',
+      has_passkey: false,
+      passkey_count: 0,
+      local_mode: false,
+      needs_setup: false,
+      passkey_available: false,
+    }
+    const actors = [actorFixture({ id: 'alice', kind: 'user', active: true })]
+
+    const requiredHtml = renderActors({
+      items: actors,
+      passkeys: [],
+      stateOverrides: {
+        authSession: { ...baseSession, auth_mode: 'required' },
+      },
+    })
+    expect(requiredHtml).toContain('>미등록</span>')
+
+    const noAuthHtml = renderActors({
+      items: actors,
+      passkeys: [],
+      stateOverrides: {
+        authSession: { ...baseSession, auth_mode: 'none', session_id: null, expires_at: null },
+      },
+    })
+    expect(noAuthHtml).not.toContain('>미등록</span>')
+
+    const localHtml = renderActors({
+      items: actors,
+      passkeys: [],
+      stateOverrides: {
+        authSession: { ...baseSession, local_mode: true },
+      },
+    })
+    expect(localHtml).not.toContain('>미등록</span>')
+  })
 })

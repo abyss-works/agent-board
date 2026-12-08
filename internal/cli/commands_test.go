@@ -347,8 +347,7 @@ func TestAPIErrorOutput(t *testing.T) {
 func TestAuthErrorsPointToLogin(t *testing.T) {
 	const (
 		unauthorized = `{"error":{"code":"unauthorized","message":"유효한 Bearer 토큰이 필요합니다."}}`
-		mismatch     = `{"error":{"code":"forbidden","message":"토큰과 X-Actor가 맞지 않습니다.","details":[{"field":"X-Actor","reason":"actor_mismatch","message":"공용 토큰은 사용자 행위자만, 행위자 토큰은 그 토큰의 행위자만 쓸 수 있습니다."}]}}`
-		userOnly     = `{"error":{"code":"forbidden","message":"사용자 행위자만 호출할 수 있습니다.","details":[{"reason":"user_only","message":"행위자 토큰으로는 호출할 수 없는 경로입니다."}]}}`
+		forbidden    = `{"error":{"code":"forbidden","message":"접근 권한이 없습니다."}}`
 	)
 	srv := newFakeServer(t)
 	h := newHarness(t, srv, true)
@@ -358,40 +357,21 @@ func TestAuthErrorsPointToLogin(t *testing.T) {
 	if code := h.run("whoami"); code != 1 {
 		t.Fatalf("401: code=%d", code)
 	}
-	for _, want := range []string{"401 unauthorized: 유효한 Bearer 토큰이 필요합니다.", "`agb login --actor claude`로 다시 로그인하세요."} {
+	for _, want := range []string{
+		"401 unauthorized: 유효한 Bearer 토큰이 필요합니다.",
+		"agb config set-token",
+		"agb auth token",
+		"agb login",
+	} {
 		if !strings.Contains(h.stderr.String(), want) {
 			t.Errorf("401: stderr lacks %q:\n%s", want, h.stderr)
 		}
 	}
 
-	reply(403, mismatch)
-	if code := h.run("whoami"); code != 1 {
-		t.Fatalf("403 actor_mismatch: code=%d", code)
-	}
-	for _, want := range []string{
-		"403 forbidden: 토큰과 X-Actor가 맞지 않습니다.", "X-Actor: 공용 토큰은 사용자 행위자만, 행위자 토큰은 그 토큰의 행위자만 쓸 수 있습니다. (actor_mismatch)",
-		"이 행위자의 토큰이 없거나 다른 행위자의 토큰입니다. `agb login --actor claude`를 실행하세요.",
-	} {
-		if !strings.Contains(h.stderr.String(), want) {
-			t.Errorf("403 actor_mismatch: stderr lacks %q:\n%s", want, h.stderr)
-		}
-	}
-
-	// The actor of the hint is the actor of the run, from wherever it comes.
-	if code := h.run("--actor", "codex", "whoami"); code != 1 || !strings.Contains(h.stderr.String(), "`agb login --actor codex`를 실행하세요.") {
-		t.Errorf("--actor: code=%d stderr=%s", code, h.stderr)
-	}
-	delete(h.env, "AGB_ACTOR")
-	saveConfig(h.app.ConfigPath, Config{Actor: "gemini"})
-	if code := h.run("whoami"); code != 1 || !strings.Contains(h.stderr.String(), "`agb login --actor gemini`를 실행하세요.") {
-		t.Errorf("config actor: code=%d stderr=%s", code, h.stderr)
-	}
-	h.env["AGB_ACTOR"] = "claude"
-
-	// Other refusals have nothing to do with the login.
-	reply(403, userOnly)
+	// Other refusals do not print the 401 token setup guidance.
+	reply(403, forbidden)
 	if code := h.run("whoami"); code != 1 || strings.Contains(h.stderr.String(), "agb login") {
-		t.Errorf("user_only: code=%d stderr=%s", code, h.stderr)
+		t.Errorf("403: code=%d stderr=%s", code, h.stderr)
 	}
 	reply(404, `{"error":{"code":"not_found","message":"대상이 없습니다."}}`)
 	if code := h.run("whoami"); code != 1 || strings.Contains(h.stderr.String(), "agb login") {
@@ -404,8 +384,8 @@ func TestAuthErrorsPointToLogin(t *testing.T) {
 	if code := hj.run("whoami"); code != 1 || hj.stderr.String() != unauthorized+"\n" {
 		t.Errorf("json 401: code=%d stderr=%q", code, hj.stderr.String())
 	}
-	reply(403, mismatch)
-	if code := hj.run("whoami"); code != 1 || hj.stderr.String() != mismatch+"\n" {
+	reply(403, forbidden)
+	if code := hj.run("whoami"); code != 1 || hj.stderr.String() != forbidden+"\n" {
 		t.Errorf("json 403: code=%d stderr=%q", code, hj.stderr.String())
 	}
 }
@@ -418,15 +398,62 @@ func TestNetworkErrorIsExitOne(t *testing.T) {
 	}
 }
 
-func TestMissingActorIsUsageError(t *testing.T) {
+func TestDefaultActorOwnerAndNoTokenRequest(t *testing.T) {
 	srv := newFakeServer(t)
+	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"owner","kind":"user","active":true}`})
 	h := newHarness(t, srv, false)
 	delete(h.env, "AGB_ACTOR")
-	if code := h.run("whoami"); code != 2 || !strings.Contains(h.stderr.String(), "AGB_ACTOR") {
-		t.Errorf("code=%d stderr=%s", code, h.stderr)
+	delete(h.env, "AGB_TOKEN")
+	if code := h.run("whoami"); code != 0 {
+		t.Fatalf("code=%d stderr=%s", code, h.stderr)
 	}
-	if len(srv.reqs) != 0 {
-		t.Error("request sent without an actor")
+	req := srv.last()
+	if req.Header.Get("X-Actor") != "owner" {
+		t.Errorf("X-Actor = %q, want owner", req.Header.Get("X-Actor"))
+	}
+	if req.Header.Get("Authorization") != "" {
+		t.Errorf("Authorization = %q, want empty (no token)", req.Header.Get("Authorization"))
+	}
+	if req.Header.Get("X-User") != "" {
+		t.Errorf("X-User = %q, want empty", req.Header.Get("X-User"))
+	}
+}
+
+func TestUserFlagAndEnvSendXUserHeader(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.on("GET", "/v1/actors/me", canned{body: `{"id":"claude","kind":"agent","active":true}`})
+	h := newHarness(t, srv, false)
+
+	// AGB_USER sets X-User.
+	h.env["AGB_USER"] = "alice"
+	if code := h.run("whoami"); code != 0 {
+		t.Fatalf("AGB_USER: code=%d stderr=%s", code, h.stderr)
+	}
+	if got := srv.last().Header.Get("X-User"); got != "alice" {
+		t.Errorf("X-User from env = %q, want alice", got)
+	}
+
+	// --user flag overrides AGB_USER (both before and after subcommand).
+	if code := h.run("--user", "bob", "whoami"); code != 0 {
+		t.Fatalf("--user before cmd: code=%d stderr=%s", code, h.stderr)
+	}
+	if got := srv.last().Header.Get("X-User"); got != "bob" {
+		t.Errorf("X-User from flag before cmd = %q, want bob", got)
+	}
+	if code := h.run("whoami", "--user", "carol"); code != 0 {
+		t.Fatalf("--user after cmd: code=%d stderr=%s", code, h.stderr)
+	}
+	if got := srv.last().Header.Get("X-User"); got != "carol" {
+		t.Errorf("X-User from flag after cmd = %q, want carol", got)
+	}
+
+	// Invalid user ID fails before making an HTTP request.
+	before := len(srv.reqs)
+	if code := h.run("whoami", "--user", "Bad_User"); code != 2 {
+		t.Errorf("invalid --user: code=%d, want 2 (stderr=%s)", code, h.stderr)
+	}
+	if len(srv.reqs) != before {
+		t.Errorf("invalid --user sent a request")
 	}
 }
 
@@ -811,7 +838,7 @@ func TestHelpAndUnknownCommands(t *testing.T) {
 			t.Errorf("the settings group lacks %q:\n%s", w, settings)
 		}
 	}
-	for _, w := range []string{"토큰 선택: 설정 파일의 행위자별 토큰(agb login) > AGB_TOKEN > 설정 파일의 공용 토큰", "공용 토큰은 사용자 행위자(owner)만 씁니다."} {
+	for _, w := range []string{"토큰 선택: 설정 파일의 행위자별 토큰 > AGB_TOKEN > 설정 파일의 공용 토큰(token) > owner 토큰 > 저장된 첫 토큰.", "PC 에 저장된 토큰 1개로 모든 행위자(--actor)가 함께 인증할 수 있습니다.", "--user <ID>"} {
 		if !strings.Contains(top, w) {
 			t.Errorf("help lacks %q:\n%s", w, top)
 		}
@@ -823,7 +850,7 @@ func TestHelpAndUnknownCommands(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"login", "--help"}, []string{"agb login --actor <ID>", "--no-browser", "승인 주소", "표준 오류"}},
+		{[]string{"login", "--help"}, []string{"agb login [--actor <ID>]", "--no-browser", "승인 주소", "표준 오류"}},
 		{[]string{"issue", "verify", "--help"}, []string{"agb issue verify <KEY>...", "--if-match"}},
 		{[]string{"issue", "unverify", "--help"}, []string{"agb issue unverify <KEY>...", "--if-match"}},
 		{[]string{"release", "check", "--help"}, []string{"agb release check", "--milestone", "종료 코드"}},
@@ -832,7 +859,8 @@ func TestHelpAndUnknownCommands(t *testing.T) {
 		{[]string{"help", "login"}, []string{"--no-browser"}},
 		{[]string{"logout", "--help"}, []string{"agb logout --actor <ID>", "tokens", "종료 코드 2"}},
 		{[]string{"help", "logout"}, []string{"AGB_TOKEN은 쓰지 않습니다"}},
-		{[]string{"config", "set-token", "--help"}, []string{"공용 토큰은 사용자 행위자(owner)만 씁니다.", "agb login --actor <ID>"}},
+		{[]string{"config", "set-token", "--help"}, []string{"모든 행위자(--actor)가 함께 씁니다", "agb auth token --save"}},
+		{[]string{"auth", "token", "--help"}, []string{"--for", "--client-host", "--save"}},
 		{[]string{"config", "--help"}, []string{"공용 토큰 저장"}},
 		{[]string{"config", "show", "--help"}, []string{"행위자"}},
 	} {

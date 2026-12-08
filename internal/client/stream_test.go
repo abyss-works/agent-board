@@ -87,3 +87,33 @@ func TestEventStreamReusesTransportWithoutTimeoutAndDecodesErrors(t *testing.T) 
 		t.Errorf("error = %v, want 401 unauthorized", err)
 	}
 }
+
+func TestStreamEmptyTokenOmitsAuthorizationAndSendsOptionalUser(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		BaseURL:    srv.URL,
+		Actor:      "claude",
+		User:       "owner",
+		SessionID:  "s1",
+		ClientHost: "desk",
+		Version:    "test",
+	}
+	resp, err := c.Stream(context.Background(), "/v1/events", nil)
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	resp.Body.Close()
+	if vals, present := got["Authorization"]; present {
+		t.Errorf("Authorization header sent on Stream with empty token: %q", vals)
+	}
+	if got.Get("X-User") != "owner" {
+		t.Errorf("X-User = %q, want owner", got.Get("X-User"))
+	}
+}

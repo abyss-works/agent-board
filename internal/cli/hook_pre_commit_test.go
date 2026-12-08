@@ -369,8 +369,10 @@ func TestHookPreCommitPassesWhenItCannotCheck(t *testing.T) {
 		"the folder of the command does not exist": {stdin: func(t *testing.T) string {
 			return preCommitInput(t, badRepo(t), "Bash", "git -C gone commit")
 		}},
-		"no token":           {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) { delete(h.env, "AGB_TOKEN") }},
-		"no actor":           {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) { delete(h.env, "AGB_ACTOR") }},
+		"no token with 401": {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) {
+			delete(h.env, "AGB_TOKEN")
+			srv.on("GET", "/v1/projects/CLI/documents/2026-10-10-1000-decision-old.md", canned{status: 401, body: errJSON})
+		}},
 		"no url":             {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) { delete(h.env, "AGB_URL") }},
 		"server unreachable": {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) { srv.srv.Close() }},
 		"server says 500": {stdin: commit(relRepo(t)), setup: func(t *testing.T, h *harness, srv *fakeServer) {
@@ -399,7 +401,10 @@ func TestHookPreCommitDeniesFormProblemsWithoutTheServer(t *testing.T) {
 	writeFiles(t, root, map[string]string{"history/" + freshName: decisionTemplate})
 	for name, setup := range map[string]func(h *harness, srv *fakeServer){
 		"server unreachable": func(h *harness, srv *fakeServer) { srv.srv.Close() },
-		"no token":           func(h *harness, srv *fakeServer) { delete(h.env, "AGB_TOKEN") },
+		"no token with 401": func(h *harness, srv *fakeServer) {
+			delete(h.env, "AGB_TOKEN")
+			srv.on("GET", "/v1/projects/CLI/documents/2026-10-10-1000-decision-old.md", canned{status: 401, body: errJSON})
+		},
 		"server says 500": func(h *harness, srv *fakeServer) {
 			srv.on("GET", "/v1/projects/CLI/documents/2026-10-10-1000-decision-old.md", canned{status: 500, body: `oops`})
 		},
@@ -633,9 +638,10 @@ func TestHookPreCommitHookActorCaseInsensitiveAndEmptySilent(t *testing.T) {
 		t.Errorf("reason=%q reqs=%+v", reason, srv.reqs)
 	}
 
-	// Empty hook_actors stays completely silent on stdout when passing a commit.
+	// Empty hook_actors defaults X-Actor to "owner" for pre-commit server checks.
 	h2, srv2 := newHookActorHarness(t, Config{HookActors: map[string]string{}})
-	if out := runPreCommit(t, h2, preCommitInput(t, relRepo(t), "Bash", "git commit -m x"), "--tool", "claude"); out != "" || len(srv2.reqs) != 0 {
-		t.Errorf("empty hook_actors must stay silent on pass: stdout=%q reqs=%d", out, len(srv2.reqs))
+	reason2 := denyReason(t, runPreCommit(t, h2, preCommitInput(t, relRepo(t), "Bash", "git commit -m x"), "--tool", "claude"))
+	if !strings.Contains(reason2, "supersedes 의 문서") || len(srv2.reqs) == 0 || srv2.last().Header.Get("X-Actor") != "owner" {
+		t.Errorf("empty hook_actors should default to owner: reason=%q reqs=%+v", reason2, srv2.reqs)
 	}
 }

@@ -27,9 +27,13 @@ services:
       pg:
         condition: service_healthy
     ports:
-      # Transitional fallback for local runs. Bind to all host addresses by default; narrow it with AGB_BIND.
-      - "${AGB_BIND:-0.0.0.0}:${AGB_PORT:-3000}:3000"
+      # Local-only loopback default. Before exposing externally (e.g. AGB_BIND=0.0.0.0 or behind a reverse proxy),
+      # set AGB_AUTH_MODE=required and use a strong AGB_PG_PASSWORD.
+      - "${AGB_BIND:-127.0.0.1}:${AGB_PORT:-3000}:3000"
     environment:
+      # Local Compose defaults to auth_mode=none for immediate access without login or setup links.
+      # When exposing externally, set AGB_AUTH_MODE=required.
+      AGB_AUTH_MODE: ${AGB_AUTH_MODE:-none}
       AGB_DATABASE_URL: ${AGB_DATABASE_URL:-postgres://${AGB_PG_USER:-agb}:${AGB_PG_PASSWORD:-agb}@pg:5432/${AGB_PG_DB:-agb}?sslmode=disable}
       AGB_TOKEN: ${AGB_TOKEN:-}
       AGB_ACTORS: ${AGB_ACTORS:-owner:user,claude:agent,codex:agent,gemini:agent}

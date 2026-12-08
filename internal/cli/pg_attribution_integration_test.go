@@ -142,9 +142,19 @@ func TestPGActorRegistrySessionAttributionAndMCP(t *testing.T) {
 		t.Errorf("--include-inactive should include helper:\n%s", h.stdout.String())
 	}
 
-	// Unregistered actor gets 422 + agb actor create hint; inactive actor gets 403 + agb actor enable hint.
-	if code := h.run("--actor", "ghost", "whoami"); code != 1 || !strings.Contains(h.stderr.String(), "agb actor create ghost --kind agent") {
-		t.Errorf("unregistered actor: code=%d stderr=%s", code, h.stderr)
+	// Unregistered actor auto-registers on first request and appears in GET /v1/actors;
+	// explicitly deactivated actor still gets 403 + agb actor enable hint.
+	if code := h.run("--actor", "ghost", "whoami"); code != 0 {
+		t.Fatalf("unregistered actor auto-register: code=%d stderr=%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), "ghost") {
+		t.Errorf("auto-registered ghost whoami out:\n%s", h.stdout.String())
+	}
+	if code := h.run("actor", "list"); code != 0 {
+		t.Fatalf("actor list after auto-register: code=%d stderr=%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), "ghost") {
+		t.Errorf("actor list should include auto-registered ghost:\n%s", h.stdout.String())
 	}
 	if code := h.run("--actor", "helper", "whoami"); code != 1 || !strings.Contains(h.stderr.String(), "agb actor enable helper") {
 		t.Errorf("inactive actor: code=%d stderr=%s", code, h.stderr)

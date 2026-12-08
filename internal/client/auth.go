@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+
+	"github.com/wsk0715/agent-board/internal/model"
 )
 
 // GetAuthSession fetches the current web authentication state without sending
@@ -32,4 +34,18 @@ func (c *Client) CreateAuthLink(ctx context.Context, actor string, ttlSeconds in
 		return nil, err
 	}
 	return json.RawMessage(resp.Body), nil
+}
+
+// CreateAuthToken directly issues an actor token via POST /v1/auth/tokens
+// and returns the token metadata together with its one-time bearer secret.
+func (c *Client) CreateAuthToken(ctx context.Context, actor, clientHost string) (model.IssuedToken, error) {
+	reqBody := model.IssueTokenRequest{
+		Actor:      actor,
+		ClientHost: clientHost,
+	}
+	var out model.IssuedToken
+	if err := c.Do(ctx, http.MethodPost, "/v1/auth/tokens", reqBody, &out); err != nil {
+		return model.IssuedToken{}, err
+	}
+	return out, nil
 }

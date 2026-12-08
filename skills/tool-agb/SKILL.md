@@ -41,7 +41,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 - 프로젝트 키: 작업 중인 저장소 최상위 `.agb.json`의 `project`를 쓴다(`agb init -p <KEY>`로 만든 파일).
   - `.agb.json`이 없으면 CLI가 키를 알 수 없다. 사용자가 알려 준 키를 명령마다 `-p <KEY>`로 준다. 키를 모르면 `agb project list`로 목록을 보여 주고 사용자에게 묻는다. 키를 추측하지 않는다.
   - 키가 정해졌는데 서버에 없으면 `agb project create <KEY> "<이름>"`으로 만든다.
-- 행위자: `agb actor list`(또는 `agb actors`)에 선언된 활성 값 중 자기 도구 이름이다. 예: `claude`, `codex`, `gemini`. 사람의 행위자(`owner`)는 쓰지 않는다.
+- 행위자: 자기 도구 이름(영문 소문자·숫자 1~32자, 예: `claude`, `codex`, `gemini`)을 쓴다. 서버에 미리 등록되지 않은 ID라도 첫 요청 시 `agent` 행위자로 자동 등록된다. 사람의 행위자(`owner`)는 쓰지 않는다.
 - 세션 ID: 도구가 알려 주는 세션 ID를 쓴다. 모르면 세션을 시작할 때 `<행위자>-<yyyymmdd-HHMM>`을 만들어 세션 끝까지 같은 값을 쓴다.
 - 행위자와 세션 ID는 모든 명령에 붙인다.
   - 셸 환경이 명령 사이에 유지되면 `AGB_ACTOR`, `AGB_SESSION_ID`를 한 번 export한다.
@@ -68,36 +68,36 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 
 ## 접속과 로그인
 
-에이전트는 자기 행위자의 토큰으로만 접속한다. 토큰은 기기 승인으로 받아 설정 파일에 행위자별로 저장되고, 이후 명령이 자동으로 쓴다.
+인증 모드(`AGB_AUTH_MODE`)에 따라 접속 방식이 다르다.
 
-서버가 여럿이면 이름 붙인 접속 대상(`--context <이름>`, `AGB_CONTEXT`, `agb config use-context <이름>`)으로 고른다. `local` 대상은 `agb serve --local`로 띄운 로컬 서버로, 설정 파일에 토큰이 없어도 자동으로 로컬 시드 토큰을 쓴다. 자세한 것은 `references/setup.md`의 "로컬 서버"를 본다.
+- 로컬 서버: 로컬 Docker Compose(`compose.yaml`)·사설망용 명시적 무인증 모드(`AGB_AUTH_MODE=none`) 서버는 토큰 없이 바로 접속한다. `agb serve --local`은 루프백 시드 토큰(`local-auth.json`)과 웹 자동 진입을 사용하며, CLI가 `--context local`로 시드 토큰을 자동 로드하므로 별도 로그인 없이 바로 접속한다.
+- 원격 인증 서버(`AGB_AUTH_MODE=required`): 인증을 통과한 단일 토큰(`agb auth token` 직접 발급, `agb login` 기기 승인, 또는 공용 `AGB_TOKEN`·`agb config set-token`) 하나로 여러 에이전트가 함께 쓸 수 있다. 에이전트마다 개별 로그인할 필요가 없으며, 명령의 `--actor`/`AGB_ACTOR`와 `--session-id`/`AGB_SESSION_ID`로 행위자 명의와 세션을 분리 기록한다.
 
-- 공용 토큰(`AGB_TOKEN` 환경변수, `agb config set-token`)은 서버에 선택적으로 설정하는 사용자 행위자 전용 토큰이다. 웹 사용자는 패스키·1회용 링크·장기 세션 쿠키로 로그인하며(`agb web`, `agb auth link`), 에이전트는 공용 토큰을 쓰지 않는다. `agb login`으로 받은 행위자별 토큰이 설정 파일에 있으면 그 토큰이 `AGB_TOKEN`보다 먼저 쓰이므로 환경변수를 해제할 필요가 없다. 행위자별 토큰이 없는 상태에서 `AGB_TOKEN`이나 공용 토큰이 쓰여 403이 나면, 그 셸에서 `AGB_TOKEN`을 해제하고(`unset AGB_TOKEN`, PowerShell은 `Remove-Item Env:AGB_TOKEN`) `agb login`을 한다.
-- 다른 행위자의 토큰이나 `--actor`를 쓰지 않는다.
-- 설정 파일의 토큰 값을 읽거나 출력하지 않는다. 토큰이 저장된 행위자는 `agb config show`의 `actor_tokens`로 본다.
+서버가 여럿이면 이름 붙인 접속 대상(`--context <이름>`, `AGB_CONTEXT`, `agb config use-context <이름>`)으로 고른다. 자세한 것은 `references/setup.md`를 본다.
+
+- 설정 파일의 토큰 값을 읽거나 출력하지 않는다. 저장된 접속 정보는 `agb config show`로 본다.
+- 작업 기록은 항상 자기 도구 이름의 `--actor`/`AGB_ACTOR`로 남긴다. 다른 에이전트나 사람의 행위자(`owner`)를 빌려 쓰지 않는다.
 
 ### 액터 레지스트리 관리
 
-사전 등록된 활성 행위자만 API 요청과 기기 승인 로그인을 할 수 있다. 목록 조회는 모든 인증 호출자가 할 수 있고, 등록과 활성 상태 변경은 사용자 행위자 권한이 필요하다.
+유효한 형식(영문 소문자·숫자 1~32자)의 미등록 행위자 ID는 첫 API 요청 시 `kind=agent`, `active=true`로 자동 등록되므로 사전에 행위자를 등록할 필요가 없다. 발급된 토큰으로도 목록 조회·등록·활성화·비활성화를 수행할 수 있다.
 
 - 활성 목록 조회: `agb actor list` (비활성 포함: `agb actor list --include-inactive`)
-- 새 행위자 등록: `agb actor create <ID> --kind <agent|user>` (영문 소문자·숫자 1~32자)
+- 새 행위자 수동 등록: `agb actor create <ID> --kind <agent|user>` (영문 소문자·숫자 1~32자)
 - 행위자 활성화·비활성화: `agb actor enable <ID>`, `agb actor disable <ID>` (호출자 본인과 `system`은 비활성화 불가, `409 conflict`/`protected`)
-- 미등록 행위자 요청은 `422 validation_failed`(`actor_not_registered`), 비활성 행위자 요청은 `403 forbidden`(`actor_inactive`)으로 거절된다.
+- 명시적으로 비활성화한 행위자만 `403 forbidden`(`actor_inactive`)으로 거절된다.
 
 ### 로그인이 필요할 때
 
-다음 중 하나가 나오면 이 행위자의 토큰이 없거나 쓸 수 없다.
+원격 인증 서버(`AGB_AUTH_MODE=required`)에서 `401 unauthorized`가 나오면 접속 토큰이 없거나 만료·폐기됐다(CLI는 요청 전 토큰 유무로 선차단하지 않으며, 서버가 `AGB_AUTH_MODE=required`일 때만 `401`을 돌려준다).
 
-- 종료 코드 2와 "토큰이 없습니다"
-- 401 `unauthorized`
-- 403 `forbidden`과 `details[].reason`의 `actor_mismatch`
+이미 인증된 다른 세션이나 관리자가 있으면 `agb auth token`으로 직접 토큰을 발급받아 `agb config set-token`으로 저장할 수 있고, 그렇지 않으면 기기 승인으로 토큰을 받는다.
 
 1. 로그인을 실행한다. 사용자가 승인할 때까지 명령이 끝나지 않으므로 백그라운드로 실행하거나 시간 제한을 11분 이상으로 둔다.
    ```
    agb --actor <자기 ID> login
    ```
-   - `user` 종류 행위자이거나 행위자 ID 형식이 맞지 않거나 사전 등록되지 않은 행위자면 서버가 `422`로 거절한다(`actor_not_registered`). 비활성화된 행위자면 `403`(`actor_inactive`)으로 거절한다. 이때는 로그인을 되풀이하지 않고 사용자에게 `agb actor create <ID> --kind agent` 또는 `agb actor enable <ID>`를 먼저 실행해 달라고 알린다.
+   - 행위자 ID 형식이 맞지 않으면 `422`, 명시적으로 비활성화된 행위자면 `403`(`actor_inactive`)으로 거절된다. 비활성화된 경우 로그인을 되풀이하지 않고 `agb actor enable <ID>` 활성화를 요청한다.
 2. 표준 오류의 승인 주소와 승인 코드를 읽어 사용자에게 알린다. 백그라운드로 실행했으면 그 출력에서 읽는다.
    ```
    승인 주소: <서버 주소>/device?code=BDFG-HJKL
@@ -129,7 +129,7 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
   | 기록 문서 동기화 요약 | `agb doc sync --fields uploaded,conflicts,rejected --text` |
   | 기록 문서 검사의 문제 | `agb doc check --fields files.name,files.problems --text` |
 - 종료 코드: 0 성공, 1 API·네트워크 오류, 2 사용법 오류. 1이면 stderr의 `error.code`와 `details`를 읽고 고친다.
-- 인증 오류(401, 403 `actor_mismatch`, "토큰이 없습니다")는 고치려 하지 말고 "접속과 로그인"을 따른다.
+- 인증 오류(`401 unauthorized`)는 고치려 하지 말고 "접속과 로그인"을 따른다.
 - 긴 본문과 댓글은 `--body-file -`(표준 입력)이나 `--body-file <경로>`로 넘긴다. 셸 인용 때문에 내용이 바뀌지 않는다.
 
 ## 1. 세션을 시작할 때

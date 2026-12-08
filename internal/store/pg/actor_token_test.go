@@ -2,8 +2,10 @@ package pg
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,5 +215,51 @@ func TestCreateActorSetActorActiveAndListFiltered(t *testing.T) {
 	}
 	if _, err := st.GetActor(ctx, "ghost"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetActor(ghost) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestEnsureActorIfAbsentAndIssueDirectToken(t *testing.T) {
+	st, _ := openCleanStore(t)
+	ctx := context.Background()
+
+	// Existing user actor is never overwritten when requested as agent.
+	owner, err := st.EnsureActorIfAbsent(ctx, "owner", model.ActorAgent)
+	if err != nil {
+		t.Fatalf("EnsureActorIfAbsent(owner, agent): %v", err)
+	}
+	if owner.ID != "owner" || owner.Kind != model.ActorUser || !owner.Active {
+		t.Fatalf("owner = %+v, want user active", owner)
+	}
+
+	// Absent actor is created with the requested kind.
+	bot, err := st.EnsureActorIfAbsent(ctx, "directbot", model.ActorAgent)
+	if err != nil {
+		t.Fatalf("EnsureActorIfAbsent(directbot, agent): %v", err)
+	}
+	if bot.ID != "directbot" || bot.Kind != model.ActorAgent || !bot.Active {
+		t.Fatalf("directbot = %+v, want agent active", bot)
+	}
+
+	// Direct token issuance generates agb_<48hex> and round-trips through AuthenticateToken.
+	issued, err := st.IssueDirectToken(ctx, "freshbot", "workstation", "owner")
+	if err != nil {
+		t.Fatalf("IssueDirectToken: %v", err)
+	}
+	if issued.ID < 1 || issued.Actor != "freshbot" || issued.ClientHost != "workstation" || issued.CreatedBy != "owner" {
+		t.Fatalf("issued = %+v", issued)
+	}
+	hexPart := strings.TrimPrefix(issued.Secret, model.TokenPrefix)
+	if !strings.HasPrefix(issued.Secret, model.TokenPrefix) || len(hexPart) != 48 {
+		t.Fatalf("secret %q does not match agb_<48hex>", issued.Secret)
+	}
+	if _, err := hex.DecodeString(hexPart); err != nil {
+		t.Fatalf("secret hex part invalid: %v", err)
+	}
+	authTok, err := st.AuthenticateToken(ctx, issued.Secret)
+	if err != nil {
+		t.Fatalf("AuthenticateToken: %v", err)
+	}
+	if authTok.ID != issued.ID || authTok.Actor != "freshbot" {
+		t.Fatalf("authTok = %+v, want ID=%d Actor=freshbot", authTok, issued.ID)
 	}
 }

@@ -2,6 +2,37 @@
 
 버전마다 바뀐 점을 적는다. 버전은 `vX.Y.Z` 형식이며 `main` 브랜치의 병합 커밋 이름과 같다.
 
+## Unreleased
+
+### 운영자 확인 사항
+
+- `AGB_AUTH_MODE`(`required` | `none`) 환경변수를 도입한다. 운영·외부 공개 서버는 기본값 `required`로 외부 인증 경계를 유지하고, 로컬 Docker Compose(`compose.yaml`)나 사설망 환경에서는 명시적 무인증 모드(`AGB_AUTH_MODE=none`)로 로그인·개통 링크·토큰 없이 즉시 진입할 수 있다. `agb serve --local`은 루프백 시드 토큰(`local-auth.json`)과 웹 자동 진입을 사용한다. 루트 `compose.yaml`의 기본 바인딩을 `127.0.0.1`로 좁히며, 외부에 공개할 때는 `AGB_AUTH_MODE=required`로 전환한다.
+- 에이전트 인증을 단일 토큰 공유와 파라미터 기반 명의 분리로 단순화한다. 토큰-행위자 일치 강제(`403 actor_mismatch`), 미등록 행위자 사전 등록 강제(`422 actor_not_registered`), 관리 경로 `userOnly` 제한(`403 user_only`), `user` 행위자의 기기 승인 요청 제한을 제거한다. 명시적으로 비활성화한 행위자의 `403 actor_inactive` 차단은 그대로 유지한다.
+
+### 배포
+
+- 루트 `compose.yaml`에 `AGB_AUTH_MODE=${AGB_AUTH_MODE:-none}`과 루프백 기본 바인딩(`127.0.0.1`)을 적용해 별도 로그인·개통 링크 없이 로컬 기동 직후 웹과 CLI로 바로 진입할 수 있게 한다.
+
+### 서버와 API
+
+- `AGB_AUTH_MODE=none|required` 설정을 더한다. `none` 모드에서는 인증 헤더나 세션 쿠키 없이도 요청을 허용하며, `GET /v1/auth/session` 응답에 `auth_mode`를 포함한다.
+- 인증을 통과한 단일 토큰(공용 토큰 또는 발급 토큰)으로 여러 `X-Actor` 명의를 공유해 호출할 수 있으며, 유효한 형식(`^[a-z0-9]{1,32}$`)의 미등록 행위자 ID는 첫 요청 시 `kind=agent`, `active=true`로 자동 등록한다.
+- 관리 경로(`POST /v1/actors`, `PATCH /v1/actors/{id}`, `GET /v1/tokens`, `DELETE /v1/tokens/{id}`, `GET`/`PATCH /v1/device-authorizations/{user_code}`)의 `userOnly` 제한을 제거하고, `user` 행위자도 기기 승인 요청을 만들 수 있게 한다.
+- 직접 토큰 발급 경로 `POST /v1/auth/tokens`와 선택적 사용자 귀속 헤더 `X-User`를 더한다.
+
+### CLI와 MCP
+
+- 직접 토큰 발급 명령 `agb auth token`을 더한다.
+- `AGB_AUTH_MODE=none` 서버에 토큰 없이 요청할 수 있도록 빈 토큰 시 `Authorization` 헤더를 생략하고, 인증이 필요한 서버에서는 단일·공유 토큰 하나로 `--actor`/`X-Actor`만 달리 주어 여러 에이전트 명의를 분리 기록할 수 있게 한다.
+
+### 웹
+
+- `AuthSession` 타입에 `auth_mode`를 추가하고, `auth_mode=none` 또는 `local_mode`인 무인증 모드에서 사이드바의 패스키 등록 유도 링크·로그아웃 버튼과 `/actors` 화면의 패스키 미등록 경고 배지를 숨긴다.
+
+### 스킬과 문서
+
+- `README.md`, `deploy/README.md`, 내장 스킬 `tool-agb`(`SKILL.md`, `references/setup.md`)에서 에이전트별 개별 로그인·사전 등록 필수 안내를 `AGB_AUTH_MODE`, 단일 토큰 공유, `agb auth token`, 파라미터 기반 명의 분리와 자동 등록 설명으로 정렬한다.
+
 ## v0.18.0 (2026-12-08)
 
 ### 운영자 확인 사항

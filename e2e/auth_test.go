@@ -103,15 +103,26 @@ func TestTraceHeaders(t *testing.T) {
 			}
 		})
 	}
-	t.Run("unknown actor", func(t *testing.T) {
+	t.Run("unregistered actor is auto-registered on first call", func(t *testing.T) {
+		autoID := "auto" + strings.ToLower(runID)
 		h := owner.headers(false)
-		h.Set("X-Actor", "nobody")
-		e := wantError(t, send(t, "GET", "/v1/actors/me", nil, h), 422, "validation_failed")
-		if !e.hasField("actor") {
-			t.Errorf("details should name actor: %+v", e.Error.Details)
+		h.Set("X-Actor", autoID)
+		me := decodeAs[actor](t, send(t, "GET", "/v1/actors/me", nil, h), 200)
+		if me.ID != autoID || me.Kind != "agent" || !me.Active {
+			t.Fatalf("auto-registered me = %+v, want id=%s kind=agent active=true", me, autoID)
 		}
-		if !e.hasReason("actor_not_registered") {
-			t.Errorf("details should carry reason actor_not_registered: %+v", e.Error.Details)
+		got := decodeAs[struct {
+			Items []actor `json:"items"`
+		}](t, owner.do(t, "GET", "/v1/actors", nil), 200)
+		found := false
+		for _, a := range got.Items {
+			if a.ID == autoID && a.Kind == "agent" && a.Active {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("auto-registered actor %s missing from GET /v1/actors: %+v", autoID, got.Items)
 		}
 	})
 	t.Run("valid variants accepted", func(t *testing.T) {

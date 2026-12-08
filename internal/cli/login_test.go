@@ -112,7 +112,7 @@ func TestLoginStoresTheActorToken(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", e.stdout.String(), want)
 	}
 	cfg, err := loadConfig(e.app.ConfigPath)
-	want := Config{CurrentContext: "default", Contexts: map[string]ContextConfig{"default": {Tokens: map[string]string{"codex": loginSecret}}}}
+	want := Config{CurrentContext: "default", Contexts: map[string]ContextConfig{"default": {Token: loginSecret, Tokens: map[string]string{"codex": loginSecret}}}}
 	if err != nil || !reflect.DeepEqual(cfg, want) {
 		t.Errorf("config = %+v %v", cfg, err)
 	}
@@ -435,13 +435,42 @@ func TestLoginFailsWhenTheServerIsUnreachable(t *testing.T) {
 	}
 }
 
+func TestLoginDefaultsActorToOwnerAndSharesToken(t *testing.T) {
+	e := newLoginEnv(t, false)
+	delete(e.env, "AGB_ACTOR")
+	e.answerAfter(1, canned{status: 201, body: `{"id":9,"actor":"owner","client_host":"desk","created_at":"2026-10-19T01:21:10.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"token":"` + loginSecret + `"}`})
+	e.srv.on("GET", "/v1/actors/me", canned{body: `{"id":"worker1","kind":"agent"}`})
+
+	if code := e.run("login"); code != 0 {
+		t.Fatalf("login default owner: code=%d stderr=%s", code, e.stderr)
+	}
+	if got := strings.TrimSpace(e.srv.reqs[0].Body); got != `{"actor":"owner","client_host":"desk"}` {
+		t.Errorf("device authorization body = %s", got)
+	}
+	cfg, err := loadConfig(e.app.ConfigPath)
+	want := Config{CurrentContext: "default", Contexts: map[string]ContextConfig{"default": {Token: loginSecret, Tokens: map[string]string{"owner": loginSecret}}}}
+	if err != nil || !reflect.DeepEqual(cfg, want) {
+		t.Errorf("config = %+v %v, want %+v", cfg, err, want)
+	}
+
+	// After one login, any agent actor reuses the shared token without separate login.
+	for _, actor := range []string{"worker1", "claude", "codex"} {
+		if code := e.run("--actor", actor, "whoami"); code != 0 {
+			t.Fatalf("--actor %s whoami: code=%d stderr=%s", actor, code, e.stderr)
+		}
+		req := e.srv.last()
+		if req.Header.Get("Authorization") != "Bearer "+loginSecret || req.Header.Get("X-Actor") != actor {
+			t.Errorf("actor=%s headers=%v", actor, req.Header)
+		}
+	}
+}
+
 func TestLoginUsageErrors(t *testing.T) {
 	for name, tc := range map[string]struct {
 		prep func(e *loginEnv)
 		args []string
 		want string
 	}{
-		"no actor":           {func(e *loginEnv) { delete(e.env, "AGB_ACTOR") }, []string{"login"}, "AGB_ACTOR"},
 		"no server address":  {func(e *loginEnv) { delete(e.env, "AGB_URL") }, []string{"login"}, "AGB_URL"},
 		"a bad actor":        {func(e *loginEnv) { e.env["AGB_ACTOR"] = "Codex" }, []string{"login"}, "행위자 ID 형식"},
 		"a positional value": {nil, []string{"login", "now"}, "인자가 너무 많습니다"},
@@ -476,7 +505,7 @@ func TestLoginKeepsTheRestOfTheConfig(t *testing.T) {
 		CurrentContext: "default",
 		Contexts: map[string]ContextConfig{
 			"default": {
-				URL: "http://file:1", Token: "shared-file-token", Actor: "owner",
+				URL: "http://file:1", Token: loginSecret, Actor: "owner",
 				Tokens: map[string]string{"claude": "agb_claude-token", "codex": loginSecret},
 			},
 		},
@@ -506,7 +535,7 @@ func TestLoginKeepsTokensSavedMeanwhile(t *testing.T) {
 	want := Config{
 		CurrentContext: "default",
 		Contexts: map[string]ContextConfig{
-			"default": {Token: "shared-file-token", Tokens: map[string]string{"gemini": "agb_gemini-token", "claude": "agb_claude-token", "codex": loginSecret}},
+			"default": {Token: loginSecret, Tokens: map[string]string{"gemini": "agb_gemini-token", "claude": "agb_claude-token", "codex": loginSecret}},
 		},
 	}
 	if cfg, _ := loadConfig(e.app.ConfigPath); !reflect.DeepEqual(cfg, want) {

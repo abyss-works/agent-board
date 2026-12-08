@@ -20,6 +20,7 @@ type Client struct {
 	BaseURL    string
 	Token      string
 	Actor      string
+	User       string // optional user attribution sent in X-User
 	SessionID  string
 	ClientHost string
 	Model      string // optional execution model sent in X-Model
@@ -106,8 +107,13 @@ func (c *Client) send(ctx context.Context, method, path string, body any, extra 
 		return nil, err
 	}
 	if authenticated {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+		if c.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		}
 		req.Header.Set("X-Actor", c.Actor)
+		if c.User != "" {
+			req.Header.Set("X-User", c.User)
+		}
 		req.Header.Set("X-Session-Id", c.SessionID)
 		req.Header.Set("X-Client-Host", c.ClientHost)
 		if c.Model != "" {
@@ -177,8 +183,13 @@ func (c *Client) Stream(ctx context.Context, path string, extra http.Header) (*h
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if c.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
 	req.Header.Set("X-Actor", c.Actor)
+	if c.User != "" {
+		req.Header.Set("X-User", c.User)
+	}
 	req.Header.Set("X-Session-Id", c.SessionID)
 	req.Header.Set("X-Client-Host", c.ClientHost)
 	if c.Model != "" {

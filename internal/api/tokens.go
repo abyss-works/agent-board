@@ -60,9 +60,9 @@ func (h *handler) exchangeToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, h.deviceError(r, err))
 		return
 	}
-	a, ok := h.actor(d.actor)
-	if !ok {
-		writeError(w, errActorNotRegistered)
+	a, err := h.resolveOrRegisterActor(r.Context(), d.actor, model.ActorAgent)
+	if err != nil {
+		writeError(w, h.storeError(r, err))
 		return
 	}
 	if !a.Active {
@@ -141,7 +141,7 @@ func (h *handler) revokeToken(w http.ResponseWriter, r *http.Request) {
 // of its own actor.
 func (h *handler) revokeCurrentToken(w http.ResponseWriter, r *http.Request) {
 	cred := credentialFrom(r.Context())
-	if cred.shared || cred.isUserSession {
+	if cred.shared || cred.isUserSession || cred.noAuth {
 		writeError(w, errSharedToken)
 		return
 	}

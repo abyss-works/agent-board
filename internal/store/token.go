@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -34,6 +35,14 @@ type TokenInput struct {
 func hashToken(secret string) string {
 	sum := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(sum[:])
+}
+
+func newDirectTokenSecret() (string, error) {
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return model.TokenPrefix + hex.EncodeToString(b[:]), nil
 }
 
 const tokenCols = `t.id, t.actor_id, t.client_host, t.created_at, t.created_by, t.last_used_at, t.revoked_at, t.revoked_by, t.revoked_session, t.revoked_host`
@@ -147,6 +156,63 @@ func (s *Store) CreateTokenReplacing(ctx context.Context, in TokenInput) (*model
 		return nil, nil, err
 	}
 	return tok, revokedIDs, nil
+}
+
+// IssueDirectToken generates an agb_<48hex> bearer token, stores its SHA-256
+// hash in the token table without requiring a device authorization code, and
+// returns the stored token metadata together with the one-time secret.
+func (s *Store) IssueDirectToken(ctx context.Context, actor, clientHost, createdBy string) (model.IssuedToken, error) {
+	if !model.ValidActorID(actor) {
+		return model.IssuedToken{}, &model.ValidationError{Fields: []model.FieldError{
+			{Field: "actor", Message: "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다."},
+		}}
+	}
+	if createdBy == "" {
+		createdBy = actor
+	} else if !model.ValidActorID(createdBy) {
+		return model.IssuedToken{}, &model.ValidationError{Fields: []model.FieldError{
+			{Field: "created_by", Message: "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다."},
+		}}
+	}
+	secret, err := newDirectTokenSecret()
+	if err != nil {
+		return model.IssuedToken{}, err
+	}
+	now := s.stamp().String()
+	var id int64
+	err = s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`insert or ignore into actor(id, kind, created_at) values (?, 'agent', ?)`,
+			actor, now,
+		); err != nil {
+			return err
+		}
+		if createdBy != actor {
+			if _, err := tx.ExecContext(ctx,
+				`insert or ignore into actor(id, kind, created_at) values (?, 'agent', ?)`,
+				createdBy, now,
+			); err != nil {
+				return err
+			}
+		}
+		res, err := tx.ExecContext(ctx,
+			`insert into token(actor_id, client_host, token_hash, created_at, created_by) values (?, ?, ?, ?, ?)`,
+			actor, clientHost, hashToken(secret), now, createdBy,
+		)
+		if err != nil {
+			return err
+		}
+		id, err = res.LastInsertId()
+		return err
+	})
+	if err != nil {
+		return model.IssuedToken{}, err
+	}
+	tok, err := getToken(ctx, s.db, id)
+	if err != nil {
+		return model.IssuedToken{}, err
+	}
+	return model.IssuedToken{Token: *tok, Secret: secret}, nil
 }
 
 // AuthenticateToken finds the active token whose secret is given, or returns

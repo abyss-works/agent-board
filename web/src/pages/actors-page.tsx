@@ -439,7 +439,8 @@ export function ActorsPage() {
   const [pendingActorId, setPendingActorId] = useState<string | null>(null)
 
   const passkeySupported = isPasskeySupported()
-  const showUnregisteredBadge = Boolean(authSession && !authSession.local_mode && !authSession.has_passkey)
+  const isNoAuth = authSession?.auth_mode === 'none' || authSession?.local_mode === true
+  const showUnregisteredBadge = Boolean(authSession && !isNoAuth && !authSession.has_passkey)
 
   const toggleIncludeInactive = () => {
     const next = new URLSearchParams(params)
@@ -620,7 +621,7 @@ export function ActorsPage() {
           <div className="mb-3">
             <h3 className="text-xs font-semibold">행위자 등록</h3>
             <p className="mt-0.5 text-[0.6875rem] text-muted-foreground">
-              새 에이전트는 여기에서 먼저 등록한 뒤 기기 승인을 진행해야 합니다. ID는 영문 소문자와 숫자 1~32자입니다.
+              새 에이전트는 첫 요청 시 자동 등록되며, 여기서 미리 등록하거나 비활성화할 수 있습니다. ID는 영문 소문자와 숫자 1~32자입니다.
             </p>
           </div>
           <form onSubmit={handleCreate} className="flex flex-wrap items-end gap-3">

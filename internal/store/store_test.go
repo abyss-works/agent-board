@@ -871,6 +871,70 @@ func TestEnsureAgentActorAndListActors(t *testing.T) {
 	}
 }
 
+func TestEnsureActorIfAbsent(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+
+	// Seed an existing user actor first.
+	if err := s.EnsureActors(ctx, []model.Actor{
+		{ID: "owner", Kind: model.ActorUser},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Existing user row must never be overwritten when called with ActorAgent.
+	existing, err := s.EnsureActorIfAbsent(ctx, "owner", model.ActorAgent)
+	if err != nil {
+		t.Fatalf("EnsureActorIfAbsent(owner, agent): %v", err)
+	}
+	if existing.ID != "owner" || existing.Kind != model.ActorUser || !existing.Active {
+		t.Errorf("existing user actor = %+v, want ID=owner Kind=user Active=true", existing)
+	}
+
+	// Absent actor is inserted with requested kind and returned.
+	agent, err := s.EnsureActorIfAbsent(ctx, "worker1", model.ActorAgent)
+	if err != nil {
+		t.Fatalf("EnsureActorIfAbsent(worker1, agent): %v", err)
+	}
+	if agent.ID != "worker1" || agent.Kind != model.ActorAgent || !agent.Active {
+		t.Errorf("new agent actor = %+v, want ID=worker1 Kind=agent Active=true", agent)
+	}
+
+	// Repeat call with different kind keeps the stored agent kind.
+	again, err := s.EnsureActorIfAbsent(ctx, "worker1", model.ActorUser)
+	if err != nil {
+		t.Fatalf("repeat EnsureActorIfAbsent(worker1, user): %v", err)
+	}
+	if again.ID != "worker1" || again.Kind != model.ActorAgent || !again.Active {
+		t.Errorf("repeat actor = %+v, want ID=worker1 Kind=agent Active=true", again)
+	}
+
+	// New user actor is also supported.
+	user2, err := s.EnsureActorIfAbsent(ctx, "alice", model.ActorUser)
+	if err != nil {
+		t.Fatalf("EnsureActorIfAbsent(alice, user): %v", err)
+	}
+	if user2.ID != "alice" || user2.Kind != model.ActorUser || !user2.Active {
+		t.Errorf("new user actor = %+v, want ID=alice Kind=user Active=true", user2)
+	}
+
+	// Invalid actor ID and invalid kind return *model.ValidationError.
+	for _, badID := range []string{"", "BadActor", "bad-actor"} {
+		_, err := s.EnsureActorIfAbsent(ctx, badID, model.ActorAgent)
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || len(ve.Fields) != 1 || ve.Fields[0].Field != "actor" {
+			t.Errorf("EnsureActorIfAbsent(%q) err = %v, want *model.ValidationError on actor", badID, err)
+		}
+	}
+	{
+		_, err := s.EnsureActorIfAbsent(ctx, "validid", model.ActorKind("robot"))
+		var ve *model.ValidationError
+		if !errors.As(err, &ve) || len(ve.Fields) != 1 || ve.Fields[0].Field != "kind" {
+			t.Errorf("EnsureActorIfAbsent(invalid kind) err = %v, want *model.ValidationError on kind", err)
+		}
+	}
+}
+
 func TestFTS5Available(t *testing.T) {
 	s := openTest(t)
 	if _, err := s.db.Exec("insert into issue_fts(issue_fts) values ('rebuild')"); err != nil {
