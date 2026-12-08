@@ -582,7 +582,7 @@ func TestDocuments(t *testing.T) {
 			{"GET", documentPath(p.Key, nBare)},
 			{"GET", "/v1/projects/" + p.Key + "/documents"},
 			{"GET", "/v1/documents"},
-			{"PUT", documentPath(p.Key, "2026-10-22-0900-report-nobody.md")},
+			{"PUT", documentPath(p.Key, "2026-10-22-0900-report-refused.md")},
 		}
 		body := []byte(`{"content":"x"}`)
 		for _, tg := range targets {
@@ -605,27 +605,23 @@ func TestDocuments(t *testing.T) {
 				wantError(t, send(t, tg.method, tg.path, raw, h), 400, "bad_request")
 			}
 			h := good.Clone()
-			h.Set("X-Actor", "nobody")
-			e := wantError(t, send(t, tg.method, tg.path, raw, h), 422, "validation_failed")
-			if !e.hasField("actor") || !e.hasReason("actor_not_registered") {
-				t.Errorf("%s %s unknown actor details = %+v", tg.method, tg.path, e.Error.Details)
-			}
-			// An agent works with its own token and not with the shared one.
-			h = good.Clone()
-			h.Set("X-Actor", "claude")
-			wantError(t, send(t, tg.method, tg.path, raw, h), 403, "forbidden")
+			h.Set("X-Actor", "Bad_Actor")
+			wantError(t, send(t, tg.method, tg.path, raw, h), 400, "bad_request")
 		}
 		// Nothing of the refused puts was stored.
-		wantError(t, owner.do(t, "GET", documentPath(p.Key, "2026-10-22-0900-report-nobody.md"), nil), 404, "not_found")
-		for _, agent := range []string{"claude", "codex"} {
+		wantError(t, owner.do(t, "GET", documentPath(p.Key, "2026-10-22-0900-report-refused.md"), nil), 404, "not_found")
+		// A single shared token can write and read documents under multiple X-Actor names,
+		// including a newly auto-registered agent, separating created_by per actor.
+		autoDocAgent := "docbot" + strings.ToLower(runID)
+		for _, agent := range []string{"claude", "codex", autoDocAgent} {
 			ag := as(agent)
 			name := fmt.Sprintf("2026-10-22-0900-report-by-%s.md", agent)
-			d := decodeAs[document](t, putDocument(t, ag, p.Key, name, "history", documentText("report", "", "", "", "본문")), 201)
+			d := decodeAs[document](t, ag.do(t, "PUT", documentPath(p.Key, name), documentBody(name, "history", documentText("report", "", "", "", "본문")), withSecret(token)), 201)
 			if d.CreatedBy != agent {
 				t.Errorf("created_by = %q, want %q", d.CreatedBy, agent)
 			}
-			expect(t, ag.do(t, "GET", documentPath(p.Key, name), nil), 200)
-			expect(t, ag.do(t, "GET", "/v1/documents?project="+p.Key, nil), 200)
+			expect(t, ag.do(t, "GET", documentPath(p.Key, name), nil, withSecret(token)), 200)
+			expect(t, ag.do(t, "GET", "/v1/documents?project="+p.Key, nil, withSecret(token)), 200)
 		}
 	})
 }
