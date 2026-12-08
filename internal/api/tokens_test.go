@@ -113,72 +113,55 @@ func wantErr(t *testing.T, rec *httptest.ResponseRecorder, status int, code, rea
 	return b
 }
 
-func TestSharedTokenIsForUserActorsOnly(t *testing.T) {
+func TestSharedTokenWorksForAllValidActors(t *testing.T) {
 	e := newEnvWith(t, loginActors, nil)
-	for _, actor := range []string{"owner", "boss"} {
-		if rec := e.do(t, "GET", "/v1/actors/me", "", map[string]string{"X-Actor": actor}); rec.Code != 200 {
-			t.Errorf("shared token as %s: %d %s", actor, rec.Code, rec.Body.String())
-		}
-	}
-	for _, actor := range []string{"claude", "codex"} {
+	for _, actor := range []string{"owner", "boss", "claude", "codex", "gemini"} {
 		rec := e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": actor})
-		b := wantErr(t, rec, 403, "forbidden", "actor_mismatch")
-		if b.Error.Details[0].Field != "X-Actor" {
-			t.Errorf("%s: details = %+v", actor, b.Error.Details)
+		if rec.Code != 200 {
+			t.Errorf("shared token as %s: %d %s", actor, rec.Code, rec.Body.String())
+			continue
+		}
+		var me model.Actor
+		decodeJSON(t, rec, &me)
+		if me.ID != actor {
+			t.Errorf("shared token as %s: me = %+v", actor, me)
 		}
 		lg := e.lastLog(t)
-		if lg["reject"] != "actor_mismatch" || lg["status"] != float64(403) || lg["actor"] != actor {
-			t.Errorf("%s: log = %v", actor, lg)
-		}
 		if _, ok := lg["token_id"]; ok {
 			t.Errorf("%s: a shared token has no token_id: %v", actor, lg)
 		}
 	}
-	// The check comes after the trace headers and before the path.
-	if rec := e.do(t, "GET", "/v1/nope", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}); rec.Code != 403 {
-		t.Errorf("unknown path with a mismatching actor: %d, want 403 before 404", rec.Code)
+	if rec := e.do(t, "GET", "/v1/nope", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude"}); rec.Code != 404 {
+		t.Errorf("unknown path with shared token: %d, want 404", rec.Code)
 	}
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "gemini"}), 422, "validation_failed", model.ReasonActorNotRegistered)
 	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"Authorization": "Bearer " + testToken, "X-Actor": "claude", "X-Session-Id": "-"}), 400, "bad_request", "missing_header")
 }
 
-func TestActorTokenIsBoundToItsActor(t *testing.T) {
+func TestActorTokenWorksForAnyValidActor(t *testing.T) {
 	e := newEnvWith(t, loginActors, nil)
 	claude := e.login(t, "claude", "desk", "owner")
 	codex := e.login(t, "codex", "desk", "owner")
 
-	rec := e.do(t, "GET", "/v1/actors/me", "", withToken(claude.Secret, "claude"))
-	var me model.Actor
-	decodeJSON(t, rec, &me)
-	if rec.Code != 200 || me.ID != "claude" {
-		t.Fatalf("claude with its own token: %d %s", rec.Code, rec.Body.String())
-	}
-	if lg := e.lastLog(t); lg["token_id"] != float64(claude.ID) {
-		t.Errorf("log token_id = %v, want %d: %v", lg["token_id"], claude.ID, lg)
-	}
-
-	for _, actor := range []string{"owner", "boss", "codex"} {
+	for _, actor := range []string{"claude", "owner", "boss", "codex", "gemini"} {
 		rec := e.do(t, "GET", "/v1/actors/me", "", withToken(claude.Secret, actor))
-		b := wantErr(t, rec, 403, "forbidden", "actor_mismatch")
-		if b.Error.Details[0].Field != "X-Actor" {
-			t.Errorf("claude's token as %s: details = %+v", actor, b.Error.Details)
+		var me model.Actor
+		decodeJSON(t, rec, &me)
+		if rec.Code != 200 || me.ID != actor {
+			t.Fatalf("claude token as %s: %d %s", actor, rec.Code, rec.Body.String())
 		}
-		lg := e.lastLog(t)
-		// The token authenticated, so the rejected request still names it.
-		if lg["reject"] != "actor_mismatch" || lg["status"] != float64(403) || lg["token_id"] != float64(claude.ID) || lg["actor"] != actor {
-			t.Errorf("claude's token as %s: log = %v", actor, lg)
+		if lg := e.lastLog(t); lg["token_id"] != float64(claude.ID) || lg["actor"] != actor {
+			t.Errorf("claude token as %s: log = %v", actor, lg)
 		}
 	}
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(codex.Secret, "claude")), 403, "forbidden", "actor_mismatch")
+	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(codex.Secret, "claude")); rec.Code != 200 {
+		t.Errorf("codex token as claude: %d %s", rec.Code, rec.Body.String())
+	}
 
-	// Order: trace headers, then the actor, then the path.
-	wantErr(t, e.do(t, "GET", "/v1/nope", "", withToken(claude.Secret, "codex")), 403, "forbidden", "actor_mismatch")
 	missing := withToken(claude.Secret, "codex")
 	missing["X-Session-Id"] = "-"
 	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", missing), 400, "bad_request", "missing_header")
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(claude.Secret, "gemini")), 422, "validation_failed", model.ReasonActorNotRegistered)
 	if rec := e.do(t, "GET", "/v1/nope", "", withToken(claude.Secret, "claude")); rec.Code != 404 {
-		t.Errorf("unknown path with the right actor: %d", rec.Code)
+		t.Errorf("unknown path with actor token: %d", rec.Code)
 	}
 }
 
@@ -320,11 +303,14 @@ func TestCreateDeviceAuthorizationRules(t *testing.T) {
 	post := func(body string) *httptest.ResponseRecorder {
 		return e.anon(t, "POST", "/v1/device-authorizations", body)
 	}
+	// User actors and unregistered valid actor IDs are allowed for device authorization.
+	if rec := post(`{"actor":"owner","client_host":"desk"}`); rec.Code != 201 {
+		t.Errorf("user actor device auth: %d %s", rec.Code, rec.Body.String())
+	}
 	for name, c := range map[string]struct {
 		body   string
 		fields []string
 	}{
-		"user actor":              {`{"actor":"owner","client_host":"desk"}`, []string{"actor"}},
 		"invalid actor format":    {`{"actor":"Bad_Actor","client_host":"desk"}`, []string{"actor"}},
 		"invalid actor hyphen":    {`{"actor":"bad-actor","client_host":"desk"}`, []string{"actor"}},
 		"invalid actor uppercase": {`{"actor":"Gemini","client_host":"desk"}`, []string{"actor"}},
@@ -332,7 +318,7 @@ func TestCreateDeviceAuthorizationRules(t *testing.T) {
 		"bad host":                {`{"actor":"claude","client_host":"my host"}`, []string{"client_host"}},
 		"empty host":              {`{"actor":"claude","client_host":""}`, []string{"client_host"}},
 		"long host":               {`{"actor":"claude","client_host":"` + strings.Repeat("h", 65) + `"}`, []string{"client_host"}},
-		"both wrong":              {`{"actor":"owner","client_host":""}`, []string{"actor", "client_host"}},
+		"both wrong":              {`{"actor":"Bad_Actor","client_host":""}`, []string{"actor", "client_host"}},
 		"nothing":                 {`{}`, []string{"actor", "client_host"}},
 		"null fields":             {`{"actor":null,"client_host":null}`, []string{"actor", "client_host"}},
 		"missing host only":       {`{"actor":"claude"}`, []string{"client_host"}},
@@ -425,10 +411,14 @@ func TestGetDeviceAuthorization(t *testing.T) {
 	}
 	wantErr(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode+"?x=1", "", owner), 400, "bad_request", "")
 
-	// Agents may not read it, with a token of their own or with the shared token.
+	// Authenticated agent or shared-token callers may read it; unauthenticated or missing trace headers fail.
 	claude := e.login(t, "claude", "desk", "owner")
-	wantErr(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", withToken(claude.Secret, "claude")), 403, "forbidden", "user_only")
-	wantErr(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", withToken(testToken, "claude")), 403, "forbidden", "actor_mismatch")
+	if rec := e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", withToken(claude.Secret, "claude")); rec.Code != 200 {
+		t.Errorf("agent token GET device auth: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", withToken(testToken, "claude")); rec.Code != 200 {
+		t.Errorf("shared token as claude GET device auth: %d %s", rec.Code, rec.Body.String())
+	}
 	wantErr(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", map[string]string{"Authorization": "-"}), 401, "unauthorized", "")
 	wantErr(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", map[string]string{"X-Actor": "-"}), 400, "bad_request", "missing_header")
 
@@ -444,13 +434,15 @@ func TestDecideDeviceAuthorization(t *testing.T) {
 	decide := func(code, body string, actor string) *httptest.ResponseRecorder {
 		return e.do(t, "PATCH", "/v1/device-authorizations/"+code, body, map[string]string{"X-Actor": actor})
 	}
-	// An agent cannot approve its own request, nor anyone's.
-	wantErr(t, e.do(t, "PATCH", "/v1/device-authorizations/"+g.UserCode, `{"status":"approved"}`, withToken(claude.Secret, "claude")), 403, "forbidden", "user_only")
-	wantErr(t, e.do(t, "PATCH", "/v1/device-authorizations/"+g.UserCode, `{"status":"approved"}`, withToken(testToken, "codex")), 403, "forbidden", "actor_mismatch")
+	// An authenticated agent token can also approve a device authorization.
+	agentGrant := e.startLogin(t, "codex", "agent-pc")
+	if rec := e.do(t, "PATCH", "/v1/device-authorizations/"+agentGrant.UserCode, `{"status":"approved"}`, withToken(claude.Secret, "claude")); rec.Code != 200 {
+		t.Fatalf("agent approve: %d %s", rec.Code, rec.Body.String())
+	}
 	var d model.DeviceAuthorization
 	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", map[string]string{"X-Actor": "owner"}), &d)
 	if d.Status != model.DevicePending {
-		t.Fatalf("a rejected decision changed the request: %+v", d)
+		t.Fatalf("unrelated decision changed g: %+v", d)
 	}
 
 	// Invalid decisions change nothing.
@@ -567,11 +559,13 @@ func TestExchangeTokenFlow(t *testing.T) {
 		}
 	}
 
-	// The token works for its actor and for nobody else.
+	// The token works for its actor and any other valid X-Actor.
 	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "codex")); rec.Code != 200 {
 		t.Errorf("the issued token: %d %s", rec.Code, rec.Body.String())
 	}
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "claude")), 403, "forbidden", "actor_mismatch")
+	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "claude")); rec.Code != 200 {
+		t.Errorf("the issued token as claude: %d %s", rec.Code, rec.Body.String())
+	}
 
 	// The request is gone with the exchange.
 	wantErr(t, e.exchange(t, g.DeviceCode), 400, "expired_token", "")
@@ -725,9 +719,13 @@ func TestListTokens(t *testing.T) {
 		wantErr(t, e.do(t, "GET", "/v1/tokens"+query, "", map[string]string{"X-Actor": "owner"}), 400, "bad_request", "invalid_query")
 	}
 
-	// Only a user lists tokens, and an agent cannot take the shared token for it.
-	wantErr(t, e.do(t, "GET", "/v1/tokens", "", withToken(a.Secret, "claude")), 403, "forbidden", "user_only")
-	wantErr(t, e.do(t, "GET", "/v1/tokens", "", withToken(testToken, "claude")), 403, "forbidden", "actor_mismatch")
+	// Authenticated callers may list tokens; missing credentials or X-Actor fail.
+	if rec := e.do(t, "GET", "/v1/tokens", "", withToken(a.Secret, "claude")); rec.Code != 200 {
+		t.Errorf("agent token list tokens: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.do(t, "GET", "/v1/tokens", "", withToken(testToken, "claude")); rec.Code != 200 {
+		t.Errorf("shared token as claude list tokens: %d %s", rec.Code, rec.Body.String())
+	}
 	wantErr(t, e.do(t, "GET", "/v1/tokens", "", map[string]string{"Authorization": "-"}), 401, "unauthorized", "")
 	wantErr(t, e.do(t, "GET", "/v1/tokens", "", map[string]string{"X-Actor": "-"}), 400, "bad_request", "missing_header")
 }
@@ -738,11 +736,13 @@ func TestRevokeToken(t *testing.T) {
 	claude := e.login(t, "claude", "desk", "owner")
 	path := fmt.Sprintf("/v1/tokens/%d", tok.ID)
 
-	// An agent cannot revoke, not even its own token by id.
-	wantErr(t, e.do(t, "DELETE", path, "", withToken(claude.Secret, "claude")), 403, "forbidden", "user_only")
-	wantErr(t, e.do(t, "DELETE", fmt.Sprintf("/v1/tokens/%d", claude.ID), "", withToken(claude.Secret, "claude")), 403, "forbidden", "user_only")
+	// An authenticated agent token can revoke tokens by id (boundary 5 removed).
+	extra := e.login(t, "codex", "laptop", "owner")
+	if rec := e.do(t, "DELETE", fmt.Sprintf("/v1/tokens/%d", extra.ID), "", withToken(claude.Secret, "claude")); rec.Code != 200 {
+		t.Fatalf("agent revoke by id: %d %s", rec.Code, rec.Body.String())
+	}
 	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(tok.Secret, "codex")); rec.Code != 200 {
-		t.Fatalf("a refused revocation revoked the token: %d", rec.Code)
+		t.Fatalf("unrelated token was revoked: %d", rec.Code)
 	}
 
 	rec := e.do(t, "DELETE", path, "", map[string]string{"X-Actor": "boss"})
@@ -799,11 +799,11 @@ func TestRevokeCurrentToken(t *testing.T) {
 	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(other.Secret, "claude")); rec.Code != 200 {
 		t.Errorf("another token: %d", rec.Code)
 	}
-	// The name of the token is not a way around the actor check.
-	wantErr(t, e.do(t, "DELETE", "/v1/tokens/current", "", withToken(other.Secret, "codex")), 403, "forbidden", "actor_mismatch")
-	if rec := e.do(t, "GET", "/v1/actors/me", "", withToken(other.Secret, "claude")); rec.Code != 200 {
-		t.Errorf("a mismatching revocation revoked the token: %d", rec.Code)
+	// Revoking current with a different X-Actor still revokes the carried token.
+	if rec := e.do(t, "DELETE", "/v1/tokens/current", "", withToken(other.Secret, "codex")); rec.Code != 200 {
+		t.Fatalf("revoke current with different X-Actor: %d %s", rec.Code, rec.Body.String())
 	}
+	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", withToken(other.Secret, "claude")), 401, "unauthorized", "")
 }
 
 func TestTokenRoutes(t *testing.T) {
@@ -894,7 +894,7 @@ func TestReplacedTokenKeepsTheSessionAndDeviceOfTheApproval(t *testing.T) {
 	t.Error("the first token was not revoked")
 }
 
-func TestDeviceAuthorizationRequiresPreregisteredActor(t *testing.T) {
+func TestDeviceAuthorizationAutoRegistersActor(t *testing.T) {
 	clock := newFakeClock()
 	e := newEnvWith(t, loginActors, func(o *Options) { o.Now = clock.Now })
 	e.st.SetClock(clock.Now)
@@ -912,21 +912,12 @@ func TestDeviceAuthorizationRequiresPreregisteredActor(t *testing.T) {
 		t.Fatalf("existing agent denied new_actor = true, want false")
 	}
 
-	// Unregistered agent is rejected on device authorization and never auto-registered.
-	wantErr(t, e.anon(t, "POST", "/v1/device-authorizations", `{"actor":"newbot","client_host":"desk-1"}`),
-		422, "validation_failed", model.ReasonActorNotRegistered)
-	wantErr(t, e.do(t, "GET", "/v1/actors/me", "", map[string]string{"X-Actor": "newbot"}),
-		422, "validation_failed", model.ReasonActorNotRegistered)
-
-	// Registering the agent via POST /v1/actors allows device authorization immediately.
-	if rec := e.do(t, "POST", "/v1/actors", `{"id":"newbot","kind":"agent"}`, owner); rec.Code != 201 {
-		t.Fatalf("register newbot: %d %s", rec.Code, rec.Body.String())
-	}
+	// Unregistered agent can start device authorization and is auto-registered upon approval.
 	g := e.startLogin(t, "newbot", "desk-1")
 	var pendingView model.DeviceAuthorization
 	decodeJSON(t, e.do(t, "GET", "/v1/device-authorizations/"+g.UserCode, "", owner), &pendingView)
 	if pendingView.NewActor || pendingView.Actor != "newbot" || pendingView.Status != model.DevicePending {
-		t.Fatalf("preregistered pending = %+v, want pending with new_actor=false", pendingView)
+		t.Fatalf("pending = %+v, want pending with new_actor=false", pendingView)
 	}
 	var approved model.DeviceAuthorization
 	rec := e.decide(t, g.UserCode, "approved", "owner")
@@ -934,8 +925,8 @@ func TestDeviceAuthorizationRequiresPreregisteredActor(t *testing.T) {
 		t.Fatalf("approve newbot: %d %s", rec.Code, rec.Body.String())
 	}
 	decodeJSON(t, rec, &approved)
-	if approved.NewActor || approved.Status != model.DeviceApproved {
-		t.Fatalf("approved = %+v, want status=approved, new_actor=false", approved)
+	if !approved.NewActor || approved.Status != model.DeviceApproved {
+		t.Fatalf("approved = %+v, want status=approved, new_actor=true", approved)
 	}
 
 	// Token exchange works, and the registered actor can use APIs immediately.

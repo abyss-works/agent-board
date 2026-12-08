@@ -369,10 +369,11 @@ func (h *handler) patchDeviceAuthorization(w http.ResponseWriter, r *http.Reques
 		writeError(w, h.deviceError(r, err))
 		return
 	}
-	a, ok := h.actor(actor)
-	if !ok {
+	_, existed := h.actor(actor)
+	a, err := h.resolveOrRegisterActor(r.Context(), actor, model.ActorAgent)
+	if err != nil {
 		h.devices.cancelApprove(code)
-		writeError(w, errActorNotRegistered)
+		writeError(w, h.webAuthStoreError(r, err))
 		return
 	}
 	if !a.Active {
@@ -380,12 +381,13 @@ func (h *handler) patchDeviceAuthorization(w http.ResponseWriter, r *http.Reques
 		writeError(w, errActorInactive)
 		return
 	}
-	if a.Kind == model.ActorUser {
-		h.devices.cancelApprove(code)
-		writeError(w, validationFailed([]Detail{{Field: "actor", Message: "user 종류 행위자는 기기 승인 로그인을 쓸 수 없습니다."}}))
-		return
+	approver := TraceFrom(r.Context())
+	if approver.UserID != "" {
+		approver.Actor = approver.UserID
+	} else if primary, ok := h.primaryUserActor(); ok {
+		approver.Actor = primary
 	}
-	d, err := h.devices.finishApprove(code, TraceFrom(r.Context()), false)
+	d, err := h.devices.finishApprove(code, approver, !existed)
 	if err != nil {
 		writeError(w, h.deviceError(r, err))
 		return

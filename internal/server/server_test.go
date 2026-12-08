@@ -184,34 +184,8 @@ func TestServerPersistsRegisteredActorAcrossRestart(t *testing.T) {
 	}
 	base1 := "http://" + addr1
 
-	// Unregistered agent is blocked on device authorization.
+	// Unregistered agent can start device authorization and is auto-registered upon approval.
 	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 422 {
-		t.Fatalf("unregistered device auth = %d, want 422", resp.StatusCode)
-	}
-
-	// Register "newbot" via POST /v1/actors as owner.
-	regReq, _ := http.NewRequest("POST", base1+"/v1/actors", bytes.NewBufferString(`{"id":"newbot","kind":"agent"}`))
-	regReq.Header.Set("Content-Type", "application/json")
-	regReq.Header.Set("Authorization", "Bearer "+testToken)
-	regReq.Header.Set("X-Actor", "owner")
-	regReq.Header.Set("X-Session-Id", "s1")
-	regReq.Header.Set("X-Client-Host", "h1")
-	resp, err = http.DefaultClient.Do(regReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 201 {
-		t.Fatalf("POST /v1/actors = %d, want 201", resp.StatusCode)
-	}
-
-	// Start device authorization for registered agent "newbot".
-	resp, err = http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,14 +348,14 @@ func TestPostgresServerPersistsActorRegistryAndDeactivationAcrossRestart(t *test
 	}
 	base1 := "http://" + addr1
 
-	// Unregistered agent is blocked on device authorization.
-	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"newbot","client_host":"desk"}`))
+	// Unregistered agent can start device authorization (boundary 4 removed).
+	resp, err := http.Post(base1+"/v1/device-authorizations", "application/json", bytes.NewBufferString(`{"actor":"autobot","client_host":"desk"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 422 {
-		t.Fatalf("unregistered device auth = %d, want 422", resp.StatusCode)
+	if resp.StatusCode != 201 {
+		t.Fatalf("unregistered device auth = %d, want 201", resp.StatusCode)
 	}
 
 	// Register "newbot" and deactivate "worker".
@@ -477,5 +451,92 @@ func TestPostgresServerPersistsActorRegistryAndDeactivationAcrossRestart(t *test
 	}
 	if !foundInactiveWorker {
 		t.Errorf("worker(active=false) missing from GET /v1/actors?include_inactive=true: %+v", allList.Items)
+	}
+}
+
+func TestServerAuthModeNoneSkipsInitialSetupLinkAndAllowsUnauthenticatedAPI(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		Addr:      "127.0.0.1:0",
+		DataDir:   filepath.Join(dir, "data"),
+		AuthMode:  config.AuthModeNone,
+		Token:     "",
+		LocalMode: false,
+		Actors:    []model.Actor{{ID: "owner", Kind: model.ActorUser}},
+	}
+	logs := &bytes.Buffer{}
+	srv, err := New(cfg, Options{Version: "t", Logger: slog.New(slog.NewJSONHandler(logs, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	// Initial setup link must be skipped when AuthMode == "none".
+	hasSetup, err := srv.store.HasActiveSetupLink(context.Background(), time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasSetup {
+		t.Fatal("HasActiveSetupLink = true, want false in AuthModeNone")
+	}
+	if strings.Contains(logs.String(), "initial web setup link ready") {
+		t.Fatalf("setup link log emitted in AuthModeNone: %s", logs.String())
+	}
+
+	// GET /v1/auth/session reports authenticated=true, actor="owner", needs_setup=false, auth_mode="none".
+	resp, err := http.Get("http://" + addr + "/v1/auth/session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sess map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&sess); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || sess["authenticated"] != true || sess["actor"] != "owner" || sess["needs_setup"] != false || sess["auth_mode"] != config.AuthModeNone {
+		t.Fatalf("auth/session = %d %+v", resp.StatusCode, sess)
+	}
+
+	// Unauthenticated GET /v1/actors/me without X-Actor succeeds and defaults to owner.
+	req, _ := http.NewRequest("GET", "http://"+addr+"/v1/actors/me", nil)
+	req.Header.Set("X-Session-Id", "s1")
+	req.Header.Set("X-Client-Host", "h1")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var me model.Actor
+	if err := json.NewDecoder(resp2.Body).Decode(&me); err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 || me.ID != "owner" {
+		t.Fatalf("unauthenticated actors/me = %d %+v", resp2.StatusCode, me)
+	}
+
+	// POST /v1/auth/tokens succeeds in AuthModeNone without Authorization.
+	tokReq, _ := http.NewRequest("POST", "http://"+addr+"/v1/auth/tokens", bytes.NewBufferString(`{"actor":"bot1"}`))
+	tokReq.Header.Set("Content-Type", "application/json")
+	tokReq.Header.Set("X-Session-Id", "s1")
+	tokReq.Header.Set("X-Client-Host", "h1")
+	resp3, err := http.DefaultClient.Do(tokReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued model.IssuedToken
+	if err := json.NewDecoder(resp3.Body).Decode(&issued); err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	if resp3.StatusCode != 201 || issued.Actor != "bot1" || !strings.HasPrefix(issued.Secret, model.TokenPrefix) {
+		t.Fatalf("POST /v1/auth/tokens = %d %+v", resp3.StatusCode, issued)
 	}
 }

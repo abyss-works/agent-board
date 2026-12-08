@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/wsk0715/agent-board/internal/config"
 	"github.com/wsk0715/agent-board/internal/model"
 	"github.com/wsk0715/agent-board/internal/store"
 	pgstore "github.com/wsk0715/agent-board/internal/store/pg"
@@ -347,6 +348,7 @@ func (h *handler) registerPublicWebAuth(mux *http.ServeMux) {
 func (h *handler) registerProtectedWebAuth(mux *http.ServeMux) {
 	route(mux, "/v1/auth/session/upgrade", methods{"POST": h.userOnly(h.upgradeAuthSession)})
 	route(mux, "/v1/auth/links", methods{"POST": h.userOnly(h.createAuthLink)})
+	route(mux, "/v1/auth/tokens", methods{"POST": h.issueAuthToken})
 	route(mux, "/v1/auth/passkeys", methods{"GET": h.userOnly(h.listPasskeys)})
 	route(mux, "/v1/auth/passkey/register/begin", methods{"POST": h.userOnly(h.beginPasskeyRegister)})
 	route(mux, "/v1/auth/passkey/register/finish", methods{"POST": h.userOnly(h.finishPasskeyRegister)})
@@ -363,6 +365,7 @@ type authSessionResponse struct {
 	LocalMode        bool        `json:"local_mode"`
 	NeedsSetup       bool        `json:"needs_setup"`
 	PasskeyAvailable bool        `json:"passkey_available"`
+	AuthMode         string      `json:"auth_mode"`
 }
 
 func (h *handler) newRandomSecret(prefix string) (string, error) {
@@ -399,8 +402,10 @@ func (h *handler) primaryUserActor() (string, bool) {
 }
 
 func (h *handler) buildAuthSessionResponse(ctx context.Context, ws *model.WebSession, now time.Time) authSessionResponse {
+	authMode := h.authMode()
 	resp := authSessionResponse{
 		LocalMode: h.opts.LocalMode,
+		AuthMode:  authMode,
 	}
 	as := h.authStore()
 	if ws != nil {
@@ -417,13 +422,20 @@ func (h *handler) buildAuthSessionResponse(ctx context.Context, ws *model.WebSes
 				resp.HasPasskey = len(items) > 0
 			}
 		}
+	} else if authMode == config.AuthModeNone {
+		primaryUser, ok := h.primaryUserActor()
+		if !ok {
+			primaryUser = "owner"
+		}
+		resp.Authenticated = true
+		resp.Actor = &primaryUser
 	}
 	var hasAnyPasskey, hasAnySession bool
 	if as != nil {
 		hasAnyPasskey, hasAnySession, _ = as.HasAnyWebAuth(ctx, now)
 	}
 	resp.PasskeyAvailable = hasAnyPasskey
-	resp.NeedsSetup = !h.opts.LocalMode && !hasAnyPasskey && !hasAnySession
+	resp.NeedsSetup = authMode != config.AuthModeNone && !h.opts.LocalMode && !hasAnyPasskey && !hasAnySession
 	return resp
 }
 
@@ -864,6 +876,10 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if present && !null && strings.TrimSpace(reqActor) != "" {
 		target = strings.TrimSpace(reqActor)
+	} else if callerActor, ok := h.actor(caller); ok && callerActor.Kind == model.ActorAgent {
+		if primary, ok := h.primaryUserActor(); ok {
+			target = primary
+		}
 	}
 
 	ttl := model.DefaultAuthLinkTTL
@@ -885,9 +901,9 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 		ttl = time.Duration(ttlSeconds) * time.Second
 	}
 
-	a, ok := h.actor(target)
-	if !ok {
-		writeError(w, errActorNotRegistered)
+	a, err := h.resolveOrRegisterActor(r.Context(), target, model.ActorUser)
+	if err != nil {
+		writeError(w, h.webAuthStoreError(r, err))
 		return
 	}
 	if !a.Active {
@@ -907,22 +923,6 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 	if as == nil {
 		writeError(w, errInternal)
 		return
-	}
-	cred := credentialFrom(r.Context())
-	if !cred.shared && target != caller {
-		passkeys, err := as.ListActivePasskeys(r.Context(), target)
-		if err != nil {
-			writeError(w, h.webAuthStoreError(r, err))
-			return
-		}
-		if len(passkeys) > 0 {
-			writeError(w, forbidden("이미 패스키가 등록된 다른 사용자의 로그인 링크는 발급할 수 없습니다.", Detail{
-				Field:   "actor",
-				Reason:  "target_already_onboarded",
-				Message: "이미 패스키가 등록된 다른 사용자의 로그인 링크는 발급할 수 없습니다.",
-			}))
-			return
-		}
 	}
 
 	kind := model.AuthLinkInvite
@@ -957,6 +957,101 @@ func (h *handler) createAuthLink(w http.ResponseWriter, r *http.Request) {
 		"expires_at": link.ExpiresAt,
 		"created_by": link.CreatedBy,
 	})
+}
+
+func (h *handler) issueAuthToken(w http.ResponseWriter, r *http.Request) {
+	if aerr := newQuery(r).finish(); aerr != nil {
+		writeError(w, aerr)
+		return
+	}
+	b, aerr := readOptionalBody(w, r, map[string]bool{"actor": true, "client_host": true})
+	if aerr != nil {
+		writeError(w, aerr)
+		return
+	}
+	var req model.IssueTokenRequest
+	if _, _, err := field(b, "actor", &req.Actor); err != nil {
+		writeError(w, err)
+		return
+	}
+	if _, _, err := field(b, "client_host", &req.ClientHost); err != nil {
+		writeError(w, err)
+		return
+	}
+
+	actor := strings.TrimSpace(req.Actor)
+	defaultKind := model.ActorAgent
+	if actor == "" {
+		defaultKind = model.ActorUser
+		if primary, ok := h.primaryUserActor(); ok {
+			actor = primary
+		} else {
+			actor = "owner"
+		}
+	}
+	tr := TraceFrom(r.Context())
+	clientHost := strings.TrimSpace(req.ClientHost)
+	if clientHost == "" {
+		if tr.ClientHost != "" {
+			clientHost = tr.ClientHost
+		} else {
+			clientHost = "cli"
+		}
+	}
+	if !model.ValidClientHost(clientHost) {
+		writeError(w, validationFailed([]Detail{{
+			Field:   "client_host",
+			Reason:  "invalid_value",
+			Message: "client_host 값이 규칙에 맞지 않습니다.",
+		}}))
+		return
+	}
+
+	a, err := h.resolveOrRegisterActor(r.Context(), actor, defaultKind)
+	if err != nil {
+		writeError(w, h.webAuthStoreError(r, err))
+		return
+	}
+	if !a.Active {
+		writeError(w, errActorInactive)
+		return
+	}
+
+	createdBy := tr.UserID
+	if createdBy == "" {
+		if primary, ok := h.primaryUserActor(); ok {
+			createdBy = primary
+		} else {
+			createdBy = tr.Actor
+		}
+	}
+	if createdBy != "" {
+		if _, err := h.resolveOrRegisterActor(r.Context(), createdBy, model.ActorUser); err != nil {
+			writeError(w, h.webAuthStoreError(r, err))
+			return
+		}
+	}
+
+	var issued model.IssuedToken
+	switch {
+	case h.pgStore != nil:
+		issued, err = h.pgStore.IssueDirectToken(r.Context(), actor, clientHost, createdBy)
+		if err != nil {
+			writeError(w, h.pgStoreError(r, err))
+			return
+		}
+	case h.store != nil:
+		issued, err = h.store.IssueDirectToken(r.Context(), actor, clientHost, createdBy)
+		if err != nil {
+			writeError(w, h.storeError(r, err))
+			return
+		}
+	default:
+		writeError(w, errInternal)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, issued)
 }
 
 func (h *handler) listPasskeys(w http.ResponseWriter, r *http.Request) {
