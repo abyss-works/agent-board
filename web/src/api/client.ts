@@ -394,9 +394,11 @@ export class ApiClient {
   }
 
   lookupCommit(sha: string, params?: CommitLookupParams, signal?: AbortSignal): Promise<CommitLookupResponse> {
+    const normalizedSha = sha.trim().toLowerCase()
+    const repo = params?.repo?.trim()
     return this.get<CommitLookupResponse>(
-      `/commits/${encodeURIComponent(sha)}`,
-      params?.repo ? { repo: params.repo } : undefined,
+      `/commits/${encodeURIComponent(normalizedSha)}`,
+      repo ? { repo } : undefined,
       signal,
     )
   }

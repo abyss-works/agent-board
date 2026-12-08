@@ -14,7 +14,7 @@ import { Input } from '@/components/ui/input'
 import { sessionDetailPath } from '@/lib/session-tree'
 import { formatKstDate, formatKstTime } from '@/lib/time'
 
-const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/
 const SHA_VALIDATION_MESSAGE = '커밋 SHA 접두사는 7~40자의 16진수(0-9, a-f)여야 합니다.'
 
 const GIT_KIND_META: Record<SpanGitKind, { label: string; variant: 'outline' | 'success' }> = {
@@ -31,9 +31,9 @@ function formatKstDateTime(iso: string): string {
 }
 
 function validateSha(raw: string): string | null {
-  const trimmed = raw.trim()
-  if (trimmed === '') return null
-  return COMMIT_SHA_RE.test(trimmed) ? null : SHA_VALIDATION_MESSAGE
+  const normalized = raw.trim().toLowerCase()
+  if (normalized === '') return null
+  return COMMIT_SHA_RE.test(normalized) ? null : SHA_VALIDATION_MESSAGE
 }
 
 export interface CommitSearchFormProps {
@@ -182,7 +182,7 @@ function CommitAttributionCard({ item }: { item: CommitAttribution }) {
 
 export function CommitsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
-  const querySha = (searchParams.get('sha') ?? '').trim()
+  const querySha = (searchParams.get('sha') ?? '').trim().toLowerCase()
   const queryRepo = (searchParams.get('repo') ?? '').trim()
 
   const [draft, setDraft] = useState({ baseSha: querySha, baseRepo: queryRepo, sha: querySha, repo: queryRepo })
@@ -203,8 +203,9 @@ export function CommitsPage() {
   }
 
   const handleSubmit = () => {
-    const nextSha = shaInput.trim()
+    const nextSha = shaInput.trim().toLowerCase()
     const nextRepo = repoInput.trim()
+    setDraft({ baseSha: nextSha, baseRepo: nextRepo, sha: nextSha, repo: nextRepo })
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev)

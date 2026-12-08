@@ -578,6 +578,18 @@ describe('이벤트 API 호출', () => {
     expect(commitFake.calls[0].url).toBe('/api/staging/v1/commits/1111111?repo=github.com%2Fexample%2Fdemo')
   })
 
+  it('lookupCommit은 대문자·공백 포함 SHA를 소문자로 정규화하고 repo 공백을 제거한다', async () => {
+    const commitFake = fakeFetch(200, { sha: '059a05fb', items: [], total: 0 })
+    const client = new ApiClient({ ...config, baseUrl: '' }, commitFake.fetchFn)
+
+    await client.lookupCommit(' 059A05FB ', { repo: ' github.com/org/repo ' })
+    expect(commitFake.calls[0].url).toBe('/v1/commits/059a05fb?repo=github.com%2Forg%2Frepo')
+    expect(commitFake.calls[0].init.method).toBe('GET')
+
+    await client.lookupCommit(' 059A05FB ', { repo: '   ' })
+    expect(commitFake.calls[1].url).toBe('/v1/commits/059a05fb')
+  })
+
   it('501 not_implemented 오류를 isNotImplemented로 판별한다', async () => {
     const fake = fakeFetch(501, {
       error: {
