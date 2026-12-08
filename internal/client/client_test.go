@@ -220,3 +220,76 @@ func TestDeviceLoginAgainstRealHandler(t *testing.T) {
 		t.Errorf("revoke a missing token: %v", err)
 	}
 }
+
+func TestClientEmptyTokenOmitsAuthorizationAndSendsOptionalUser(t *testing.T) {
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"id":"claude","kind":"agent"}`))
+	}))
+	defer srv.Close()
+
+	// Empty Token must NOT send an Authorization header; empty User must NOT send X-User.
+	c := &Client{BaseURL: srv.URL, Actor: "claude", SessionID: "s1", ClientHost: "desk", Version: "t"}
+	if _, err := c.Me(context.Background()); err != nil {
+		t.Fatalf("Me with empty token: %v", err)
+	}
+	if vals, present := got["Authorization"]; present {
+		t.Errorf("Authorization header sent for empty token: %q", vals)
+	}
+	if vals, present := got["X-User"]; present {
+		t.Errorf("X-User header sent for empty User: %q", vals)
+	}
+
+	// Non-empty User sends X-User header while empty Token still omits Authorization.
+	c.User = "owner"
+	if _, err := c.Me(context.Background()); err != nil {
+		t.Fatalf("Me with User set: %v", err)
+	}
+	if vals, present := got["Authorization"]; present {
+		t.Errorf("Authorization header sent for empty token: %q", vals)
+	}
+	if got.Get("X-User") != "owner" {
+		t.Errorf("X-User = %q, want owner", got.Get("X-User"))
+	}
+}
+
+func TestClientCreateAuthToken(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody []byte
+	var gotHeader http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		gotHeader = r.Header.Clone()
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":42,"actor":"claude","client_host":"laptop","created_at":"2026-12-08T10:00:00.000Z","created_by":"owner","last_used_at":null,"revoked_at":null,"revoked_by":null,"revoked_session":null,"revoked_host":null,"token":"agb_0123456789abcdef0123456789abcdef0123456789abcdef"}`))
+	}))
+	defer srv.Close()
+
+	c := newClient(srv.URL)
+	c.User = "owner"
+	issued, err := c.CreateAuthToken(context.Background(), "claude", "laptop")
+	if err != nil {
+		t.Fatalf("CreateAuthToken: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/auth/tokens" {
+		t.Errorf("request = %s %s, want POST /v1/auth/tokens", gotMethod, gotPath)
+	}
+	if gotHeader.Get("X-User") != "owner" || gotHeader.Get("Authorization") != "Bearer "+testToken {
+		t.Errorf("headers = Authorization:%q X-User:%q", gotHeader.Get("Authorization"), gotHeader.Get("X-User"))
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(gotBody, &payload); err != nil {
+		t.Fatalf("unmarshal body %q: %v", gotBody, err)
+	}
+	if payload["actor"] != "claude" || payload["client_host"] != "laptop" {
+		t.Errorf("payload = %v", payload)
+	}
+	if issued.ID != 42 || issued.Actor != "claude" || issued.ClientHost != "laptop" || issued.Secret != "agb_0123456789abcdef0123456789abcdef0123456789abcdef" {
+		t.Errorf("issued = %+v", issued)
+	}
+}

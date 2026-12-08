@@ -96,9 +96,9 @@ func TestValidateDeviceRequest(t *testing.T) {
 		{"alphanumeric registered agent", "agent42", "desk", nil, ""},
 		{"host with dots", "claude", "desk-win10.local", nil, ""},
 		{"host of 64 characters", "claude", strings.Repeat("h", 62) + ".a", nil, ""},
-		{"unregistered agent", "unregbot", "desk", []string{"actor"}, ReasonActorNotRegistered},
-		{"unregistered agent and empty host", "unregbot", "", []string{"actor", "client_host"}, ReasonActorNotRegistered},
-		{"user actor", "owner", "desk", []string{"actor"}, ""},
+		{"unregistered valid actor", "unregbot", "desk", nil, ""},
+		{"unregistered valid actor and empty host", "unregbot", "", []string{"client_host"}, ""},
+		{"user actor", "owner", "desk", nil, ""},
 		{"invalid actor format uppercase", "BadActor", "desk", []string{"actor"}, ""},
 		{"invalid actor format hyphen", "bad-actor", "desk", []string{"actor"}, ""},
 		{"invalid actor format underscore", "Bad_Actor", "desk", []string{"actor"}, ""},
@@ -108,7 +108,7 @@ func TestValidateDeviceRequest(t *testing.T) {
 		{"host with a space", "claude", "my host", []string{"client_host"}, ""},
 		{"host with a leading hyphen", "claude", "-desk", []string{"client_host"}, ""},
 		{"host of 65 characters", "claude", strings.Repeat("h", 65), []string{"client_host"}, ""},
-		{"every violation at once", "owner", "", []string{"actor", "client_host"}, ""},
+		{"every violation at once", "BadActor", "", []string{"actor", "client_host"}, ""},
 	}
 	for _, c := range cases {
 		err := ValidateDeviceRequest(c.actor, c.clientHost, actors)
@@ -171,6 +171,11 @@ func TestTokenJSON(t *testing.T) {
 	}
 	if strings.Contains(string(mustJSON(t, fresh)), `"token"`) {
 		t.Error("a token view must not carry the secret")
+	}
+
+	reqJSON := string(mustJSON(t, IssueTokenRequest{Actor: "claude", ClientHost: "laptop"}))
+	if reqJSON != `{"actor":"claude","client_host":"laptop"}` {
+		t.Errorf("IssueTokenRequest JSON = %s", reqJSON)
 	}
 }
 

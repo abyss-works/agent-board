@@ -242,6 +242,41 @@ func (s *Store) EnsureAgentActor(ctx context.Context, id string) (created bool, 
 	return created, nil
 }
 
+// EnsureActorIfAbsent inserts an actor with the given kind if it does not yet
+// exist, without modifying any existing row, and returns the stored actor.
+func (s *Store) EnsureActorIfAbsent(ctx context.Context, id string, kind model.ActorKind) (model.Actor, error) {
+	if !model.ValidActorID(id) {
+		return model.Actor{}, &model.ValidationError{Fields: []model.FieldError{
+			{Field: "actor", Message: "행위자 ID는 영문 소문자와 숫자 1~32자여야 합니다."},
+		}}
+	}
+	if _, ok := model.ParseActorKind(string(kind)); !ok {
+		return model.Actor{}, &model.ValidationError{Fields: []model.FieldError{
+			{Field: "kind", Message: "행위자 종류는 user 또는 agent여야 합니다."},
+		}}
+	}
+	var out model.Actor
+	err := s.write(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`insert or ignore into actor(id, kind, created_at) values (?, ?, ?)`,
+			id, string(kind), s.stamp().String(),
+		); err != nil {
+			return err
+		}
+		var storedKind string
+		if err := tx.QueryRowContext(ctx, `select id, kind from actor where id = ?`, id).Scan(&out.ID, &storedKind); err != nil {
+			return err
+		}
+		out.Kind = model.ActorKind(storedKind)
+		out.Active = true
+		return nil
+	})
+	if err != nil {
+		return model.Actor{}, err
+	}
+	return out, nil
+}
+
 // write runs fn in a serialized write transaction.
 func (s *Store) write(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	var committed []model.Event
