@@ -179,21 +179,21 @@ export function useSessionSpans(
   })
 }
 
-const COMMIT_SHA_RE = /^[0-9a-fA-F]{7,40}$/
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/
 
 export function commitLookupQueryKey(sha: string | null, repo?: string | null) {
-  return [QUERY_ROOT, 'commit-lookup', sha, repo ?? null] as const
+  return [QUERY_ROOT, 'commit-lookup', sha?.trim().toLowerCase() || null, repo?.trim() || null] as const
 }
 
 /** 커밋 SHA 접두사(7~40자 16진수) 역조회. */
 export function useCommitLookup(sha: string | null, repo?: string | null, options?: { enabled?: boolean }) {
   const api = useApi()
-  const trimmed = sha?.trim() ?? ''
-  const trimmedRepo = repo?.trim() || null
+  const normalizedSha = sha?.trim().toLowerCase() ?? ''
+  const normalizedRepo = repo?.trim() || null
   return useQuery<CommitLookupResponse>({
-    queryKey: commitLookupQueryKey(trimmed || null, trimmedRepo),
-    queryFn: ({ signal }) => api.lookupCommit(trimmed, trimmedRepo ? { repo: trimmedRepo } : undefined, signal),
-    enabled: COMMIT_SHA_RE.test(trimmed) && (options?.enabled ?? true),
+    queryKey: commitLookupQueryKey(normalizedSha || null, normalizedRepo),
+    queryFn: ({ signal }) => api.lookupCommit(normalizedSha, normalizedRepo ? { repo: normalizedRepo } : undefined, signal),
+    enabled: COMMIT_SHA_RE.test(normalizedSha) && (options?.enabled ?? true),
   })
 }
 
