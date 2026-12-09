@@ -311,28 +311,113 @@ func loadRelations(ctx context.Context, q docQ, ids []int64) (map[int64]*docRela
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = q.Query(ctx, `SELECT ge.target_id, sp.key, sd.name, tp.key
-		FROM graph_edge ge
-		JOIN record_document sd ON sd.id = ge.source_id JOIN project sp ON sp.id = sd.project_id
-		JOIN record_document td ON td.id = ge.target_id JOIN project tp ON tp.id = td.project_id
-		WHERE ge.source_type = 'record' AND ge.kind = 'supersedes' AND ge.status = 'confirmed' AND ge.target_type = 'record' AND ge.target_id = ANY($1)
-		ORDER BY ge.id`, ids)
+	rows, err = q.Query(ctx, `
+		WITH RECURSIVE chain(root_id, node_type, node_id, edge_id, depth, visited) AS (
+			SELECT ge.target_id,
+			       ge.source_type,
+			       ge.source_id,
+			       ge.id,
+			       1,
+			       ARRAY['record:' || ge.target_id::text, ge.source_type || ':' || ge.source_id::text]
+			FROM graph_edge ge
+			WHERE ge.kind = 'supersedes'
+			  AND ge.status = 'confirmed'
+			  AND ge.target_type = 'record'
+			  AND ge.target_id = ANY($1)
+			UNION
+			SELECT c.root_id,
+			       ge.source_type,
+			       ge.source_id,
+			       ge.id,
+			       c.depth + 1,
+			       c.visited || (ge.source_type || ':' || ge.source_id::text)
+			FROM graph_edge ge
+			JOIN chain c ON ge.target_type = c.node_type AND ge.target_id = c.node_id
+			WHERE ge.kind = 'supersedes'
+			  AND ge.status = 'confirmed'
+			  AND c.depth < 32
+			  AND NOT ((ge.source_type || ':' || ge.source_id::text) = ANY(c.visited))
+		),
+		terminal AS (
+			SELECT c.root_id, c.node_type, c.node_id, MIN(c.edge_id) AS first_edge_id
+			FROM chain c
+			WHERE NOT EXISTS (
+				SELECT 1
+				FROM graph_edge newer
+				WHERE newer.kind = 'supersedes'
+				  AND newer.status = 'confirmed'
+				  AND newer.target_type = c.node_type
+				  AND newer.target_id = c.node_id
+				  AND NOT ((newer.source_type || ':' || newer.source_id::text) = ANY(c.visited))
+			)
+			GROUP BY c.root_id, c.node_type, c.node_id
+		)
+		SELECT t.root_id,
+		       t.node_type,
+		       COALESCE(
+		           CASE t.node_type
+		               WHEN 'record' THEN sp_rec.key
+		               WHEN 'spec'   THEN sp_spec.key
+		               WHEN 'issue'  THEN sp_iss.key
+		               WHEN 'epic'   THEN sp_ep.key
+		           END, ''
+		       ) AS src_project,
+		       COALESCE(
+		           CASE t.node_type
+		               WHEN 'record' THEN sd.name
+		               WHEN 'spec'   THEN sdoc.slug
+		               WHEN 'issue'  THEN si.key
+		               WHEN 'epic'   THEN sep.key
+		           END, ''
+		       ) AS src_name,
+		       tp.key AS target_project
+		FROM terminal t
+		JOIN record_document td ON td.id = t.root_id
+		JOIN project tp ON tp.id = td.project_id
+		LEFT JOIN record_document sd ON t.node_type = 'record' AND sd.id = t.node_id
+		LEFT JOIN project sp_rec ON sp_rec.id = sd.project_id
+		LEFT JOIN spec_document sdoc ON t.node_type = 'spec' AND sdoc.id = t.node_id
+		LEFT JOIN project sp_spec ON sp_spec.id = sdoc.project_id
+		LEFT JOIN issue si ON t.node_type = 'issue' AND si.id = t.node_id
+		LEFT JOIN project sp_iss ON sp_iss.id = si.project_id
+		LEFT JOIN epic sep ON t.node_type = 'epic' AND sep.id = t.node_id
+		LEFT JOIN project sp_ep ON sp_ep.id = sep.project_id
+		ORDER BY t.first_edge_id`, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var sp, name, tp string
-		if err := rows.Scan(&id, &sp, &name, &tp); err != nil {
+		var nodeType, sp, name, tp string
+		if err := rows.Scan(&id, &nodeType, &sp, &name, &tp); err != nil {
 			return nil, err
 		}
-		if sp != tp {
-			name = sp + "/" + name
+		if ref := formatSupersededByRef(nodeType, sp, name, tp); ref != "" {
+			out[id].supersededBy = append(out[id].supersededBy, ref)
 		}
-		out[id].supersededBy = append(out[id].supersededBy, name)
 	}
 	return out, rows.Err()
+}
+
+func formatSupersededByRef(nodeType, srcProject, srcName, targetProject string) string {
+	if srcName == "" {
+		return ""
+	}
+	switch nodeType {
+	case "record":
+		if srcProject != "" && srcProject != targetProject {
+			return srcProject + "/" + srcName
+		}
+		return srcName
+	case "spec":
+		if srcProject != "" && srcProject != targetProject {
+			return "spec:" + srcProject + "/" + srcName
+		}
+		return "spec:" + srcName
+	default:
+		return nodeType + ":" + srcName
+	}
 }
 
 func (r *docRelations) sets() map[string][]string {
@@ -1042,6 +1127,9 @@ func (s *Store) CompatSetDocumentArchived(ctx context.Context, tr Trace, project
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE record_document SET archived = $2 WHERE id = $1`, row.id, archived); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE rag_chunk SET archived = $2 WHERE source_type = 'record' AND source_id = $1`, row.id, archived); err != nil {
 			return err
 		}
 		if err := touchDocument(ctx, tx, row.id, tr.Actor, sessionPK, at); err != nil {

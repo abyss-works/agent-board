@@ -197,6 +197,13 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 			).Scan(&id); err != nil {
 				return err
 			}
+			self := docSelf{id: id, projectID: proj.ID, projectKey: proj.Key, name: name}
+			if err := syncRecordFrontmatterEdgesTx(ctx, tx, self, tr, sessionPK, in.Content); err != nil {
+				return err
+			}
+			if err := s.reresolveRelations(ctx, tx, events, tr, sessionPK, userID, now, self); err != nil {
+				return err
+			}
 			actID, err := insertDocumentActivityTx(ctx, tx, "record", id, tr, sessionPK, userID, now, map[string]model.Change{
 				"name":   makeChange(nil, name),
 				"sha256": makeChange(nil, hash),
@@ -458,4 +465,88 @@ func (s *Store) SetRecordArchived(ctx context.Context, tr Trace, projectKey, nam
 		return model.RecordDocument{}, err
 	}
 	return s.GetRecord(ctx, projectKey, name)
+}
+
+type frontmatterRelationRef struct {
+	kind   model.RelationKind
+	target string
+}
+
+// extractFrontmatterRelationRefs parses supersedes, related, and issue/issues
+// relations from optional YAML frontmatter at the start of content. Plain
+// markdown without frontmatter returns nil.
+func extractFrontmatterRelationRefs(content string) []frontmatterRelationRef {
+	fm, ok := model.ParseFrontMatter(content)
+	if !ok {
+		return nil
+	}
+	var out []frontmatterRelationRef
+	seen := make(map[frontmatterRelationRef]bool)
+	for _, list := range []struct {
+		kind  model.RelationKind
+		items []string
+	}{
+		{model.RelSupersedes, fm.Supersedes},
+		{model.RelRelated, fm.Related},
+		{model.RelAbout, fm.Issues},
+	} {
+		for _, raw := range list.items {
+			target := strings.TrimSpace(raw)
+			if target == "" || model.IsPlaceholder(target) {
+				continue
+			}
+			if list.kind == model.RelAbout {
+				target = strings.ToUpper(target)
+			}
+			ref := frontmatterRelationRef{kind: list.kind, target: target}
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+// syncRecordFrontmatterEdgesTx creates confirmed explicit graph_edge rows for
+// frontmatter relations whose targets already exist. Unresolved targets,
+// self-references, and supersedes cycles are skipped so record creation never
+// fails on optional frontmatter links.
+func syncRecordFrontmatterEdgesTx(ctx context.Context, tx pgx.Tx, self docSelf, tr Trace, sessionPK int64, content string) error {
+	refs := extractFrontmatterRelationRefs(content)
+	if len(refs) == 0 {
+		return nil
+	}
+	seenResolved := make(map[[2]string]bool, len(refs))
+	for _, ref := range refs {
+		t, err := resolveTarget(ctx, tx, self, ref.kind, ref.target)
+		if err != nil {
+			return err
+		}
+		if !t.resolved() {
+			continue
+		}
+		if ref.kind != model.RelAbout && self.refersToSelf(ref.target, t) {
+			continue
+		}
+		key := [2]string{string(ref.kind), t.display}
+		if seenResolved[key] {
+			continue
+		}
+		seenResolved[key] = true
+		if ref.kind == model.RelSupersedes && t.docID != 0 {
+			cycle, err := supersedesReaches(ctx, tx, t.docID, self.id)
+			if err != nil {
+				return err
+			}
+			if cycle {
+				continue
+			}
+		}
+		if err := insertRelation(ctx, tx, self.projectID, self.id, tr.Actor, sessionPK, t); err != nil {
+			return err
+		}
+	}
+	return nil
 }

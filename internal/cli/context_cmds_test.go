@@ -88,3 +88,89 @@ func TestReadyEdgeSpecEpicCommands(t *testing.T) {
 		t.Errorf("milestone start: %s", srv.last().Body)
 	}
 }
+
+func TestRecordArchiveAndUnarchiveCLI(t *testing.T) {
+	srv := newFakeServer(t)
+	recArchived := `{"id":11,"project":"DEMO","name":"2026-10-01-1000-decision-old.md","kind":"decision","title":"Old","tags":[],"archived":true,"imported":false,"sha256":"abc","size_bytes":12,"created_at":"2026-10-01T00:00:00Z","created_by":"owner","updated_at":"2026-10-02T00:00:00Z","updated_by":"owner"}`
+	recActive := `{"id":11,"project":"DEMO","name":"2026-10-01-1000-decision-old.md","kind":"decision","title":"Old","tags":[],"archived":false,"imported":false,"sha256":"abc","size_bytes":12,"created_at":"2026-10-01T00:00:00Z","created_by":"owner","updated_at":"2026-10-02T00:00:00Z","updated_by":"owner"}`
+	srv.on("POST", "/v1/projects/DEMO/records/2026-10-01-1000-decision-old.md/archive", canned{body: recArchived})
+	srv.on("DELETE", "/v1/projects/DEMO/records/2026-10-01-1000-decision-old.md/archive", canned{body: recActive})
+	h := newHarness(t, srv, true)
+
+	if code := h.run("record", "archive", "DEMO", "2026-10-01-1000-decision-old.md"); code != 0 {
+		t.Fatalf("record archive: code=%d stderr=%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), "archived:") || !strings.Contains(h.stdout.String(), "yes") {
+		t.Errorf("record archive text output: %s", h.stdout.String())
+	}
+
+	if code := h.run("record", "unarchive", "-p", "DEMO", "2026-10-01-1000-decision-old.md", "--json"); code != 0 {
+		t.Fatalf("record unarchive --json: code=%d stderr=%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), `"archived": false`) && !strings.Contains(h.stdout.String(), `"archived":false`) {
+		t.Errorf("record unarchive json output: %s", h.stdout.String())
+	}
+
+	if code := h.run("record", "archive", "DEMO", "2026-10-01-1000-decision-old.md", "--fields", "name,archived"); code != 0 {
+		t.Fatalf("record archive --fields: code=%d stderr=%s", code, h.stderr)
+	}
+	if !strings.Contains(h.stdout.String(), `"archived":true`) && !strings.Contains(h.stdout.String(), `"archived": true`) {
+		t.Errorf("record archive --fields output: %s", h.stdout.String())
+	}
+
+	if code := h.run("record", "archive", "DEMO"); code != 2 {
+		t.Errorf("record archive missing name: code=%d want 2", code)
+	}
+}
+
+func TestEdgeAddCLI(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.on("POST", "/v1/edges", canned{status: 201, body: `{"id":99,"source_type":"spec","source_id":5,"target_type":"record","target_id":11,"kind":"supersedes","origin":"explicit","status":"confirmed","created_at":"2026-10-02T00:00:00Z"}`})
+	h := newHarness(t, srv, true)
+
+	// Cross-type spec -> record with evidence & confidence.
+	if code := h.run("edge", "add", "spec:DEMO/auth-spec", "supersedes", "record:DEMO/2026-10-01-1000-decision-old.md", "--evidence", "canonical spec", "--confidence", "0.95"); code != 0 {
+		t.Fatalf("edge add spec->record: code=%d stderr=%s", code, h.stderr)
+	}
+	body := decodeBody(t, srv.last())
+	if body["source_type"] != "spec" || body["source_key"] != "DEMO/auth-spec" ||
+		body["kind"] != "supersedes" ||
+		body["target_type"] != "record" || body["target_key"] != "DEMO/2026-10-01-1000-decision-old.md" ||
+		body["evidence"] != "canonical spec" || body["confidence"] != float64(0.95) {
+		t.Errorf("unexpected edge add body: %v", body)
+	}
+	if !strings.Contains(h.stdout.String(), "간선 99 (supersedes)") || !strings.Contains(h.stdout.String(), "[confirmed]") {
+		t.Errorf("edge add output: %s", h.stdout.String())
+	}
+
+	// With -p flag and issue/epic targets + --json.
+	if code := h.run("edge", "add", "-p", "DEMO", "record:note.md", "about", "issue:DEMO-7", "--json"); code != 0 {
+		t.Fatalf("edge add record->issue: code=%d stderr=%s", code, h.stderr)
+	}
+	body = decodeBody(t, srv.last())
+	if body["project"] != "DEMO" || body["source_key"] != "DEMO/note.md" || body["target_type"] != "issue" || body["target_key"] != "DEMO-7" {
+		t.Errorf("unexpected -p edge add body: %v", body)
+	}
+
+	// Numeric IDs directly.
+	if code := h.run("edge", "add", "epic:12", "related", "issue:34", "--fields", "id,status"); code != 0 {
+		t.Fatalf("edge add numeric ids: code=%d stderr=%s", code, h.stderr)
+	}
+	body = decodeBody(t, srv.last())
+	if body["source_type"] != "epic" || body["source_id"] != float64(12) || body["target_type"] != "issue" || body["target_id"] != float64(34) {
+		t.Errorf("unexpected numeric edge add body: %v", body)
+	}
+
+	// Usage error cases.
+	for _, bad := range [][]string{
+		{"edge", "add", "spec:DEMO/a", "supersedes"},
+		{"edge", "add", "badnode", "supersedes", "issue:DEMO-1"},
+		{"edge", "add", "spec:only-slug", "supersedes", "issue:DEMO-1"},
+		{"edge", "add", "issue:DEMO-1", "invalid_kind", "issue:DEMO-2"},
+		{"edge", "add", "issue:DEMO-1", "related", "issue:DEMO-2", "--confidence", "1.5"},
+	} {
+		if code := h.run(bad...); code != 2 {
+			t.Errorf("%v: code=%d want 2 (stderr=%s)", bad, code, h.stderr)
+		}
+	}
+}
