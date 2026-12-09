@@ -287,9 +287,134 @@ type edgeList struct {
 	Offset int       `json:"offset"`
 }
 
-var edgeCmd = &command{name: "edge", summary: "그래프 간선 후보 검토 (candidates, confirm, reject, remove)", subs: []*command{
-	edgeCandidatesCmd, edgeConfirmCmd, edgeRejectCmd, edgeRemoveCmd,
+var edgeCmd = &command{name: "edge", summary: "그래프 간선 추가·후보 검토 (add, candidates, confirm, reject, remove)", subs: []*command{
+	edgeAddCmd, edgeCandidatesCmd, edgeConfirmCmd, edgeRejectCmd, edgeRemoveCmd,
 }}
+
+type edgeNodeSpec struct {
+	nodeType model.GraphNodeType
+	id       int64
+	key      string
+}
+
+func parseEdgeNodeArg(raw, defaultProject string) (edgeNodeSpec, error) {
+	raw = strings.TrimSpace(raw)
+	typeRaw, ref, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(ref) == "" {
+		return edgeNodeSpec{}, usageErrorf("노드는 <type>:<식별자> 형식이어야 합니다: %q (예: spec:DEMO/slug, record:DEMO/name, issue:DEMO-1, epic:E-1)", raw)
+	}
+	nt, ok := model.ParseGraphNodeType(strings.TrimSpace(typeRaw))
+	if !ok {
+		return edgeNodeSpec{}, usageErrorf("알 수 없는 노드 종류 %q입니다. spec, record, issue, epic 중 하나여야 합니다.", typeRaw)
+	}
+	ref = strings.TrimSpace(ref)
+	if !strings.Contains(ref, "/") {
+		if id, ok := parseID(ref); ok {
+			return edgeNodeSpec{nodeType: nt, id: id}, nil
+		}
+	}
+	if (nt == model.GraphNodeSpec || nt == model.GraphNodeRecord) && !strings.Contains(ref, "/") {
+		if strings.TrimSpace(defaultProject) == "" {
+			return edgeNodeSpec{}, usageErrorf("%s 노드는 %s:<PROJECT>/<이름> 형식이거나 --project 가 필요합니다: %q", nt, nt, raw)
+		}
+		ref = strings.TrimSpace(defaultProject) + "/" + ref
+	}
+	return edgeNodeSpec{nodeType: nt, key: ref}, nil
+}
+
+var edgeAddCmd = &command{
+	name: "add", summary: "확정 그래프 간선 직접 추가",
+	usage: `사용법: agb edge add <SOURCE> <KIND> <TARGET> [옵션]
+
+확정(confirmed) 그래프 간선을 직접 추가합니다. 이미 같은 간선이 있으면 멱등하게 확정 상태를 유지합니다.
+
+노드 형식:
+  spec:<PROJECT>/<slug>     가변 스펙 문서 (--project 지정 시 spec:<slug> 가능)
+  record:<PROJECT>/<name>   불변 기록 문서 (--project 지정 시 record:<name> 가능)
+  issue:<KEY>               이슈 (예: issue:DEMO-1)
+  epic:<KEY>                에픽 (예: epic:E-1)
+  <type>:<ID>               숫자 노드 ID 직접 지정
+
+간선 종류(<KIND>):
+  supersedes, related, about, depends_on
+
+옵션:
+  --project, -p <KEY>       프로젝트 키 (생략 시 source 노드에서 자동 결정)
+  --evidence <TEXT>         근거 설명
+  --confidence <F>          신뢰도 (0.0~1.0)
+`,
+	run: func(a *App, ctx context.Context, g *globals, args []string) error {
+		fs := leafFlags("edge add", g)
+		var project, evidence string
+		var confidence float64
+		fs.StringVar(&project, "project", "", "")
+		fs.StringVar(&project, "p", "", "")
+		fs.StringVar(&evidence, "evidence", "", "")
+		fs.Float64Var(&confidence, "confidence", 0, "")
+		pos, err := parseArgs(fs, args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 3 {
+			return usageErrorf("<SOURCE> <KIND> <TARGET> 3개 인자가 필요합니다. 예: agb edge add spec:DEMO/auth supersedes record:DEMO/old.md")
+		}
+		src, err := parseEdgeNodeArg(pos[0], project)
+		if err != nil {
+			return err
+		}
+		kind, ok := model.ParseEdgeKind(strings.TrimSpace(pos[1]))
+		if !ok {
+			return usageErrorf("<KIND>는 supersedes, about, depends_on, related 중 하나여야 합니다: %q", pos[1])
+		}
+		dst, err := parseEdgeNodeArg(pos[2], project)
+		if err != nil {
+			return err
+		}
+		if isSet(fs, "confidence") && (confidence < 0 || confidence > 1) {
+			return usageErrorf("--confidence 는 0.0~1.0 사이여야 합니다.")
+		}
+		req := map[string]any{
+			"source_type": string(src.nodeType),
+			"kind":        string(kind),
+			"target_type": string(dst.nodeType),
+		}
+		if strings.TrimSpace(project) != "" {
+			req["project"] = strings.TrimSpace(project)
+		}
+		if src.id > 0 {
+			req["source_id"] = src.id
+		} else {
+			req["source_key"] = src.key
+		}
+		if dst.id > 0 {
+			req["target_id"] = dst.id
+		} else {
+			req["target_key"] = dst.key
+		}
+		if isSet(fs, "confidence") {
+			req["confidence"] = confidence
+		}
+		if strings.TrimSpace(evidence) != "" {
+			req["evidence"] = evidence
+		}
+		c, err := a.client(g, true)
+		if err != nil {
+			return err
+		}
+		resp, err := c.CreateEdge(ctx, req)
+		if err != nil {
+			return err
+		}
+		return a.emit(g, resp, func(w io.Writer, resp *client.Response) error {
+			e, err := decode[model.Edge](resp)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(w, "간선 %d (%s): %s → %s [%s]\n", e.ID, e.Kind, pos[0], pos[2], e.Status)
+			return nil
+		})
+	},
+}
 
 var edgeCandidatesCmd = &command{
 	name: "candidates", summary: "확정을 기다리는 간선 후보 목록",
@@ -649,7 +774,7 @@ var specGetCmd = &command{
 	},
 }
 
-var recordCmd = &command{name: "record", summary: "불변 기록 문서 목록·조회·추가 (--wait 로 색인 완료까지 대기)", subs: []*command{recordListCmd, recordGetCmd, recordAddCmd}}
+var recordCmd = &command{name: "record", summary: "불변 기록 문서 목록·조회·추가·아카이브 (--wait 로 색인 완료까지 대기)", subs: []*command{recordListCmd, recordGetCmd, recordAddCmd, recordArchiveCmd, recordUnarchiveCmd}}
 
 func (a *App) renderRecordList(w io.Writer, resp *client.Response) error {
 	l, err := decode[listOf[model.RecordSummary]](resp)
@@ -850,6 +975,61 @@ var recordAddCmd = &command{
 		return a.emit(g, resp, renderPretty)
 	},
 }
+
+func recordArchiveCommand(name, summary, usage string, call func(c *client.Client, ctx context.Context, project, recName string) (*client.Response, error)) *command {
+	return &command{
+		name: name, summary: summary, usage: usage,
+		run: func(a *App, ctx context.Context, g *globals, args []string) error {
+			fs := leafFlags("record "+name, g)
+			var projects stringList
+			fs.Var(&projects, "project", "")
+			fs.Var(&projects, "p", "")
+			pos, err := parseArgs(fs, args)
+			if err != nil {
+				return err
+			}
+			project, recName, err := docGetTarget(projects, pos)
+			if err != nil {
+				return err
+			}
+			c, err := a.client(g, true)
+			if err != nil {
+				return err
+			}
+			resp, err := call(c, ctx, project, recName)
+			if err != nil {
+				return err
+			}
+			return a.emit(g, resp, a.renderRecord)
+		},
+	}
+}
+
+var recordArchiveCmd = recordArchiveCommand("archive", "기록 문서를 아카이브로 표시",
+	`사용법: agb record archive <PROJECT> <이름>
+        agb record archive -p <PROJECT> <이름>
+
+불변 기록 문서에 아카이브 표시를 하고 RAG 검색 청크(rag_chunk)에도 즉시 반영합니다.
+이미 아카이브 상태이면 아무것도 바꾸지 않고 성공합니다.
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+`, func(c *client.Client, ctx context.Context, project, recName string) (*client.Response, error) {
+		return c.ArchiveRecord(ctx, project, recName)
+	})
+
+var recordUnarchiveCmd = recordArchiveCommand("unarchive", "기록 문서의 아카이브 표시를 해제",
+	`사용법: agb record unarchive <PROJECT> <이름>
+        agb record unarchive -p <PROJECT> <이름>
+
+불변 기록 문서의 아카이브 표시를 해제하고 RAG 검색 청크(rag_chunk)에도 즉시 반영합니다.
+아카이브 상태가 아니면 아무것도 바꾸지 않고 성공합니다.
+
+옵션:
+  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+`, func(c *client.Client, ctx context.Context, project, recName string) (*client.Response, error) {
+		return c.UnarchiveRecord(ctx, project, recName)
+	})
 
 // --- epic ---
 
