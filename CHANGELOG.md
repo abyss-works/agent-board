@@ -2,6 +2,18 @@
 
 버전마다 바뀐 점을 적는다. 버전은 `vX.Y.Z` 형식이며 `main` 브랜치의 병합 커밋 이름과 같다.
 
+## v0.19.1 (2026-12-09)
+
+### 서버와 API
+
+- `agb doc archive` 실행 시 `rag_chunk.archived`를 원자적으로 동기화하고, 기존 아카이브 문서의 청크 상태를 일괄 보정하는 PostgreSQL 마이그레이션(`0006`)을 추가한다.
+- `agb doc get`의 `superseded_by` 해석을 `WITH RECURSIVE` 기반 다중 홉 추적으로 확장하고 `spec` 문서 대체 간선(`supersedes`)을 함께 지원한다.
+- `agb record add` 시 본문 YAML 프런트매터의 `supersedes`, `related`, `issue`, `issues` 참조를 그래프 간선으로 자동 등록한다.
+
+### CLI
+
+- 기록 문서 보관·복원 명령 `agb record archive`·`agb record unarchive`와 교차 타입 노드 키를 해석해 간선을 추가하는 `agb edge add` 명령을 추가한다.
+
 ## v0.19.0 (2026-12-08)
 
 ### 운영자 확인 사항
