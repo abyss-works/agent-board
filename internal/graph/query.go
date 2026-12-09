@@ -561,6 +561,67 @@ func (s *Store) ResolveNodeProjectID(ctx context.Context, node pg.NodeRef) (int6
 	return projectID, err
 }
 
+// ResolveNodeByKey resolves a human-readable node key/ref (issue key, epic key,
+// "<PROJECT>/<slug>" or "<slug>" for spec, "<PROJECT>/<name>" or "<name>" for
+// record) to its database node ID and owning project_id.
+func (s *Store) ResolveNodeByKey(ctx context.Context, defaultProjectKey string, nodeType model.GraphNodeType, key string) (nodeID int64, projectID int64, err error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return 0, 0, pg.ErrNotFound
+	}
+	switch nodeType {
+	case model.GraphNodeIssue:
+		err = s.pool.QueryRow(ctx, `SELECT id, project_id FROM issue WHERE key = $1`, strings.ToUpper(key)).Scan(&nodeID, &projectID)
+	case model.GraphNodeEpic:
+		err = s.pool.QueryRow(ctx, `SELECT id, project_id FROM epic WHERE key = $1`, strings.ToUpper(key)).Scan(&nodeID, &projectID)
+	case model.GraphNodeSpec:
+		projKey, slug, ok := strings.Cut(key, "/")
+		if !ok {
+			if strings.TrimSpace(defaultProjectKey) == "" {
+				return 0, 0, pg.ErrNotFound
+			}
+			projKey, slug = defaultProjectKey, key
+		}
+		err = s.pool.QueryRow(ctx,
+			`SELECT sd.id, sd.project_id
+			 FROM spec_document sd
+			 JOIN project p ON p.id = sd.project_id
+			 WHERE p.key = $1 AND sd.slug = $2`,
+			model.NormalizeProjectKey(projKey), slug,
+		).Scan(&nodeID, &projectID)
+	case model.GraphNodeRecord:
+		projKey, name, ok := strings.Cut(key, "/")
+		if ok && projKey != "" && name != "" {
+			err = s.pool.QueryRow(ctx,
+				`SELECT rd.id, rd.project_id
+				 FROM record_document rd
+				 JOIN project p ON p.id = rd.project_id
+				 WHERE p.key = $1 AND rd.name = $2`,
+				model.NormalizeProjectKey(projKey), name,
+			).Scan(&nodeID, &projectID)
+			if err == nil || !errors.Is(err, pgx.ErrNoRows) || strings.TrimSpace(defaultProjectKey) == "" {
+				break
+			}
+		}
+		if strings.TrimSpace(defaultProjectKey) == "" {
+			return 0, 0, pg.ErrNotFound
+		}
+		err = s.pool.QueryRow(ctx,
+			`SELECT rd.id, rd.project_id
+			 FROM record_document rd
+			 JOIN project p ON p.id = rd.project_id
+			 WHERE p.key = $1 AND rd.name = $2`,
+			model.NormalizeProjectKey(defaultProjectKey), key,
+		).Scan(&nodeID, &projectID)
+	default:
+		return 0, 0, pg.ErrNotFound
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, pg.ErrNotFound
+	}
+	return nodeID, projectID, err
+}
+
 func buildNeighborSummary(normSummary, rawContent, title string) string {
 	s := strings.TrimSpace(normSummary)
 	if s == "" {

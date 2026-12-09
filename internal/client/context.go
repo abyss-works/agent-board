@@ -48,6 +48,11 @@ func (c *Client) EdgeCandidates(ctx context.Context, project, kind string, limit
 	return c.Request(ctx, http.MethodGet, withQuery("/v1/edges/candidates", v), nil, nil)
 }
 
+// CreateEdge creates or confirms an explicit graph edge.
+func (c *Client) CreateEdge(ctx context.Context, body map[string]any) (*Response, error) {
+	return c.Request(ctx, http.MethodPost, "/v1/edges", body, nil)
+}
+
 // DecideEdge confirms or rejects a candidate edge. action is confirm or reject.
 func (c *Client) DecideEdge(ctx context.Context, id int64, action string) (*Response, error) {
 	return c.Request(ctx, http.MethodPost, "/v1/edges/"+strconv.FormatInt(id, 10)+"/"+action, nil, nil)
@@ -129,15 +134,29 @@ func (c *Client) ListRecords(ctx context.Context, project string, f RecordFilter
 	return c.Request(ctx, http.MethodGet, withQuery(p, f.Values()), nil, nil)
 }
 
+func recordPath(project, name string) string {
+	return "/v1/projects/" + url.PathEscape(project) + "/records/" + url.PathEscape(name)
+}
+
 // GetRecord fetches one immutable record document with its content.
 func (c *Client) GetRecord(ctx context.Context, project, name string) (*Response, error) {
-	return c.Request(ctx, http.MethodGet, "/v1/projects/"+url.PathEscape(project)+"/records/"+url.PathEscape(name), nil, nil)
+	return c.Request(ctx, http.MethodGet, recordPath(project, name), nil, nil)
 }
 
 // CreateRecord appends an immutable record document.
 func (c *Client) CreateRecord(ctx context.Context, project string, body map[string]any, wait bool) (*Response, error) {
 	p := "/v1/projects/" + url.PathEscape(project) + "/records"
 	return c.Request(ctx, http.MethodPost, withQuery(p, waitQuery(wait)), body, nil)
+}
+
+// ArchiveRecord marks an immutable record document archived.
+func (c *Client) ArchiveRecord(ctx context.Context, project, name string) (*Response, error) {
+	return c.Request(ctx, http.MethodPost, recordPath(project, name)+"/archive", nil, nil)
+}
+
+// UnarchiveRecord removes the archive mark from an immutable record document.
+func (c *Client) UnarchiveRecord(ctx context.Context, project, name string) (*Response, error) {
+	return c.Request(ctx, http.MethodDelete, recordPath(project, name)+"/archive", nil, nil)
 }
 
 // ListEpics lists the epics of a project; status is open, closed, deleted, a

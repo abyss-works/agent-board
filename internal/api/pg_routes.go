@@ -2450,8 +2450,10 @@ var pgCreateEdgeFields = map[string]bool{
 	"project":                true,
 	"source_type":            true,
 	"source_id":              true,
+	"source_key":             true,
 	"target_type":            true,
 	"target_id":              true,
+	"target_key":             true,
 	"unresolved_target_text": true,
 	"kind":                   true,
 	"confidence":             true,
@@ -2471,9 +2473,11 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	var (
 		projectKey     string
 		sourceTypeRaw  string
-		sourceID       int64
+		sourceID       *int64
+		sourceKey      *string
 		targetTypeRaw  *string
 		targetID       *int64
+		targetKey      *string
 		unresolvedText *string
 		kindRaw        string
 		confidence     *float64
@@ -2482,9 +2486,11 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	if aerr := firstError(
 		decodeField(b, "project", &projectKey),
 		decodeField(b, "source_type", &sourceTypeRaw),
-		decodeField(b, "source_id", &sourceID),
+		decodeOptional(b, "source_id", &sourceID),
+		decodeOptional(b, "source_key", &sourceKey),
 		decodeOptional(b, "target_type", &targetTypeRaw),
 		decodeOptional(b, "target_id", &targetID),
+		decodeOptional(b, "target_key", &targetKey),
 		decodeOptional(b, "unresolved_target_text", &unresolvedText),
 		decodeField(b, "kind", &kindRaw),
 		decodeOptional(b, "confidence", &confidence),
@@ -2495,11 +2501,17 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var details []Detail
-	srcType, ok := model.ParseGraphNodeType(sourceTypeRaw)
-	if !ok {
+	srcType, srcTypeOK := model.ParseGraphNodeType(sourceTypeRaw)
+	if !srcTypeOK {
 		details = append(details, Detail{Field: "source_type", Reason: "invalid_value", Message: "issue, spec, record, epic 중 하나여야 합니다."})
 	}
-	if sourceID < 1 {
+	hasSrcID := sourceID != nil
+	hasSrcKey := sourceKey != nil && strings.TrimSpace(*sourceKey) != ""
+	if hasSrcID && hasSrcKey {
+		details = append(details, Detail{Field: "source", Reason: "invalid_value", Message: "source_id와 source_key 중 하나만 지정해야 합니다."})
+	} else if !hasSrcID && !hasSrcKey {
+		details = append(details, Detail{Field: "source_id", Reason: "invalid_value", Message: "source_id(1 이상의 정수) 또는 source_key가 필요합니다."})
+	} else if hasSrcID && *sourceID < 1 {
 		details = append(details, Detail{Field: "source_id", Reason: "invalid_value", Message: "1 이상의 정수여야 합니다."})
 	}
 	kind, ok := model.ParseEdgeKind(kindRaw)
@@ -2507,24 +2519,27 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		details = append(details, Detail{Field: "kind", Reason: "invalid_value", Message: "supersedes, about, depends_on, related 중 하나여야 합니다."})
 	}
 
-	var targetRef *pgstore.NodeRef
-	hasTargetPair := targetTypeRaw != nil || targetID != nil
+	var targetType model.GraphNodeType
+	hasTargetID := targetID != nil
+	hasTargetKey := targetKey != nil && strings.TrimSpace(*targetKey) != ""
+	hasTargetPair := targetTypeRaw != nil || hasTargetID || hasTargetKey
 	hasUnresolved := unresolvedText != nil && strings.TrimSpace(*unresolvedText) != ""
 	if hasTargetPair == hasUnresolved {
-		details = append(details, Detail{Field: "target", Reason: "invalid_value", Message: "target_type/target_id 또는 unresolved_target_text 중 하나만 지정해야 합니다."})
+		details = append(details, Detail{Field: "target", Reason: "invalid_value", Message: "target_type/target_id(또는 target_key) 또는 unresolved_target_text 중 하나만 지정해야 합니다."})
 	} else if hasTargetPair {
-		if targetTypeRaw == nil || targetID == nil {
-			details = append(details, Detail{Field: "target", Reason: "invalid_value", Message: "target_type과 target_id를 함께 지정해야 합니다."})
+		if targetTypeRaw == nil || (!hasTargetID && !hasTargetKey) {
+			details = append(details, Detail{Field: "target", Reason: "invalid_value", Message: "target_type과 target_id 또는 target_key를 함께 지정해야 합니다."})
+		} else if hasTargetID && hasTargetKey {
+			details = append(details, Detail{Field: "target", Reason: "invalid_value", Message: "target_id와 target_key 중 하나만 지정해야 합니다."})
 		} else {
 			tt, ok := model.ParseGraphNodeType(*targetTypeRaw)
 			if !ok {
 				details = append(details, Detail{Field: "target_type", Reason: "invalid_value", Message: "issue, spec, record, epic 중 하나여야 합니다."})
+			} else {
+				targetType = tt
 			}
-			if *targetID < 1 {
+			if hasTargetID && *targetID < 1 {
 				details = append(details, Detail{Field: "target_id", Reason: "invalid_value", Message: "1 이상의 정수여야 합니다."})
-			}
-			if ok && *targetID >= 1 {
-				targetRef = &pgstore.NodeRef{Type: tt, ID: *targetID}
 			}
 		}
 	}
@@ -2536,6 +2551,36 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		resolvedSourceID int64
+		sourceProjectID  int64
+	)
+	if hasSrcID {
+		resolvedSourceID = *sourceID
+	} else {
+		nid, pid, err := h.graphStore.ResolveNodeByKey(r.Context(), projectKey, srcType, *sourceKey)
+		if err != nil {
+			writeError(w, h.pgStoreError(r, err))
+			return
+		}
+		resolvedSourceID = nid
+		sourceProjectID = pid
+	}
+
+	var targetRef *pgstore.NodeRef
+	if hasTargetPair {
+		if hasTargetID {
+			targetRef = &pgstore.NodeRef{Type: targetType, ID: *targetID}
+		} else {
+			nid, _, err := h.graphStore.ResolveNodeByKey(r.Context(), projectKey, targetType, *targetKey)
+			if err != nil {
+				writeError(w, h.pgStoreError(r, err))
+				return
+			}
+			targetRef = &pgstore.NodeRef{Type: targetType, ID: nid}
+		}
+	}
+
 	var projectID int64
 	if strings.TrimSpace(projectKey) != "" {
 		proj, err := h.pgStore.GetProject(r.Context(), projectKey)
@@ -2544,8 +2589,10 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		projectID = proj.ID
+	} else if sourceProjectID > 0 {
+		projectID = sourceProjectID
 	} else {
-		pid, err := h.graphStore.ResolveNodeProjectID(r.Context(), pgstore.NodeRef{Type: srcType, ID: sourceID})
+		pid, err := h.graphStore.ResolveNodeProjectID(r.Context(), pgstore.NodeRef{Type: srcType, ID: resolvedSourceID})
 		if err != nil {
 			writeError(w, h.pgStoreError(r, err))
 			return
@@ -2556,7 +2603,7 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	tr := TraceFrom(r.Context())
 	edge, err := h.graphStore.UpsertExplicitEdge(r.Context(), pgstore.UpsertEdgeInput{
 		ProjectID:            projectID,
-		Source:               pgstore.NodeRef{Type: srcType, ID: sourceID},
+		Source:               pgstore.NodeRef{Type: srcType, ID: resolvedSourceID},
 		Target:               targetRef,
 		UnresolvedTargetText: unresolvedText,
 		Kind:                 kind,
