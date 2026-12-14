@@ -70,6 +70,20 @@ type contextResult struct {
 	Items         []contextItem `json:"items"`
 }
 
+func checkPersonalScopeUser(c *client.Client, project string, includePersonal bool) error {
+	needsUser := includePersonal
+	for _, p := range splitCSV(project) {
+		if model.IsPersonalScopeAlias(p) {
+			needsUser = true
+			break
+		}
+	}
+	if needsUser && strings.TrimSpace(c.User) == "" {
+		return usageErrorf("personal 스코프 또는 --include-personal 사용 시 --user <ID>(또는 AGB_USER)가 필요합니다.")
+	}
+	return nil
+}
+
 var contextCmd = &command{
 	name: "context", summary: "질문 하나로 관련 문서·이슈와 연결된 이웃을 한 번에 조회 (하이브리드 검색 + 리랭크)",
 	usage: `사용법: agb context <질문...> [옵션]
@@ -79,7 +93,9 @@ var contextCmd = &command{
 리랭커가 실패하면 순위 합산(RRF)으로 대신하고 fallback_mode 에 그 사실을 적습니다.
 
 옵션:
-  --project, -p <P>       프로젝트 키. 없으면 모든 프로젝트
+  --project, -p <P>       프로젝트 키 또는 personal(--user 필수). 없으면 개인 스코프를 제외한 모든 프로젝트
+  --include-personal      개인 지식 베이스(personal)를 검색에 포함합니다(--user 필수, 기본 false)
+  --include-global        전역 프로젝트 문서를 결과에 포함합니다(-p personal 기본 false)
   --no-global             전역 프로젝트 문서를 결과에서 뺍니다
   --type <T>              issue, activity, spec, record. 쉼표 OR
   --max-results <N>       1~10. 기본 3
@@ -93,9 +109,11 @@ var contextCmd = &command{
 		var project, types string
 		var maxResults, hops int
 		var cutoff float64
-		var noGlobal, archived, superseded bool
+		var includePersonal, includeGlobal, noGlobal, archived, superseded bool
 		fs.StringVar(&project, "project", "", "")
 		fs.StringVar(&project, "p", "", "")
+		fs.BoolVar(&includePersonal, "include-personal", false, "")
+		fs.BoolVar(&includeGlobal, "include-global", false, "")
 		fs.BoolVar(&noGlobal, "no-global", false, "")
 		fs.StringVar(&types, "type", "", "")
 		fs.IntVar(&maxResults, "max-results", 0, "")
@@ -114,8 +132,13 @@ var contextCmd = &command{
 		if project != "" {
 			req["project"] = project
 		}
+		if includePersonal {
+			req["include_personal"] = true
+		}
 		if noGlobal {
 			req["include_global"] = false
+		} else if isSet(fs, "include-global") {
+			req["include_global"] = includeGlobal
 		}
 		if t := splitCSV(types); len(t) > 0 {
 			req["source_types"] = t
@@ -137,6 +160,9 @@ var contextCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, includePersonal); err != nil {
 			return err
 		}
 		resp, err := c.ContextQuery(ctx, req)
@@ -667,6 +693,9 @@ var specListCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
+			return err
+		}
 		resp, err := c.ListSpecs(ctx, project, f)
 		if err != nil {
 			return err
@@ -719,6 +748,9 @@ var specPutCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, pos[0], false); err != nil {
+			return err
+		}
 		resp, err := c.UpsertSpec(ctx, pos[0], pos[1], in, wait)
 		if err != nil {
 			return err
@@ -753,6 +785,9 @@ var specGetCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.GetSpec(ctx, project, slug)
@@ -868,6 +903,9 @@ GET /v1/projects/{key}/records. 프로젝트의 불변 기록 문서를 조회�
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
+			return err
+		}
 		resp, err := c.ListRecords(ctx, project, f)
 		if err != nil {
 			return err
@@ -902,6 +940,9 @@ var recordGetCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.GetRecord(ctx, project, name)
@@ -968,6 +1009,9 @@ var recordAddCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, pos[0], false); err != nil {
+			return err
+		}
 		resp, err := c.CreateRecord(ctx, pos[0], in, wait)
 		if err != nil {
 			return err
@@ -994,6 +1038,9 @@ func recordArchiveCommand(name, summary, usage string, call func(c *client.Clien
 			}
 			c, err := a.client(g, true)
 			if err != nil {
+				return err
+			}
+			if err := checkPersonalScopeUser(c, project, false); err != nil {
 				return err
 			}
 			resp, err := call(c, ctx, project, recName)

@@ -173,7 +173,7 @@ func (e *Engine) Query(ctx context.Context, req pg.ContextQueryRequest) (pg.Cont
 		return pg.ContextQueryResponse{}, err
 	}
 
-	projectIDs, err := e.resolveProjectScope(ctx, validated.project, validated.includeGlobal)
+	projectIDs, err := e.resolveProjectScope(ctx, validated.project, validated.includeGlobal, validated.includePersonal, validated.userID)
 	if err != nil {
 		return pg.ContextQueryResponse{}, err
 	}
@@ -282,6 +282,8 @@ func (e *Engine) Query(ctx context.Context, req pg.ContextQueryRequest) (pg.Cont
 type validatedQuery struct {
 	project           string
 	includeGlobal     bool
+	includePersonal   bool
+	userID            string
 	sourceTypes       []string
 	limit             int
 	cutoffThreshold   float64
@@ -320,15 +322,28 @@ func (e *Engine) validateRequest(req pg.ContextQueryRequest) (validatedQuery, er
 	}
 
 	project := strings.TrimSpace(req.Project)
+	isPersonalProject := false
 	if project != "" {
 		project = model.NormalizeProjectKey(project)
-		if !model.ValidProjectKey(project) {
+		if model.IsPersonalScopeAlias(project) {
+			isPersonalProject = true
+		} else if !model.ValidProjectKey(project) {
 			verr.Fields = append(verr.Fields, model.FieldError{
 				Field:   "project",
 				Reason:  "invalid_value",
 				Message: "프로젝트 키 형식이 아닙니다.",
 			})
 		}
+	}
+
+	includePersonal := req.IncludePersonal != nil && *req.IncludePersonal
+	userID := strings.TrimSpace(req.UserID)
+	if (isPersonalProject || includePersonal) && (!req.UserIDExplicit || userID == "") {
+		verr.Fields = append(verr.Fields, model.FieldError{
+			Field:   "user",
+			Reason:  "required",
+			Message: "personal 스코프 또는 include_personal 조회에는 명시적 --user 또는 X-User가 필요합니다.",
+		})
 	}
 
 	limit := req.MaxResults
@@ -390,7 +405,7 @@ func (e *Engine) validateRequest(req pg.ContextQueryRequest) (validatedQuery, er
 		return validatedQuery{}, &verr
 	}
 
-	includeGlobal := true
+	includeGlobal := !isPersonalProject
 	if req.IncludeGlobal != nil {
 		includeGlobal = *req.IncludeGlobal
 	}
@@ -398,6 +413,8 @@ func (e *Engine) validateRequest(req pg.ContextQueryRequest) (validatedQuery, er
 	return validatedQuery{
 		project:           project,
 		includeGlobal:     includeGlobal,
+		includePersonal:   includePersonal,
+		userID:            userID,
 		sourceTypes:       sourceTypes,
 		limit:             limit,
 		cutoffThreshold:   cutoff,
@@ -407,7 +424,35 @@ func (e *Engine) validateRequest(req pg.ContextQueryRequest) (validatedQuery, er
 	}, nil
 }
 
-func (e *Engine) resolveProjectScope(ctx context.Context, projectKey string, includeGlobal bool) ([]int64, error) {
+func (e *Engine) lookupPersonalProjectID(ctx context.Context, userID string) (int64, bool, error) {
+	var id int64
+	err := e.pool.QueryRow(ctx,
+		`SELECT id FROM project WHERE scope_kind = 'personal' AND owner_user_id = $1 AND status <> 'deleted'`,
+		userID,
+	).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return id, true, nil
+}
+
+func (e *Engine) resolveProjectScope(ctx context.Context, projectKey string, includeGlobal, includePersonal bool, userID string) ([]int64, error) {
+	if model.IsPersonalScopeAlias(projectKey) {
+		var ids []int64
+		if pid, ok, err := e.lookupPersonalProjectID(ctx, userID); err != nil {
+			return nil, err
+		} else if ok {
+			ids = append(ids, pid)
+		}
+		if includeGlobal {
+			ids = append(ids, model.GlobalProjectID)
+		}
+		return ids, nil
+	}
+
 	if projectKey != "" {
 		var projID int64
 		err := e.pool.QueryRow(ctx, `SELECT id FROM project WHERE key = $1 AND status <> 'deleted'`, projectKey).Scan(&projID)
@@ -421,10 +466,17 @@ func (e *Engine) resolveProjectScope(ctx context.Context, projectKey string, inc
 		if includeGlobal && projID != model.GlobalProjectID {
 			ids = append(ids, model.GlobalProjectID)
 		}
+		if includePersonal {
+			if pid, ok, err := e.lookupPersonalProjectID(ctx, userID); err != nil {
+				return nil, err
+			} else if ok && pid != projID {
+				ids = append(ids, pid)
+			}
+		}
 		return ids, nil
 	}
 
-	query := `SELECT id FROM project WHERE status = 'active'`
+	query := `SELECT id FROM project WHERE status = 'active' AND scope_kind <> 'personal'`
 	if !includeGlobal {
 		query += ` AND id <> 0`
 	}
@@ -436,14 +488,26 @@ func (e *Engine) resolveProjectScope(ctx context.Context, projectKey string, inc
 	defer rows.Close()
 
 	var ids []int64
+	seen := make(map[int64]bool)
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
 		ids = append(ids, id)
+		seen[id] = true
 	}
-	return ids, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if includePersonal {
+		if pid, ok, err := e.lookupPersonalProjectID(ctx, userID); err != nil {
+			return nil, err
+		} else if ok && !seen[pid] {
+			ids = append(ids, pid)
+		}
+	}
+	return ids, nil
 }
 
 func (e *Engine) resolveQueryEmbedding(ctx context.Context, normQuery string, provider *string) (genID int64, vecLit string, cacheHit bool, embedFailed bool) {

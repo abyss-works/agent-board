@@ -182,6 +182,9 @@ var docSearchCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, f.Project, false); err != nil {
+			return err
+		}
 		resp, err := c.SearchDocuments(ctx, f)
 		if err != nil {
 			return err
@@ -286,6 +289,9 @@ var docListCmd = &command{
 			if err != nil {
 				return err
 			}
+			if err := checkPersonalScopeUser(c, f.Project, false); err != nil {
+				return err
+			}
 			resp, err := c.ListRecords(ctx, f.Project, client.RecordFilter{
 				Kind:            f.Kind,
 				Session:         session,
@@ -299,6 +305,9 @@ var docListCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, f.Project, false); err != nil {
 			return err
 		}
 		resp, err := c.SearchDocuments(ctx, f)
@@ -380,6 +389,9 @@ var docGetCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, key, false); err != nil {
 			return err
 		}
 		resp, err := c.GetDocument(ctx, key, name)

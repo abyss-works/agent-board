@@ -68,6 +68,9 @@ func hydrateEpicSessions(ctx context.Context, q Querier, rows []epicRow, now tim
 // sequential "<PROJECT>-EPIC-<N>" key is generated.
 func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in CreateEpicInput) (model.Epic, error) {
 	projectKey = model.NormalizeProjectKey(projectKey)
+	if model.IsPersonalScopeAlias(projectKey) {
+		return model.Epic{}, ErrProjectScopeRequired
+	}
 	title := strings.TrimSpace(in.Title)
 	var verr model.ValidationError
 	if n := utf8.RuneCountInString(title); n < 1 || n > model.MaxTitleRunes {
@@ -93,6 +96,9 @@ func (s *Store) CreateEpic(ctx context.Context, tr Trace, projectKey string, in 
 		proj, err := getProjectTx(ctx, tx, projectKey, true)
 		if err != nil {
 			return err
+		}
+		if proj.ScopeKind != model.ScopeProject {
+			return ErrProjectScopeRequired
 		}
 		if proj.Status != model.ProjectActive {
 			return ErrProjectNotActive

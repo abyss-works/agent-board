@@ -153,6 +153,9 @@ follow_up_headings 에 적은 제목의 ## 절이 있는 새 문서는 그 항�
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
+			return err
+		}
 		resp, err := c.PutDocumentWith(ctx, project, name, p)
 		if err != nil {
 			return err

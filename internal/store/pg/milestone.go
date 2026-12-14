@@ -92,6 +92,9 @@ func validateStageMilestone(name, description string) error {
 // CreateMilestone adds a three-stage milestone (default status: planned) to an active project.
 func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string, in CreateMilestoneInput) (model.Milestone, error) {
 	projectKey = model.NormalizeProjectKey(projectKey)
+	if model.IsPersonalScopeAlias(projectKey) {
+		return model.Milestone{}, ErrProjectScopeRequired
+	}
 	status := in.Status
 	if status == "" {
 		status = model.MilestonePlanned
@@ -109,6 +112,9 @@ func (s *Store) CreateMilestone(ctx context.Context, tr Trace, projectKey string
 		proj, err := getProjectTx(ctx, tx, projectKey, false)
 		if err != nil {
 			return err
+		}
+		if proj.ScopeKind != model.ScopeProject {
+			return ErrProjectScopeRequired
 		}
 		if proj.Status != model.ProjectActive {
 			return ErrProjectNotActive

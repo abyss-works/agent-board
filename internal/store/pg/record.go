@@ -106,7 +106,7 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 	var err error
 	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
 		err = s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-			proj, err := getProjectTx(ctx, tx, projectKey, false)
+			proj, err := s.resolveScopeForWriteTx(ctx, tx, tr, projectKey)
 			if err != nil {
 				return err
 			}
@@ -265,14 +265,18 @@ func (s *Store) CreateRecord(ctx context.Context, tr Trace, projectKey string, i
 
 // GetRecord returns an immutable record document with its content.
 func (s *Store) GetRecord(ctx context.Context, projectKey, name string) (model.RecordDocument, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), projectKey)
+	if err != nil {
+		return model.RecordDocument{}, err
+	}
+	projectKey = proj.Key
 	var d model.RecordDocument
 	var tagsRaw []byte
 	var recordedAt *time.Time
 	var createdAt, updatedAt time.Time
 	var content string
 	var createdSessID, updatedSessID *int64
-	err := s.pool.QueryRow(ctx,
+	err = s.pool.QueryRow(ctx,
 		`SELECT r.id, p.key, r.name, r.kind, r.recorded_at, r.title, r.tags,
 		        r.archived, r.imported, r.source_path, r.sha256, r.size_bytes, r.content,
 		        r.created_at, r.created_by, r.updated_at, r.updated_by,
@@ -309,10 +313,11 @@ func (s *Store) GetRecord(ctx context.Context, projectKey, name string) (model.R
 
 // ListRecords returns record summaries of a project matching filter and the total count before pagination.
 func (s *Store) ListRecords(ctx context.Context, projectKey string, filter RecordFilter) ([]model.RecordSummary, int, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
-	if _, err := s.GetProject(ctx, projectKey); err != nil {
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), projectKey)
+	if err != nil {
 		return nil, 0, err
 	}
+	projectKey = proj.Key
 	args := []any{projectKey}
 	cond := ` WHERE p.key = $1`
 	if !filter.IncludeArchived {
@@ -410,16 +415,21 @@ func (s *Store) ListRecords(ctx context.Context, projectKey string, filter Recor
 
 // SetRecordArchived toggles the archive flag of an immutable record document.
 func (s *Store) SetRecordArchived(ctx context.Context, tr Trace, projectKey, name string, archived bool) (model.RecordDocument, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
+	resolvedKey := model.NormalizeProjectKey(projectKey)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
+		proj, err := s.resolveScopeForReadTx(ctx, tx, tr, projectKey)
+		if err != nil {
+			return err
+		}
+		resolvedKey = proj.Key
 		var recID, projectID int64
 		var projectStatus string
 		var curArchived bool
-		err := tx.QueryRow(ctx,
+		err = tx.QueryRow(ctx,
 			`SELECT r.id, r.project_id, p.status, r.archived
 			 FROM record_document r JOIN project p ON p.id = r.project_id
 			 WHERE p.key = $1 AND r.name = $2 FOR UPDATE OF r`,
-			projectKey, name,
+			resolvedKey, name,
 		).Scan(&recID, &projectID, &projectStatus, &curArchived)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -456,15 +466,15 @@ func (s *Store) SetRecordArchived(ctx context.Context, tr Trace, projectKey, nam
 		if err != nil {
 			return err
 		}
-		pk := projectKey
-		return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventRecordUpdated, projectKey+"/"+name, tr.Actor, tr.SessionID, map[string]any{
+		pk := resolvedKey
+		return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventRecordUpdated, resolvedKey+"/"+name, tr.Actor, tr.SessionID, map[string]any{
 			"activity_id": actID,
 		})
 	})
 	if err != nil {
 		return model.RecordDocument{}, err
 	}
-	return s.GetRecord(ctx, projectKey, name)
+	return s.GetRecord(model.WithTrace(ctx, tr), resolvedKey, name)
 }
 
 type frontmatterRelationRef struct {
