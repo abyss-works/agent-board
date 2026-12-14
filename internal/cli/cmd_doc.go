@@ -155,7 +155,7 @@ var docSearchCmd = &command{
 문서의 상태이고, 다른 문서를 대체하거나 대체되었으면 표 아래에 이름을 보입니다.
 
 옵션:
-  --project, -p <P>       프로젝트 키. 쉼표로 여러 개(OR). 없으면 모든 프로젝트
+  --project, -p <P>       프로젝트 키 또는 personal(--user 필수). 쉼표로 여러 개(OR). 없으면 개인 스코프를 제외한 모든 프로젝트
   --kind <K>              문서 종류. 쉼표 OR. 종류의 형식은 agb help doc-format
   --state <S>             current(기본, 유효), superseded(대체됨), archived(아카이브), all. 쉼표 OR
   --imported <true|false> 가져온 문서만(true), 일반 문서만(false). 없으면 둘 다
@@ -243,7 +243,7 @@ var docListCmd = &command{
 기본은 유효한(current) 문서만 보입니다. 대체됨·아카이브 문서는 --state 로 넓힙니다.
 
 옵션:
-  --project, -p <P>       프로젝트 키. 쉼표로 여러 개(OR). 없으면 모든 프로젝트
+  --project, -p <P>       프로젝트 키 또는 personal(--user 필수). 쉼표로 여러 개(OR). 없으면 개인 스코프를 제외한 모든 프로젝트
   --kind <K>              문서 종류. 쉼표 OR. 종류의 형식은 agb help doc-format
   --session <세션>        세션 필터 (<세션 ID> 또는 <행위자>/<세션 ID>). 단일 --project 필요
   --state <S>             current(기본, 유효), superseded(대체됨), archived(아카이브), all. 쉼표 OR
@@ -369,7 +369,7 @@ var docGetCmd = &command{
 프로젝트 키는 첫 인자로 주거나 --project 로 줍니다. 둘 다 주면 같은 키여야 합니다.
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <KEY> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <KEY> 인자 대신 줍니다
   --content               원문만 그대로 출력합니다. --json, --table 과 무관합니다
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {

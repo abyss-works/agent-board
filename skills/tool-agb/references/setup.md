@@ -113,8 +113,9 @@ agb setup claude --actor <ID>     # AGB_ACTOR 가 있으면 --actor 없이 실�
      - 또는 공용 토큰(`AGB_TOKEN`)을 `agb config set-token`으로 저장한다.
      - 또는 `SKILL.md`의 "로그인이 필요할 때"를 따라 `agb --actor <ID> login`으로 웹 `/device` 기기 승인을 받는다.
 3. 행위자와 세션 ID는 설정 파일에 두지 않는다.
-   - 에이전트마다 값이 다르므로 명령마다 옵션이나 환경변수(`AGB_ACTOR`, `AGB_SESSION_ID`)로 준다. 유효한 미등록 행위자 ID는 첫 요청 시 `agent`로 자동 등록된다.
-   - 설정 파일이나 셸 프로필에 `owner`를 두지 않는다. 에이전트가 `--actor`를 빠뜨리면 사용자 이름으로 기록되기 때문이다. 사람이 터미널에서 쓸 때는 `--actor owner`를 붙인다.
+   - `--actor`를 생략하면 CLI 기본 행위자 `owner`로 실행되므로, 에이전트는 명령마다 `--actor`/`AGB_ACTOR`와 `--session-id`/`AGB_SESSION_ID`를 지정한다. 유효한 미등록 행위자 ID는 첫 요청 시 `agent`로 자동 등록된다.
+   - 개인 지식 베이스(`personal` 스코프 또는 `--include-personal`)를 사용할 때는 `--user <ID>`(또는 `AGB_USER`)로 귀속 사용자를 명시한다.
+   - 설정 파일이나 셸 프로필에 `owner`를 두지 않는다. 에이전트가 `--actor`를 빠뜨리면 사용자 이름으로 기록되기 때문이다. 사람이 터미널에서 쓸 때는 생략(기본 `owner`)하거나 `--actor owner`를 붙인다.
 
 ### 로컬 서버
 

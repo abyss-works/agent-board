@@ -110,7 +110,8 @@ restore_compose=(docker compose -p "$RESTORE_PROJECT" --env-file "$RESTORE_ENV" 
 
 PostgreSQL 모드 서버는 SQLite 모드의 조회·목록·쓰기 경로를 같은 요청·응답 형태로 제공한다. 설계상 달라지는 점은 다음과 같다.
 
-- 프로젝트 키는 대소문자를 구분하지 않으며 프로젝트 목록에 GLOBAL은 나오지 않는다.
+- 프로젝트 키는 대소문자를 구분하지 않으며 프로젝트 목록에 `GLOBAL`과 개인 지식 베이스(`personal`)는 나오지 않는다.
+- 개인 지식 베이스(`personal` 예약 별칭)는 명시적 `X-User` 헤더를 요구하며, 첫 쓰기 시 사용자별 내부 프로젝트로 지연 생성된다. 기본 검색·프로젝트 목록에서는 격리되고(`include_personal=true`와 명시적 `X-User`가 있을 때만 포함), 이슈·에픽·마일스톤·메시지 등 동적 트래커 쓰기는 `422 project_scope_required`로 거절된다.
 - 주제(topic)는 라벨로 합쳐졌다. `/topics`는 읽기만 되고 쓰기는 `410 topic_removed`다.
 - 마일스톤 상태는 `planned`/`active`/`closed`다(`open`은 `planned`/`active`로 대응). `target_date`는 지원하지 않고 값을 주면 `422 target_date_removed`다.
 - 이슈의 `parent`는 `source_issue_key`를 가진 에픽으로, `depends_on`은 확정된 `depends_on` 간선으로 저장된다.

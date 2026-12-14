@@ -15,14 +15,14 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 - 인증된 요청의 행위자와 세션 ID를 세션으로 자동 등록하고 마지막 호출 시각(1분 단위)을 갱신합니다. 마지막 호출에서 30분이 지나면 멈춤(`stale`)으로 표시하며, 부모·자식 세션 관계와 역할·이슈·작업 위치(`location`)·대기 상태(`waiting_approval`, `waiting_input`, `waiting_external`)를 남깁니다(`agb session`). 같은 저장소·브랜치(원격 URL 정규화 기준, 원격이 없으면 호스트·워크트리·브랜치 기준)를 쓰는 활성 또는 대기 유효 세션은 읽을 때 `location_conflicts`로 계산해 알립니다(`agb issue comment --location`도 현재 세션의 작업 위치를 함께 갱신하고 충돌 시 경고합니다). 대기 중인 세션이 다음 쓰기 요청을 성공시키면 대기 상태는 자동으로 풀립니다. 맥락의 단위는 여전히 이슈입니다.
 - 사용자가 답할 것(검토 대기, 결정이 필요한 질문과 그 이슈를 기다리는 활성 대기 세션 `decisions.items[].waiting_sessions`, 검증 필요 이슈, 사용자가 직접 할 일, 대기 세션)과 에이전트가 집어 갈 다음 작업(우선순위 큐)을 나눠 보여 줍니다(`agb agenda`, `agb project overview`).
 - 결정, 사고, 보고 같은 마크다운 기록 문서를 원문 그대로 보관합니다. 올린 원문은 고칠 수 없고, 아카이브 표시와 문서 사이의 관계(대체, 관련, 이슈 연결)만 바꿀 수 있습니다.
-- 이슈, 댓글, 기록 문서를 키워드(SQLite FTS5)로 찾고, 임베딩 API를 설정하면 의미 검색을 섞어 찾습니다. 이슈와 문서의 연결을 따라가 선례를 모아 봅니다(`agb recall`, `agb graph`).
+- 이슈, 댓글, 스펙, 기록 문서를 키워드(PGroonga / SQLite FTS5)와 의미(pgvector / 임베딩 API) 하이브리드 검색으로 찾고, 연결된 이웃을 한 번에 가져옵니다(`agb context`, `agb recall`, `agb graph`). 개인 지식 베이스(`personal`, `--user` 필수)는 기본 프로젝트 목록과 미지정 검색에서 격리됩니다.
 - 다른 세션이나 기기에 짧은 맥락을 넘기는 만료형 메시지 공간을 둡니다(`agb msg`). `--to` 라벨, 특정 세션(`--to-session`), 역할(`--to-role`), 이슈(`--issue`), 답장(`--reply-to`)을 지정할 수 있고, 세션 지정 메시지는 해당 세션의 기본·미확인 목록과 세션 시작 훅에만 나타납니다. 한 메시지를 여러 쪽이 읽을 수 있고, 읽은 쪽은 처리한 뒤 자기 이름으로 확인 표시를 남겨 확인하지 않은 메시지만 받아 봅니다.
 - 모든 도메인 쓰기를 단조 증가하는 통합 이벤트 스트림으로 저장하고, 조회(`GET /v1/events`)와 SSE 구독(`GET /v1/events/stream`, `agb watch`)을 제공합니다.
 
 ## 설계 원칙
 
 - API가 먼저입니다. CLI와 웹은 같은 REST API를 쓰는 클라이언트이고, 업무 규칙은 서버에만 있습니다.
-- 서버가 데이터를 단독으로 소유합니다. SQLite 파일 하나를 서버만 열고, 여러 기기는 API로만 접근합니다.
+- 서버가 데이터를 단독으로 소유합니다. 운영 주 저장소는 PostgreSQL 17(`pgvector`, `PGroonga`)이며, SQLite 단독 모드(`--local` 또는 `AGB_DATABASE_URL` 미지정)는 레거시 호환 모드로 제공합니다. 여러 기기는 API로만 접근합니다.
 - 기록은 지우지 않습니다. 이슈, 프로젝트, 주제, 마일스톤의 변경은 행위자, 세션, 기기, 시각, 바뀐 필드의 이전 값과 함께 남습니다. 문서의 아카이브와 관계 변경도 같은 방식으로 남고, 메시지 삭제는 삭제한 행위자와 시각만 남깁니다. 이슈, 프로젝트, 주제, 마일스톤의 삭제는 행을 지우지 않는 상태 변경이라 다른 상태로 되돌릴 수 있습니다. 메시지는 행을 지우지 않지만, 짧게 사는 만료형 데이터라 변경의 이전 값을 남기지 않고 삭제를 되돌리는 경로도 두지 않습니다. 이 두 가지가 보존 원칙의 예외입니다. 지운 메시지와 기간이 지난 메시지는 기본 목록에서만 빠지고, `agb msg list --all`과 `agb msg get`으로 볼 수 있습니다. 메시지의 확인 표시(`agb msg ack`)는 읽은 쪽 이름마다 한 번 남기고 고치거나 지우지 않으며, 메시지를 지우지도 않습니다.
 - 데이터를 주고, 판단은 하지 않습니다. agb는 저장하고 꺼내 줍니다. 반복되는 문제를 규칙으로 올릴지 같은 판단은 읽는 쪽(사용자나 에이전트)이 합니다.
 - 외부 도구가 아는 상태는 저장하지 않습니다. git 브랜치, 커밋, PR은 참조(`refs`)로만 가리킵니다.
@@ -37,7 +37,7 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 
 ## 핵심 개념과 데이터 모델
 
-저장소는 SQLite 파일 하나(`<AGB_DATA_DIR>/agb.db`)입니다. 스키마는 `internal/store/migrations/`의 SQL로 만들어지며 서버가 시작할 때 빠진 마이그레이션을 순서대로 적용합니다.
+운영 주 저장소는 PostgreSQL 17(`AGB_DATABASE_URL`, `internal/store/pg/migrations/`)이며, `AGB_DATABASE_URL`을 비우면 단일 SQLite 파일(`<AGB_DATA_DIR>/agb.db`, `internal/store/migrations/`) 호환 모드로 동작합니다. 서버가 시작할 때 빠진 마이그레이션을 순서대로 적용합니다.
 
 | 엔티티 | 주요 필드 | 상태 | 관계 |
 |---|---|---|---|
@@ -74,7 +74,8 @@ agent-board(`agb`)는 사용자 한 사람과 그 사용자의 AI 코딩 에이�
 
 - 일반 문서는 이름이 `yyyy-mm-dd-HHMM-<종류>-<slug>.md`이고 `title`이 필수입니다. 가져온 문서(`imported`)는 저장소 기준 상대 경로를 이름으로 씁니다.
 - 종류는 형식(`^[a-z][a-z0-9_]*$`, 32자 이하)만 검사합니다. 어떤 종류를 쓸지는 문서를 올리는 저장소가 정합니다.
-- 같은 이름에 다른 원문을 올리면 409(`immutable`)로 거절합니다. 1MiB를 넘는 문서와 `_`로 시작하거나 `.example.md`로 끝나는 서식 파일은 받지 않습니다.
+- 같은 이름에 다른 원문을 올리면 409(`immutable`)로 거절합니다. 2MiB를 넘는 문서(스펙·기록 포함)와 `_`로 시작하거나 `.example.md`로 끝나는 서식 파일은 받지 않습니다.
+- 개인 지식 베이스(`personal`) 스코프에 스펙·기록·문서를 저장하거나 조회할 때는 명시적 `--user <ID>`(HTTP `X-User`)가 필요합니다. 기본 프로젝트 목록과 미지정 검색에서는 격리되며, 이슈·에픽·마일스톤·메시지 같은 동적 트래커 쓰기는 `422 project_scope_required`로 차단합니다.
 - 상태는 저장하지 않고 계산합니다. 아카이브 표시가 있으면 `archived`, 다른 문서의 `supersedes`가 가리키면 `superseded`, 아니면 `current`입니다.
 - 어떤 저장소의 어떤 파일을 올릴지는 그 저장소 최상위의 `.agb.json`이 정합니다. 이 파일은 CLI만 읽고 서버는 모릅니다. 형식은 `agb help repo-config`에 있습니다.
 
@@ -300,7 +301,8 @@ CLI는 옵션, 환경변수, 설정 파일 순으로 값을 정합니다. 설정
 | 환경변수 | 옵션 | 뜻 |
 |---|---|---|
 | `AGB_URL` | `--url` | 서버 주소 |
-| `AGB_ACTOR` | `--actor` | 행위자 |
+| `AGB_ACTOR` | `--actor` | 행위자. 생략 시 기본 `owner` |
+| `AGB_USER` | `--user` | 귀속 사용자(선택, `personal` 스코프·`--include-personal` 시 필수) |
 | `AGB_SESSION_ID` | `--session-id` | 세션 ID. 기본 `cli-YYYYMMDD` |
 | `AGB_CLIENT_HOST` | `--client-host` | 기기 이름. 기본 호스트 이름 |
 | `AGB_TOKEN` | (없음) | 공용 토큰. 토큰은 옵션으로 받지 않음 |
@@ -360,9 +362,17 @@ agb --actor owner issue verify APP-12
 agb release check -p APP --milestone v1.0
 ```
 
-기록 문서와 검색:
+기록 문서, 스펙, 간선과 컨텍스트 검색:
 
 ```bash
+agb context "정렬 기준" -p APP                           # 하이브리드 검색 + 리랭크 + 이웃 확장
+agb context "내 메모" -p personal --user owner           # 개인 지식 베이스 전용 검색
+agb context "정렬 기준" --include-personal --user owner  # 전체 프로젝트 + 개인 지식 베이스 포함
+agb spec put APP auth-spec --title "인증 스펙" --body-file spec.md --wait
+agb record add APP 2026-12-01-1000-decision-sort.md --kind decision --body-file doc.md --wait
+agb record add personal note.md --kind note --user owner --body-file note.md
+agb record archive APP 2026-12-01-1000-decision-sort.md
+agb edge add spec:APP/auth-spec supersedes record:APP/2026-12-01-1000-decision-sort.md
 agb init -p APP                      # .agb.json 생성. documents 규칙과 new 설정(서식, 출력 폴더)을 채워야 doc new가 동작함
 agb doc new decision --slug sort-order --title "정렬 기준"
 agb doc check
@@ -401,7 +411,9 @@ agb stats
 | 주제 | `GET, POST /projects/{key}/topics`, `PATCH, DELETE /topics/{id}` |
 | 마일스톤 | `GET, POST /projects/{key}/milestones`, `GET, PATCH, DELETE /milestones/{id}` |
 | 이슈 | `GET, POST /issues`, `GET, PATCH, DELETE /issues/{key}`, `POST, DELETE /issues/{key}/verify`, `POST, DELETE /issues/{key}/claim`, `GET /issues/{key}/claims`, `POST /issues/{key}/comments`, `GET /issues/{key}/activity`, `GET /activity` |
-| 기록 문서 | `GET /projects/{key}/documents`, `POST /projects/{key}/documents:batch`, `GET /documents`(검색), `GET, PUT /projects/{key}/documents/{name}`, `POST, DELETE .../{name}/archive`, `POST, DELETE .../{name}/relations`, `GET .../{name}/activity` |
+| 에픽·단계·작업 구간 | `GET, POST /projects/{key}/epics`, `GET, PATCH /epics/{key}`, `GET /projects/{key}/ready`, `GET, POST /issues/{key}/spans`, `GET, PATCH /spans/{id}`, `POST /spans/{id}/git`, `GET /epics/{key}/spans`, `GET /sessions/{actor}/{session}/spans`, `GET /commits/{sha}` |
+| 스펙·기록·간선·컨텍스트 | `GET /projects/{key}/specs`, `GET, PUT /projects/{key}/specs/{slug}`, `GET, POST /projects/{key}/records`, `GET /projects/{key}/records/{name}`, `POST, DELETE .../records/{name}/archive`, `POST /edges`, `GET /edges/candidates`, `POST /edges/{id}/confirm\|reject`, `DELETE /edges/{id}`, `POST /context/query` |
+| 기록 문서(호환) | `GET /projects/{key}/documents`, `POST /projects/{key}/documents:batch`, `GET /documents`(검색), `GET, PUT /projects/{key}/documents/{name}`, `POST, DELETE .../{name}/archive`, `POST, DELETE .../{name}/relations`, `GET .../{name}/activity` |
 | 메시지 | `GET, POST /projects/{key}/messages`, `GET, DELETE /messages/{id}`, `POST /messages/{id}/ack` |
 | 이벤트 | `GET /events`, `GET /events/stream`(SSE, `Last-Event-ID` 지원) |
 | 조회 | `GET /board`, `GET /queue`, `GET /labels`, `GET /agenda`, `GET /digest`, `GET /search`, `GET /graph`, `GET /templates` |
@@ -413,7 +425,7 @@ agb stats
 
 ## 웹 클라이언트
 
-`web/`은 React 19, React Router 7, TanStack Query, Tailwind CSS 4, Radix UI로 만든 단일 페이지 앱입니다. 화면은 현황(`/overview`), 보드(`/board`, 드래그로 상태 변경), 이슈 목록과 상세(`/issues`, `/issues/:key`), 활동(`/activity`), 마일스톤, 기록 문서, 기기 승인(`/device`), 토큰 관리(`/tokens`)입니다.
+`web/`은 React 19, React Router 7, TanStack Query, Tailwind CSS 4, Radix UI로 만든 단일 페이지 앱입니다. 화면은 현황(`/overview`), 보드(`/board`, 드래그로 상태 변경), 이슈 목록과 상세(`/issues`, `/issues/:key`), 활동(`/activity`), 에픽·마일스톤(`/stages`, `/epics/:key`), 세션(`/sessions`), 메시지(`/messages`), 기록 문서(`/documents`), 컨텍스트 검색(`/context`), 스펙(`/specs`), 간선 후보 검토(`/review`), Git 커밋 역조회(`/commits`), 행위자(`/actors`), 기기 승인(`/device`), 토큰 관리(`/tokens`)입니다.
 
 - 로그인은 내장 웹 인증(패스키, 1회용 개통·로그인·초대 링크 `/?login=<코드>`, `HttpOnly` 장기 세션 쿠키 `agb_session` 90일·잔여 60일 미만 자동 연장)으로 동작합니다.
 - 서버가 `AGB_AUTH_MODE=none`이거나 `--local` 모드이면 별도 로그인 절차 없이 바로 진입합니다. `AGB_AUTH_MODE=required`인 원격 서버는 첫 기동 시 서버 로그에 출력되는 1회용 개통 링크나 `agb web`·`agb auth link`로 받은 링크로 진입한 뒤 패스키를 등록해 다음부터 패스키로 로그인합니다.

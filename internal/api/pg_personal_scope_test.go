@@ -92,4 +92,72 @@ func TestPGPersonalScopeHTTPContracts(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Errorf("POST /v1/context/query personal with X-User: status=%d want 200 body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 6. Edge candidates with project=personal: missing X-User -> 422, explicit X-User -> 200.
+	rec = doReq(http.MethodGet, "/v1/edges/candidates?project=personal", nil, "")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("GET /v1/edges/candidates?project=personal without X-User: status=%d want 422 body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodGet, "/v1/edges/candidates?project=personal", nil, "alice")
+	if rec.Code != http.StatusOK {
+		t.Errorf("GET /v1/edges/candidates?project=personal with X-User: status=%d want 200 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Create a personal spec, then create edges using personal alias (project & key prefix).
+	rec = doReq(http.MethodPut, "/v1/projects/personal/specs/my-spec", map[string]any{
+		"kind": "spec", "title": "Personal Spec", "content": "# Personal Spec\n",
+	}, "alice")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT personal spec with X-User: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Missing X-User with personal key prefix -> 422.
+	rec = doReq(http.MethodPost, "/v1/edges", map[string]any{
+		"source_type": "spec",
+		"source_key":  "personal/my-spec",
+		"kind":        "supersedes",
+		"target_type": "record",
+		"target_key":  "personal/note1.md",
+	}, "")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("POST /v1/edges personal key without X-User: status=%d want 422 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Missing X-User with project=personal -> 422.
+	rec = doReq(http.MethodPost, "/v1/edges", map[string]any{
+		"project":     "personal",
+		"source_type": "spec",
+		"source_key":  "my-spec",
+		"kind":        "related",
+		"target_type": "record",
+		"target_key":  "note1.md",
+	}, "")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Errorf("POST /v1/edges project=personal without X-User: status=%d want 422 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Explicit X-User with personal/ key prefix -> 201.
+	rec = doReq(http.MethodPost, "/v1/edges", map[string]any{
+		"source_type": "spec",
+		"source_key":  "personal/my-spec",
+		"kind":        "supersedes",
+		"target_type": "record",
+		"target_key":  "personal/note1.md",
+	}, "alice")
+	if rec.Code != http.StatusCreated {
+		t.Errorf("POST /v1/edges personal key with X-User: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Explicit X-User with project=personal + unqualified names -> 201.
+	rec = doReq(http.MethodPost, "/v1/edges", map[string]any{
+		"project":     "personal",
+		"source_type": "spec",
+		"source_key":  "my-spec",
+		"kind":        "related",
+		"target_type": "record",
+		"target_key":  "note1.md",
+	}, "alice")
+	if rec.Code != http.StatusCreated {
+		t.Errorf("POST /v1/edges project=personal with X-User: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+	}
 }

@@ -79,12 +79,19 @@ func TestEmbeddingProviderReachesEveryEmbeddingRequest(t *testing.T) {
 			t.Errorf("Shutdown: %v", err)
 		}
 	}()
-	// Each request uses its own connection, so none is left open and unused
-	// for Shutdown to wait on.
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	tr := &http.Transport{}
+	client := &http.Client{Transport: tr}
+	defer tr.CloseIdleConnections()
 	do := func(method, path, body string) {
 		t.Helper()
-		req, _ := http.NewRequest(method, "http://"+addr+path, strings.NewReader(body))
+		var bodyReader io.Reader
+		if body != "" {
+			bodyReader = strings.NewReader(body)
+		}
+		req, _ := http.NewRequest(method, "http://"+addr+path, bodyReader)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		req.Header.Set("Authorization", "Bearer "+testToken)
 		req.Header.Set("X-Actor", "owner")
 		req.Header.Set("X-Session-Id", "s1")
@@ -109,13 +116,15 @@ func TestEmbeddingProviderReachesEveryEmbeddingRequest(t *testing.T) {
 	do("GET", "/v1/search?q=issue", "")
 
 	mu.Lock()
-	defer mu.Unlock()
-	if len(indexing) == 0 || len(query) == 0 {
-		t.Fatalf("embedding requests: %d indexing, %d query, want at least one of each", len(indexing), len(query))
+	indexingCopy := append([]string(nil), indexing...)
+	queryCopy := append([]string(nil), query...)
+	mu.Unlock()
+	if len(indexingCopy) == 0 || len(queryCopy) == 0 {
+		t.Fatalf("embedding requests: %d indexing, %d query, want at least one of each", len(indexingCopy), len(queryCopy))
 	}
-	for _, got := range append(indexing, query...) {
+	for _, got := range append(indexingCopy, queryCopy...) {
 		if got != provider {
-			t.Errorf("provider in an embedding request = %q, want %s (indexing %q, query %q)", got, provider, indexing, query)
+			t.Errorf("provider in an embedding request = %q, want %s (indexing %q, query %q)", got, provider, indexingCopy, queryCopy)
 			break
 		}
 	}
