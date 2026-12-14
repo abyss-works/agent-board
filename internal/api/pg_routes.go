@@ -233,6 +233,18 @@ func (h *handler) pgStoreError(r *http.Request, err error) *apiError {
 		}
 	case errors.Is(err, pgstore.ErrGlobalProjectProtected):
 		return conflict("protected", "GLOBAL 전역 프로젝트는 삭제할 수 없습니다.")
+	case errors.Is(err, pgstore.ErrPersonalScopeProtected):
+		return &apiError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "personal_scope_protected",
+			Message: "개인 지식 베이스(personal) 스코프는 프로젝트 관리 경로로 생성·수정·삭제할 수 없습니다.",
+		}
+	case errors.Is(err, pgstore.ErrProjectScopeRequired):
+		return &apiError{
+			Status:  http.StatusUnprocessableEntity,
+			Code:    "project_scope_required",
+			Message: "이 작업은 일반 프로젝트(project) 스코프에서만 허용됩니다. 프로젝트 키를 지정하세요.",
+		}
 	case errors.Is(err, pgstore.ErrProjectNotActive):
 		return conflict("project_not_active", "활성 상태가 아닌 프로젝트에는 쓸 수 없습니다.")
 	case errors.Is(err, pgstore.ErrVersionMismatch):
@@ -2291,6 +2303,7 @@ var pgContextQueryFields = map[string]bool{
 	"query":              true,
 	"project":            true,
 	"include_global":     true,
+	"include_personal":   true,
 	"source_types":       true,
 	"max_results":        true,
 	"limit":              true,
@@ -2320,6 +2333,7 @@ func (h *handler) pgContextQuery(w http.ResponseWriter, r *http.Request) {
 		decodeField(b, "query", &req.Query),
 		decodeField(b, "project", &req.Project),
 		decodeOptional(b, "include_global", &req.IncludeGlobal),
+		decodeOptional(b, "include_personal", &req.IncludePersonal),
 		decodeList(b, "source_types", &req.SourceTypes),
 		decodeOptional(b, "confidence_cutoff", &req.ConfidenceCutoff),
 		decodeField(b, "expand_hops", &req.ExpandHops),
@@ -2352,6 +2366,10 @@ func (h *handler) pgContextQuery(w http.ResponseWriter, r *http.Request) {
 	if !hasMax && hasLimit {
 		req.MaxResults = limitVal
 	}
+
+	tr := TraceFrom(r.Context())
+	req.UserID = tr.UserID
+	req.UserIDExplicit = tr.UserIDExplicit
 
 	res, err := h.contextEngine.Query(r.Context(), req)
 	if err != nil {

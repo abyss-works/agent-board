@@ -115,7 +115,7 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 	var err error
 	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
 		err = s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-			proj, err := getProjectTx(ctx, tx, projectKey, false)
+			proj, err := s.resolveScopeForWriteTx(ctx, tx, tr, projectKey)
 			if err != nil {
 				return err
 			}
@@ -257,13 +257,17 @@ func (s *Store) UpsertSpec(ctx context.Context, tr Trace, projectKey, slug strin
 
 // GetSpec returns a spec document together with its current revision content.
 func (s *Store) GetSpec(ctx context.Context, projectKey, slug string) (model.SpecDocument, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), projectKey)
+	if err != nil {
+		return model.SpecDocument{}, err
+	}
+	projectKey = proj.Key
 	var d model.SpecDocument
 	var tagsRaw []byte
 	var createdAt, updatedAt time.Time
 	var content string
 	var createdSessID, updatedSessID *int64
-	err := s.pool.QueryRow(ctx,
+	err = s.pool.QueryRow(ctx,
 		`SELECT d.id, p.key, d.slug, d.kind, d.title, d.tags,
 		        d.current_revision_id, r.revision_no, r.sha256, r.size_bytes, r.content,
 		        d.archived, d.created_at, d.created_by, d.updated_at, d.updated_by,
@@ -301,10 +305,11 @@ func (s *Store) GetSpec(ctx context.Context, projectKey, slug string) (model.Spe
 
 // ListSpecs returns spec summaries of a project matching filter and the total count before pagination.
 func (s *Store) ListSpecs(ctx context.Context, projectKey string, filter SpecFilter) ([]model.SpecSummary, int, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
-	if _, err := s.GetProject(ctx, projectKey); err != nil {
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), projectKey)
+	if err != nil {
 		return nil, 0, err
 	}
+	projectKey = proj.Key
 	args := []any{projectKey}
 	cond := ` WHERE p.key = $1`
 	if !filter.IncludeArchived {
@@ -385,9 +390,13 @@ func (s *Store) ListSpecs(ctx context.Context, projectKey string, filter SpecFil
 
 // ListSpecRevisions returns all append-only revisions of a spec newest first.
 func (s *Store) ListSpecRevisions(ctx context.Context, projectKey, slug string) ([]model.SpecRevision, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), projectKey)
+	if err != nil {
+		return nil, err
+	}
+	projectKey = proj.Key
 	var docID int64
-	err := s.pool.QueryRow(ctx,
+	err = s.pool.QueryRow(ctx,
 		`SELECT d.id FROM spec_document d JOIN project p ON p.id = d.project_id WHERE p.key = $1 AND d.slug = $2`,
 		projectKey, slug,
 	).Scan(&docID)
@@ -426,16 +435,21 @@ func (s *Store) ListSpecRevisions(ctx context.Context, projectKey, slug string) 
 
 // SetSpecArchived updates the archive flag of a spec document.
 func (s *Store) SetSpecArchived(ctx context.Context, tr Trace, projectKey, slug string, archived bool) (model.SpecDocument, error) {
-	projectKey = model.NormalizeProjectKey(projectKey)
+	resolvedKey := model.NormalizeProjectKey(projectKey)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
+		proj, err := s.resolveScopeForReadTx(ctx, tx, tr, projectKey)
+		if err != nil {
+			return err
+		}
+		resolvedKey = proj.Key
 		var docID, projectID int64
 		var projectStatus string
 		var curArchived bool
-		err := tx.QueryRow(ctx,
+		err = tx.QueryRow(ctx,
 			`SELECT d.id, d.project_id, p.status, d.archived
 			 FROM spec_document d JOIN project p ON p.id = d.project_id
 			 WHERE p.key = $1 AND d.slug = $2 FOR UPDATE OF d`,
-			projectKey, slug,
+			resolvedKey, slug,
 		).Scan(&docID, &projectID, &projectStatus, &curArchived)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -472,13 +486,13 @@ func (s *Store) SetSpecArchived(ctx context.Context, tr Trace, projectKey, slug 
 		if err != nil {
 			return err
 		}
-		pk := projectKey
-		return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventSpecUpdated, projectKey+"/"+slug, tr.Actor, tr.SessionID, map[string]any{
+		pk := resolvedKey
+		return emitEventTx(ctx, tx, events, now, &projectID, &pk, model.EventSpecUpdated, resolvedKey+"/"+slug, tr.Actor, tr.SessionID, map[string]any{
 			"activity_id": actID,
 		})
 	})
 	if err != nil {
 		return model.SpecDocument{}, err
 	}
-	return s.GetSpec(ctx, projectKey, slug)
+	return s.GetSpec(model.WithTrace(ctx, tr), resolvedKey, slug)
 }

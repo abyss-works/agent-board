@@ -88,6 +88,13 @@ func (c *Client) WithModel(modelName string) *Client {
 	return &cp
 }
 
+// WithUser returns a shallow copy of c that sends userID in X-User.
+func (c *Client) WithUser(userID string) *Client {
+	cp := *c
+	cp.User = userID
+	return &cp
+}
+
 // send is Request, with the token and the trace headers only when
 // authenticated is true. The two calls that start a login are made before the
 // client has a token and send none of them.

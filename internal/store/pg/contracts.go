@@ -26,7 +26,9 @@ var (
 	ErrDuplicateName          = errors.New("duplicate name")
 	ErrDuplicateMilestoneName = errors.New("duplicate milestone name")
 	ErrProjectNotActive       = errors.New("project not active")
+	ErrProjectScopeRequired   = errors.New("project scope required")
 	ErrGlobalProjectProtected = errors.New("global scope project cannot be deleted")
+	ErrPersonalScopeProtected = errors.New("personal scope project cannot be modified or deleted")
 	ErrVersionMismatch        = errors.New("version mismatch")
 	ErrMilestoneScopeLocked   = errors.New("active milestone requires P0 or bug issue unless forced with reason")
 	ErrEdgeAlreadyDecided     = errors.New("edge already decided")
@@ -716,6 +718,9 @@ type ContextQueryRequest struct {
 	Query             string     `json:"query"`
 	Project           string     `json:"project,omitempty"`
 	IncludeGlobal     *bool      `json:"include_global,omitempty"`
+	IncludePersonal   *bool      `json:"include_personal,omitempty"`
+	UserID            string     `json:"-"`
+	UserIDExplicit    bool       `json:"-"`
 	SourceTypes       []string   `json:"source_types,omitempty"`
 	MaxResults        int        `json:"max_results,omitempty"`
 	ConfidenceCutoff  *float64   `json:"confidence_cutoff,omitempty"`

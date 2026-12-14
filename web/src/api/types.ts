@@ -3,6 +3,7 @@
 export type IssueType = 'feature' | 'bug' | 'design' | 'idea' | 'observation'
 export type IssueStatus = 'backlog' | 'doing' | 'review' | 'done' | 'cancelled' | 'deleted'
 export type ProjectStatus = 'active' | 'archived' | 'deleted'
+export type ScopeKind = 'project' | 'global' | 'personal'
 export type Priority = 'P0' | 'P1' | 'P2' | 'P3'
 export type VerificationState = 'none' | 'pending' | 'verified'
 export type ActorKind = 'user' | 'agent'
@@ -53,6 +54,8 @@ export interface SessionSummary {
 export interface Project {
   key: string
   name: string
+  scope_kind?: ScopeKind
+  owner_user_id?: string
   status: ProjectStatus
   created_at: string
   updated_at: string

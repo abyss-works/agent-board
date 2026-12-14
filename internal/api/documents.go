@@ -341,7 +341,7 @@ func (h *handler) searchDocuments(w http.ResponseWriter, r *http.Request) {
 	}
 	rejectLocation(q)
 	for _, p := range f.Projects {
-		if !model.ValidProjectKey(p) {
+		if !model.ValidProjectKey(p) && !model.IsPersonalScopeAlias(p) {
 			q.add("project", "프로젝트 키 형식이 아닙니다.")
 		}
 	}
