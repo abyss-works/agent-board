@@ -2417,6 +2417,36 @@ func (h *handler) pgReadyIssues(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func resolvePersonalScopeKey(tr model.Trace, raw string) (string, *apiError) {
+	if !model.IsPersonalScopeAlias(raw) {
+		return raw, nil
+	}
+	uid := strings.TrimSpace(tr.UserID)
+	if !tr.UserIDExplicit || uid == "" {
+		return "", validationFailed([]Detail{{
+			Field:   "user",
+			Reason:  "required",
+			Message: "personal 스코프에는 명시적 --user 또는 X-User가 필요합니다.",
+		}})
+	}
+	return model.PersonalProjectKeyForUser(uid), nil
+}
+
+func resolvePersonalNodeKey(tr model.Trace, nodeType model.GraphNodeType, raw string) (string, *apiError) {
+	if nodeType != model.GraphNodeSpec && nodeType != model.GraphNodeRecord {
+		return raw, nil
+	}
+	projKey, rest, ok := strings.Cut(strings.TrimSpace(raw), "/")
+	if !ok || !model.IsPersonalScopeAlias(projKey) {
+		return raw, nil
+	}
+	resolvedProj, aerr := resolvePersonalScopeKey(tr, projKey)
+	if aerr != nil {
+		return "", aerr
+	}
+	return resolvedProj + "/" + rest, nil
+}
+
 func (h *handler) pgListEdgeCandidates(w http.ResponseWriter, r *http.Request) {
 	q := newQuery(r)
 	f := pgstore.CandidateFilter{
@@ -2424,7 +2454,7 @@ func (h *handler) pgListEdgeCandidates(w http.ResponseWriter, r *http.Request) {
 		Limit:   q.limit(50, 200),
 		Offset:  q.offset(),
 	}
-	if f.Project != "" && !model.ValidProjectKey(f.Project) {
+	if f.Project != "" && !model.ValidProjectKey(f.Project) && !model.IsPersonalScopeAlias(f.Project) {
 		q.add("project", "프로젝트 키 형식이 아닙니다.")
 	}
 	if v := q.one("kind"); v != "" {
@@ -2454,6 +2484,14 @@ func (h *handler) pgListEdgeCandidates(w http.ResponseWriter, r *http.Request) {
 	if aerr := q.finish(); aerr != nil {
 		writeError(w, aerr)
 		return
+	}
+	if model.IsPersonalScopeAlias(f.Project) {
+		resolved, aerr := resolvePersonalScopeKey(TraceFrom(r.Context()), f.Project)
+		if aerr != nil {
+			writeError(w, aerr)
+			return
+		}
+		f.Project = resolved
 	}
 
 	items, total, err := h.graphStore.ListCandidatesPaged(r.Context(), f)
@@ -2569,6 +2607,13 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tr := TraceFrom(r.Context())
+	resolvedProjectKey, aerr := resolvePersonalScopeKey(tr, projectKey)
+	if aerr != nil {
+		writeError(w, aerr)
+		return
+	}
+
 	var (
 		resolvedSourceID int64
 		sourceProjectID  int64
@@ -2576,7 +2621,12 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	if hasSrcID {
 		resolvedSourceID = *sourceID
 	} else {
-		nid, pid, err := h.graphStore.ResolveNodeByKey(r.Context(), projectKey, srcType, *sourceKey)
+		srcKey, aerr := resolvePersonalNodeKey(tr, srcType, *sourceKey)
+		if aerr != nil {
+			writeError(w, aerr)
+			return
+		}
+		nid, pid, err := h.graphStore.ResolveNodeByKey(r.Context(), resolvedProjectKey, srcType, srcKey)
 		if err != nil {
 			writeError(w, h.pgStoreError(r, err))
 			return
@@ -2590,7 +2640,12 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		if hasTargetID {
 			targetRef = &pgstore.NodeRef{Type: targetType, ID: *targetID}
 		} else {
-			nid, _, err := h.graphStore.ResolveNodeByKey(r.Context(), projectKey, targetType, *targetKey)
+			dstKey, aerr := resolvePersonalNodeKey(tr, targetType, *targetKey)
+			if aerr != nil {
+				writeError(w, aerr)
+				return
+			}
+			nid, _, err := h.graphStore.ResolveNodeByKey(r.Context(), resolvedProjectKey, targetType, dstKey)
 			if err != nil {
 				writeError(w, h.pgStoreError(r, err))
 				return
@@ -2600,8 +2655,8 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var projectID int64
-	if strings.TrimSpace(projectKey) != "" {
-		proj, err := h.pgStore.GetProject(r.Context(), projectKey)
+	if strings.TrimSpace(resolvedProjectKey) != "" {
+		proj, err := h.pgStore.GetProject(r.Context(), resolvedProjectKey)
 		if err != nil {
 			writeError(w, h.pgStoreError(r, err))
 			return
@@ -2618,7 +2673,6 @@ func (h *handler) pgCreateEdge(w http.ResponseWriter, r *http.Request) {
 		projectID = pid
 	}
 
-	tr := TraceFrom(r.Context())
 	edge, err := h.graphStore.UpsertExplicitEdge(r.Context(), pgstore.UpsertEdgeInput{
 		ProjectID:            projectID,
 		Source:               pgstore.NodeRef{Type: srcType, ID: resolvedSourceID},

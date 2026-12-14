@@ -21,9 +21,10 @@ func TestPGCreateEdgeByKeyCrossType(t *testing.T) {
 		} else {
 			r = httptest.NewRequest(method, path, nil)
 		}
-		r.Header.Set("Authorization", "Bearer dev-token")
+		r.Header.Set("Authorization", "Bearer "+testToken)
 		r.Header.Set("X-Actor", "owner")
-		r.Header.Set("X-Session", "edge-key-sess")
+		r.Header.Set("X-Session-Id", "edge-key-sess")
+		r.Header.Set("X-Client-Host", "test-host")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != want {

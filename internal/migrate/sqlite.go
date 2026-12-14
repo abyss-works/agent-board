@@ -117,9 +117,13 @@ func openSQLiteReadOnly(ctx context.Context, sqlitePath string) (*sql.DB, int, e
 		return nil, 0, fmt.Errorf("resolve source SQLite path: %w", err)
 	}
 
+	p := filepath.ToSlash(absPath)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
 	uri := (&url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(absPath),
+		Path:     p,
 		RawQuery: "mode=ro&_query_only=1&_pragma=query_only(1)&_pragma=busy_timeout(5000)",
 	}).String()
 

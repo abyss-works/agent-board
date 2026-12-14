@@ -48,6 +48,9 @@ func archiveCommand(name, summary, usage string, call func(c *client.Client, ctx
 			if err != nil {
 				return err
 			}
+			if err := checkPersonalScopeUser(c, project, false); err != nil {
+				return err
+			}
 			resp, err := call(c, ctx, project, doc)
 			if err != nil {
 				return err
@@ -110,6 +113,9 @@ func relationCommand(name, summary, usage string, call func(c *client.Client, ct
 			}
 			c, err := a.client(g, true)
 			if err != nil {
+				return err
+			}
+			if err := checkPersonalScopeUser(c, project, false); err != nil {
 				return err
 			}
 			var resp *client.Response
@@ -207,6 +213,9 @@ var docActivityCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.DocumentActivity(ctx, project, doc, p)

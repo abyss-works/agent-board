@@ -55,7 +55,7 @@ follow_up_headings 에 적은 제목의 ## 절이 있는 새 문서는 그 항�
 으로 봅니다. .agb.json 의 규칙은 agb help repo-config 로 봅니다.
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. 없으면 .agb.json 의 project
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). 없으면 .agb.json 의 project
   --kind <종류>           문서 종류. other 는 가져온 문서만. 형식은 agb help doc-format
   --date <날짜>           yyyy-mm-dd 또는 "yyyy-mm-dd HH:MM"
   --title <제목>

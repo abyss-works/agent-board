@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,6 +47,9 @@ func TestPGEnvKeepsSecretsOutOfArguments(t *testing.T) {
 // writeScript writes an executable shell script that stands in for a tool.
 func writeScript(t *testing.T, body string) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script fake tool is not executable on Windows")
+	}
 	p := filepath.Join(t.TempDir(), "tool.sh")
 	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o700); err != nil {
 		t.Fatal(err)
@@ -72,8 +76,10 @@ func TestPGSourceSnapshotUsesEnvironmentOnly(t *testing.T) {
 	if !strings.Contains(got, "|PW:topsecret|HOST:h1") || !strings.Contains(got, "--format=custom") {
 		t.Errorf("tool saw %q", got)
 	}
-	if info, _ := os.Stat(dst); info.Mode().Perm() != 0o600 {
-		t.Errorf("mode = %v", info.Mode())
+	if runtime.GOOS != "windows" {
+		if info, _ := os.Stat(dst); info.Mode().Perm() != 0o600 {
+			t.Errorf("mode = %v", info.Mode())
+		}
 	}
 	if err := src.Snapshot(context.Background(), dst); err == nil {
 		t.Error("an existing snapshot file must not be overwritten")

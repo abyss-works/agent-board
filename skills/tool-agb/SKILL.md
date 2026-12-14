@@ -41,7 +41,8 @@ agent-board는 프로젝트의 진행 상황과 목록형 상태(아이디어, �
 - 프로젝트 키: 작업 중인 저장소 최상위 `.agb.json`의 `project`를 쓴다(`agb init -p <KEY>`로 만든 파일).
   - `.agb.json`이 없으면 CLI가 키를 알 수 없다. 사용자가 알려 준 키를 명령마다 `-p <KEY>`로 준다. 키를 모르면 `agb project list`로 목록을 보여 주고 사용자에게 묻는다. 키를 추측하지 않는다.
   - 키가 정해졌는데 서버에 없으면 `agb project create <KEY> "<이름>"`으로 만든다.
-- 행위자: 자기 도구 이름(영문 소문자·숫자 1~32자, 예: `claude`, `codex`, `gemini`)을 쓴다. 서버에 미리 등록되지 않은 ID라도 첫 요청 시 `agent` 행위자로 자동 등록된다. 사람의 행위자(`owner`)는 쓰지 않는다.
+- 행위자: 자기 도구 이름(영문 소문자·숫자 1~32자, 예: `claude`, `codex`, `gemini`)을 쓴다. `--actor`를 생략하면 CLI 기본값 `owner`가 쓰이므로 에이전트는 반드시 `--actor`/`AGB_ACTOR`를 지정한다. 서버에 미리 등록되지 않은 ID라도 첫 요청 시 `agent` 행위자로 자동 등록된다. 사람의 행위자(`owner`)는 쓰지 않는다.
+- 사용자 귀속(`--user`/`AGB_USER`): 선택 옵션이며, 개인 지식 베이스(`personal` 스코프 또는 `--include-personal`)를 읽고 쓸 때는 반드시 명시적 `--user <ID>`(또는 `AGB_USER`)를 함께 준다.
 - 세션 ID: 도구가 알려 주는 세션 ID를 쓴다. 모르면 세션을 시작할 때 `<행위자>-<yyyymmdd-HHMM>`을 만들어 세션 끝까지 같은 값을 쓴다.
 - 행위자와 세션 ID는 모든 명령에 붙인다.
   - 셸 환경이 명령 사이에 유지되면 `AGB_ACTOR`, `AGB_SESSION_ID`를 한 번 export한다.
@@ -600,18 +601,21 @@ agb doc activity <PROJECT> <이름>
 PostgreSQL 모드 서버는 위 검색을 한 번의 호출로 묶은 `context`와 큐·검토·쓰기 명령을 갖는다. 같은 호출이 MCP 도구로도 있다(`agb mcp`, 아래).
 
 - 한 번에 조회: `agb context "<질문>" -p <KEY>`는 키워드·의미 검색을 합쳐 순위를 매기고 상위 항목의 본문과 연결된 이웃(양방향, 확정된 간선)을 함께 돌려준다.
+  - 개인 지식 베이스 조회는 `-p personal --user <ID>`(개인만) 또는 `--include-personal --user <ID>`(전체 프로젝트 + 개인)로 명시한다. 기본값은 `false`이며 `--user`가 없으면 사용법 오류(종료 코드 2)로 거절된다.
   - 1위와 2위의 점수 차가 하한(기본 0.15) 이상이면 1위만 나온다(`cutoff_applied`). 결과가 모자라 보이면 `--max-results`를 늘리거나 `--cutoff 1`로 컷오프를 끈다.
   - 리랭커나 임베딩이 실패하면 출력 끝에 대체 경로 알림이 붙는다. 이때 순위는 덜 정확하므로 원문을 읽어 확인한다.
   - 대체됨 문서는 `--include-superseded`를 줘야 나오고, 나오면 `대체됨 →` 줄이 최신 문서를 가리킨다.
 - 착수 가능 큐: `agb ready <KEY>`는 선행 이슈가 모두 닫히고 아무도 잡지 않은 이슈를 우선순위 순으로 보인다. 잡은 것까지 보려면 `--include-claimed`.
-- 간선 후보: `agb edge candidates`로 수집 단계가 제안한 연결을 보고, 맞으면 `agb edge confirm <ID>`, 틀리면 `agb edge reject <ID>`. 확정한 간선만 `context`의 이웃과 대체 관계에 반영된다.
+- 간선 추가·후보 검토: `agb edge add <SOURCE> <KIND> <TARGET>`으로 확정 간선을 직접 추가하고(`spec:<P>/<slug>`, `record:<P>/<name>`, `issue:<KEY>`, `epic:<KEY>`, `personal` 시 `--user` 필수), `agb edge candidates [--project <KEY|personal>]`로 수집 단계가 제안한 연결을 보고 `agb edge confirm <ID>` 또는 `agb edge reject <ID>`로 결정한다. 확정한 간선만 `context`의 이웃과 대체 관계에 반영된다.
 - 스펙·기록 조회와 쓰기:
-  - `agb spec list <KEY>`, `agb spec get <KEY> <slug>`, `agb spec put <KEY> <slug> --body-file -`로 가변 스펙을 조회하고 새 개정을 쌓는다.
+  - `agb spec list <KEY>`, `agb spec get <KEY> <slug>`, `agb spec put <KEY> <slug> --body-file -`로 가변 스펙을 조회하고 새 개정을 쌓는다(`personal` 스코프는 `--user <ID>` 필수).
   - `agb record list <KEY> [--session <세션 ID 또는 행위자/세션>] [--kind <종류>] [--include-archived]`로 불변 기록을 세션 귀속 기준으로 걸러 보고(`agb doc list -p <KEY> --session <세션>`도 지원), `agb record get <KEY> <이름>`으로 단건과 세션 귀속(`created_session`, `updated_session`)을 확인한다.
-  - `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다. `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
+  - `agb record add <KEY> <이름> --kind <종류> --body-file -`는 불변 기록을 더한다(`personal` 스코프는 `--user <ID>` 필수). `--wait`를 주면 색인이 끝난 뒤(최대 15초) 응답하고 `ingest_status`와 대체 후보가 담긴다. 쓴 직후 `context`로 찾아야 하면 `--wait`를 준다.
+  - `agb record archive <KEY> <이름>` / `agb record unarchive <KEY> <이름>`은 불변 기록의 아카이브 상태를 바꾸고 `rag_chunk`에 즉시 반영한다.
 - 에픽·마일스톤: 에픽(`agb epic ...`)으로 큰 작업을 묶는다. 마일스톤은 `planned` → `active`(`agb milestone start <ID>`) → `closed`(`agb milestone close <ID>`)로 진행한다. 배정 조건은 2절 "선택 단계: 마일스톤"을 따른다.
 - MCP: 에이전트 도구 설정에 명령 `agb`, 인자 `mcp`로 등록하면 `agb_context`, `agb_ready`, `agb_edge_candidates`, `agb_edge_decide`, `agb_spec_put`, `agb_record_add`, `agb_record_list`, `agb_span_start`, `agb_span_end`, `agb_span_list` 10개 도구가 생긴다. 인증은 CLI와 같은 환경 값을 쓴다.
   - 모든 MCP 도구는 호출마다 `1) 도구 인자 session_id -> 2) MCP 요청 _meta.session_id -> 3) 프로세스 기본 세션(AGB_SESSION_ID 또는 cli-YYYYMMDD)` 3단 우선순위로 `X-Session-Id`를 결정한다.
+  - `agb_context`, `agb_spec_put`, `agb_record_add`, `agb_record_list`에서 `project: "personal"` 또는 `include_personal: true`를 쓸 때는 호출별 `user` 인자를 명시해야 `X-User`가 전달된다(누락 시 도구 오류로 거부).
   - 명시된 `session_id`가 형식(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)을 통과하지 못하면 서버에 요청을 보내기 전에 MCP 도구 오류로 즉시 거부한다.
 
 ### 작업 구간과 Git 커밋
