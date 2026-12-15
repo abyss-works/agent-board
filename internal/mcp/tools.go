@@ -191,7 +191,8 @@ func buildTools() []tool {
 			Name:        "agb_edge_candidates",
 			Description: "List proposed graph edges (supersedes, about, depends_on, related) that wait for a confirm or reject decision.",
 			Schema: obj(nil, map[string]any{
-				"project": prop("string", "Project key filter"),
+				"project": prop("string", "Project key filter, or 'personal' (requires user)"),
+				"user":    prop("string", "User attribution id (required when project is 'personal')"),
 				"kind":    prop("string", "supersedes, about, depends_on or related"),
 				"limit":   prop("integer", "1-200, default 50"),
 			}),
@@ -199,6 +200,16 @@ func buildTools() []tool {
 				project, err := strArg(a, "project")
 				if err != nil {
 					return nil, err
+				}
+				user, err := strArg(a, "user")
+				if err != nil {
+					return nil, err
+				}
+				if model.IsPersonalScopeAlias(project) && strings.TrimSpace(user) == "" {
+					return nil, fmt.Errorf("%w: user is required when project is 'personal'", errBadArgument)
+				}
+				if strings.TrimSpace(user) != "" {
+					c = c.WithUser(strings.TrimSpace(user))
 				}
 				kind, err := strArg(a, "kind")
 				if err != nil {

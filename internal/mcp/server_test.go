@@ -123,3 +123,44 @@ func TestToolsCallAPI(t *testing.T) {
 		t.Errorf("invalid arguments must not reach the API: %v", seen)
 	}
 }
+
+func TestEdgeCandidatesPersonalScopeUser(t *testing.T) {
+	type captured struct {
+		uri  string
+		user string
+	}
+	var got []captured
+	h := func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, captured{uri: r.URL.RequestURI(), user: r.Header.Get("X-User")})
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":[],"total":0}`)
+	}
+	res := serve(t, h,
+		call(1, "agb_edge_candidates", `{"project":"personal"}`),
+		call(2, "agb_edge_candidates", `{"project":"personal","user":"alice"}`),
+		call(3, "agb_edge_candidates", `{"project":"DEMO"}`),
+	)
+	text := func(i int) (string, bool) {
+		r := res[i]["result"].(map[string]any)
+		e, _ := r["isError"].(bool)
+		return r["content"].([]any)[0].(map[string]any)["text"].(string), e
+	}
+	if s, isErr := text(0); !isErr || !strings.Contains(s, "invalid argument") {
+		t.Fatalf("personal without user must fail fast: err=%v text=%q", isErr, s)
+	}
+	if s, isErr := text(1); isErr || !strings.Contains(s, `"total":0`) {
+		t.Fatalf("personal with user failed: err=%v text=%q", isErr, s)
+	}
+	if s, isErr := text(2); isErr || !strings.Contains(s, `"total":0`) {
+		t.Fatalf("normal project without user failed: err=%v text=%q", isErr, s)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 HTTP calls, got %d: %+v", len(got), got)
+	}
+	if got[0].uri != "/v1/edges/candidates?project=personal" || got[0].user != "alice" {
+		t.Errorf("call 0 = %+v, want personal + X-User=alice", got[0])
+	}
+	if got[1].uri != "/v1/edges/candidates?project=DEMO" || got[1].user != "" {
+		t.Errorf("call 1 = %+v, want DEMO + empty X-User", got[1])
+	}
+}
