@@ -2,6 +2,22 @@
 
 버전마다 바뀐 점을 적는다. 버전은 `vX.Y.Z` 형식이며 `main` 브랜치의 병합 커밋 이름과 같다.
 
+## v0.20.0 (2026-12-15)
+
+### 서버와 API
+
+- 개인 지식 베이스 스코프(`personal`)를 도입한다(마이그레이션 `0007_personal_scope.sql`).
+  - `personal`은 예약된 프로젝트 키 별칭으로, 프로젝트 관리 경로(`/v1/projects`)의 생성·수정·삭제는 `422 personal_scope_protected`로 거절하고 기본 프로젝트 목록과 미지정 검색에서 격리한다.
+  - `personal` 스코프 요청에는 명시적 `X-User` 헤더가 필수이며(미지정 시 `422`), 첫 쓰기 시 사용자별 결정적 내부 키(`U` + 9자 해시)로 개인 프로젝트를 지연 생성(lazy provisioning)한다.
+  - 동적 작업 트래커(`issues`, `epics`, `milestones`, `messages`)에 대한 `personal` 쓰기는 `422 project_scope_required`로 차단하고, `spec`, `record`, 호환 `documents`, 그래프 간선(`GET /v1/edges/candidates`, `POST /v1/edges`)만 허용한다.
+  - `POST /v1/context/query`에 `include_personal`(기본 `false`) 옵션을 추가해 명시적 `X-User`와 함께 요청할 때만 개인 지식 베이스를 검색에 포함한다.
+- Windows 환경에서 `agb migrate --source`의 읽기 전용 SQLite URI 생성 시 드라이브 경로 앞에 `/`를 붙여 `file:///C:/...` 형식으로 올바르게 열도록 수정한다.
+
+### CLI와 MCP
+
+- `context`, `spec`, `record`, `doc`(`put`, `list`, `search`, `get`, `archive`, `unarchive`, `link`, `unlink`, `activity`), `edge`(`candidates`, `add`) 명령에서 `personal` 스코프 및 `--include-personal` 지정 시 `--user`/`AGB_USER` 누락을 사용법 오류(종료 코드 2)로 선차단한다.
+- MCP 도구(`agb_context`, `agb_spec_put`, `agb_record_add`, `agb_record_list`)에 호출별 `user` 인자와 `include_personal` 옵션을 추가한다.
+
 ## v0.19.1 (2026-12-09)
 
 ### 서버와 API
@@ -35,6 +51,7 @@
 ### CLI와 MCP
 
 - 직접 토큰 발급 명령 `agb auth token`을 더한다.
+- `--actor` 생략 시 기본 행위자를 `owner`로 전환하고, 전역 사용자 귀속 옵션 `--user`(`AGB_USER`)를 더한다.
 - `AGB_AUTH_MODE=none` 서버에 토큰 없이 요청할 수 있도록 빈 토큰 시 `Authorization` 헤더를 생략하고, 인증이 필요한 서버에서는 단일·공유 토큰 하나로 `--actor`/`X-Actor`만 달리 주어 여러 에이전트 명의를 분리 기록할 수 있게 한다.
 
 ### 웹

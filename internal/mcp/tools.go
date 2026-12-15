@@ -111,8 +111,10 @@ func buildTools() []tool {
 				"(score gap >= cutoff) only that one is returned. Prefer this over reading documents one by one.",
 			Schema: obj([]string{"query"}, map[string]any{
 				"query":              prop("string", "Natural-language question or keywords"),
-				"project":            prop("string", "Project key; omit to search all projects"),
-				"include_global":     prop("boolean", "Include global project documents (default true)"),
+				"project":            prop("string", "Project key or 'personal' (requires user); omit to search all non-personal projects"),
+				"include_global":     prop("boolean", "Include global project documents (default true; default false when project is 'personal')"),
+				"include_personal":   prop("boolean", "Include personal knowledge base scope (default false; requires user)"),
+				"user":               prop("string", "Explicit user ID for X-User (required when project is 'personal' or include_personal is true)"),
 				"source_types":       map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": []string{"issue", "activity", "spec", "record"}}},
 				"max_results":        prop("integer", "1-10, default 3"),
 				"confidence_cutoff":  prop("number", "0-1 score-gap threshold for the single-result cutoff"),
@@ -124,7 +126,25 @@ func buildTools() []tool {
 				if _, err := reqStr(a, "query"); err != nil {
 					return nil, err
 				}
-				return body(c.ContextQuery(ctx, passthrough(a, "query", "project", "include_global", "source_types", "max_results",
+				project, err := strArg(a, "project")
+				if err != nil {
+					return nil, err
+				}
+				incPersonal, err := boolArg(a, "include_personal")
+				if err != nil {
+					return nil, err
+				}
+				user, err := strArg(a, "user")
+				if err != nil {
+					return nil, err
+				}
+				if (model.IsPersonalScopeAlias(project) || incPersonal) && strings.TrimSpace(user) == "" {
+					return nil, fmt.Errorf("%w: user is required when project is 'personal' or include_personal is true", errBadArgument)
+				}
+				if strings.TrimSpace(user) != "" {
+					c = c.WithUser(strings.TrimSpace(user))
+				}
+				return body(c.ContextQuery(ctx, passthrough(a, "query", "project", "include_global", "include_personal", "source_types", "max_results",
 					"confidence_cutoff", "expand_hops", "include_archived", "include_superseded")))
 			},
 		},
@@ -221,7 +241,8 @@ func buildTools() []tool {
 			Description: "Create or revise a mutable spec document (a new revision is kept). With wait=true the call returns after indexing, " +
 				"with ingest_status and any supersedes candidates.",
 			Schema: obj([]string{"project", "slug", "content"}, map[string]any{
-				"project":        prop("string", "Project key"),
+				"project":        prop("string", "Project key or 'personal' (requires user)"),
+				"user":           prop("string", "Explicit user ID for X-User (required when project is 'personal')"),
 				"slug":           prop("string", "Spec slug"),
 				"content":        prop("string", "UTF-8 markdown body, at most 2 MiB"),
 				"title":          prop("string", "Title"),
@@ -234,6 +255,16 @@ func buildTools() []tool {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
+				}
+				user, err := strArg(a, "user")
+				if err != nil {
+					return nil, err
+				}
+				if model.IsPersonalScopeAlias(project) && strings.TrimSpace(user) == "" {
+					return nil, fmt.Errorf("%w: user is required when project is 'personal'", errBadArgument)
+				}
+				if strings.TrimSpace(user) != "" {
+					c = c.WithUser(strings.TrimSpace(user))
 				}
 				slug, err := reqStr(a, "slug")
 				if err != nil {
@@ -253,7 +284,8 @@ func buildTools() []tool {
 			Name:        "agb_record_add",
 			Description: "Append an immutable record document (decision, finding, incident, ...). With wait=true the call returns after indexing.",
 			Schema: obj([]string{"project", "name", "kind", "content"}, map[string]any{
-				"project": prop("string", "Project key"),
+				"project": prop("string", "Project key or 'personal' (requires user)"),
+				"user":    prop("string", "Explicit user ID for X-User (required when project is 'personal')"),
 				"name":    prop("string", "Unique record name"),
 				"kind":    prop("string", "Kind"),
 				"title":   prop("string", "Title"),
@@ -265,6 +297,16 @@ func buildTools() []tool {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
+				}
+				user, err := strArg(a, "user")
+				if err != nil {
+					return nil, err
+				}
+				if model.IsPersonalScopeAlias(project) && strings.TrimSpace(user) == "" {
+					return nil, fmt.Errorf("%w: user is required when project is 'personal'", errBadArgument)
+				}
+				if strings.TrimSpace(user) != "" {
+					c = c.WithUser(strings.TrimSpace(user))
 				}
 				if _, err := reqStr(a, "name"); err != nil {
 					return nil, err
@@ -286,7 +328,8 @@ func buildTools() []tool {
 			Name:        "agb_record_list",
 			Description: "List immutable record documents of a project, optionally filtered by kind or session (<session_id> or <actor>/<session_id>).",
 			Schema: obj([]string{"project"}, map[string]any{
-				"project":          prop("string", "Project key"),
+				"project":          prop("string", "Project key or 'personal' (requires user)"),
+				"user":             prop("string", "Explicit user ID for X-User (required when project is 'personal')"),
 				"kind":             prop("string", "Kind filter (comma-separated OR)"),
 				"session":          prop("string", "Session attribution filter (<session_id> or <actor>/<session_id>)"),
 				"include_archived": prop("boolean", "Include archived records"),
@@ -297,6 +340,16 @@ func buildTools() []tool {
 				project, err := reqStr(a, "project")
 				if err != nil {
 					return nil, err
+				}
+				user, err := strArg(a, "user")
+				if err != nil {
+					return nil, err
+				}
+				if model.IsPersonalScopeAlias(project) && strings.TrimSpace(user) == "" {
+					return nil, fmt.Errorf("%w: user is required when project is 'personal'", errBadArgument)
+				}
+				if strings.TrimSpace(user) != "" {
+					c = c.WithUser(strings.TrimSpace(user))
 				}
 				kind, err := strArg(a, "kind")
 				if err != nil {

@@ -290,7 +290,7 @@ func (s *Store) CompatAgenda(ctx context.Context, keys []string, limit int) (*st
 			return nil, err
 		}
 		for _, p := range projects {
-			if p.ScopeKind == "global" {
+			if p.ScopeKind != model.ScopeProject {
 				continue
 			}
 			keys = append(keys, p.Key)
@@ -666,7 +666,7 @@ func (s *Store) CompatListProjects(ctx context.Context, statuses []model.Project
 		vals[i] = string(st)
 	}
 	var total int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM project WHERE scope_kind <> 'global' AND status = ANY($1)`, vals).Scan(&total); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM project WHERE scope_kind = 'project' AND status = ANY($1)`, vals).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	var terms []string
@@ -687,7 +687,7 @@ func (s *Store) CompatListProjects(ctx context.Context, statuses []model.Project
 	if len(sorts) > 0 && sorts[0].Desc {
 		tie += " DESC"
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+projectCols+` FROM project WHERE scope_kind <> 'global' AND status = ANY($1) ORDER BY `+
+	rows, err := s.pool.Query(ctx, `SELECT `+projectCols+` FROM project WHERE scope_kind = 'project' AND status = ANY($1) ORDER BY `+
 		strings.Join(append(terms, tie), ", ")+` LIMIT $2 OFFSET $3`, vals, limit, offset)
 	if err != nil {
 		return nil, 0, err

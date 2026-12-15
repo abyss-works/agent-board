@@ -26,7 +26,7 @@ func (s *Store) CompatDigest(ctx context.Context, keys []string, since time.Time
 			return nil, err
 		}
 		for _, p := range projects {
-			if p.ScopeKind == "global" {
+			if p.ScopeKind != model.ScopeProject {
 				continue
 			}
 			keys = append(keys, p.Key)

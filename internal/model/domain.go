@@ -2,6 +2,8 @@ package model
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -9,25 +11,41 @@ import (
 	"unicode/utf8"
 )
 
-// Global scope constants for cross-project specs and records.
+// Global and personal scope constants for cross-project and user-owned specs and records.
 const (
-	GlobalProjectID  int64 = 0
-	GlobalProjectKey       = "GLOBAL"
+	GlobalProjectID    int64 = 0
+	GlobalProjectKey         = "GLOBAL"
+	PersonalScopeAlias       = "PERSONAL"
 )
 
-// ScopeKind distinguishes regular projects from the single global scope.
+// ScopeKind distinguishes regular projects from the global and personal scopes.
 type ScopeKind string
 
 const (
-	ScopeProject ScopeKind = "project"
-	ScopeGlobal  ScopeKind = "global"
+	ScopeProject  ScopeKind = "project"
+	ScopeGlobal   ScopeKind = "global"
+	ScopePersonal ScopeKind = "personal"
 )
 
 // ScopeKinds lists every valid project scope kind.
-var ScopeKinds = []ScopeKind{ScopeProject, ScopeGlobal}
+var ScopeKinds = []ScopeKind{ScopeProject, ScopeGlobal, ScopePersonal}
 
 // ParseScopeKind returns the ScopeKind named v.
 func ParseScopeKind(v string) (ScopeKind, bool) { return parseEnum(v, ScopeKinds) }
+
+// IsPersonalScopeAlias reports whether key is the reserved personal scope alias
+// (case-insensitive "personal").
+func IsPersonalScopeAlias(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(key), PersonalScopeAlias)
+}
+
+// PersonalProjectKeyForUser returns the deterministic internal project key for a
+// user's personal knowledge base scope ("U" + 9 uppercase hex chars of
+// sha256("personal:" + userID), matching ^[A-Z][A-Z0-9]{1,9}$).
+func PersonalProjectKeyForUser(userID string) string {
+	sum := sha256.Sum256([]byte("personal:" + strings.TrimSpace(userID)))
+	return "U" + strings.ToUpper(hex.EncodeToString(sum[:]))[:9]
+}
 
 // Document payload validation sentinel errors.
 var (

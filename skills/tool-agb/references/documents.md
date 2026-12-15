@@ -8,8 +8,10 @@
 
 올리는 쪽의 폴더 이름이나 문서 규칙은 agb가 알지 못하므로, 맞지 않는 문서는 올리는 쪽이 help대로 맞춘다.
 
-- 서버의 기록 문서는 원문을 고치거나 지울 수 없다. 같은 이름에 다른 원문을 올리면 거절한다. 덮어쓰려 하지 않는다.
+- 서버의 기록 문서는 원문을 고치거나 지울 수 없다(본문 상한 2MiB). 같은 이름에 다른 원문을 올리면 거절한다. 덮어쓰려 하지 않는다.
 - 프로젝트 키(`<KEY>`)는 저장소의 `.agb.json`에 있는 `project`다. `.agb.json`이 없는 저장소는 문서를 자동으로 올리지 않는다. 수동으로 올릴 때는 `-p <KEY>`를 준다.
+- 개인 지식 베이스에 저장할 때는 프로젝트 키 자리에 `personal`을 주고 명시적 `--user <ID>`(또는 `AGB_USER`)를 함께 지정한다(`agb record add personal <이름> --kind <종류> --user <ID> --body-file -`, `agb spec put personal <slug> --user <ID> --body-file -`). 개인 스코프는 기본 프로젝트 목록과 미지정 검색에서 격리된다.
+- 불변 기록 문서의 아카이브 표시는 `agb record archive <PROJECT> <이름>` / `agb record unarchive <PROJECT> <이름>`(또는 `agb doc archive` / `unarchive`)으로, 스펙·기록·이슈 간 확정 간선 추가는 `agb edge add <SOURCE> <KIND> <TARGET>`으로 수행한다.
 
 ## 올릴 문서 정하기
 

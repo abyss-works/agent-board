@@ -3,6 +3,7 @@ package pg
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -10,7 +11,7 @@ import (
 	"github.com/wsk0715/agent-board/internal/model"
 )
 
-const projectCols = `id, key, name, scope_kind, status, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id`
+const projectCols = `id, key, name, scope_kind, owner_user_id, status, created_at, updated_at, created_by, updated_by, created_session_id, updated_session_id`
 
 type projectRow struct {
 	project          model.Project
@@ -21,15 +22,19 @@ type projectRow struct {
 func scanProjectRow(row pgx.Row) (projectRow, error) {
 	var r projectRow
 	var scopeKind, status string
+	var ownerUserID *string
 	var createdAt, updatedAt time.Time
 	if err := row.Scan(
-		&r.project.ID, &r.project.Key, &r.project.Name, &scopeKind, &status,
+		&r.project.ID, &r.project.Key, &r.project.Name, &scopeKind, &ownerUserID, &status,
 		&createdAt, &updatedAt, &r.project.CreatedBy, &r.project.UpdatedBy,
 		&r.createdSessionID, &r.updatedSessionID,
 	); err != nil {
 		return projectRow{}, err
 	}
 	r.project.ScopeKind = model.ScopeKind(scopeKind)
+	if ownerUserID != nil {
+		r.project.OwnerUserID = *ownerUserID
+	}
 	r.project.Status = model.ProjectStatus(status)
 	r.project.CreatedAt = model.NewTime(createdAt)
 	r.project.UpdatedAt = model.NewTime(updatedAt)
@@ -76,9 +81,121 @@ func getProjectTx(ctx context.Context, tx pgx.Tx, key string, forUpdate bool) (m
 	return r.project, nil
 }
 
+func requireExplicitPersonalUser(tr Trace) (string, error) {
+	uid := strings.TrimSpace(tr.UserID)
+	if !tr.UserIDExplicit || uid == "" {
+		return "", violation("user", "required", "personal 스코프에는 명시적 --user 또는 X-User가 필요합니다.")
+	}
+	return uid, nil
+}
+
+// EnsurePersonalScopeTx idempotently ensures a personal knowledge base project
+// exists for userID and returns it.
+func (s *Store) EnsurePersonalScopeTx(ctx context.Context, tx pgx.Tx, tr Trace) (model.Project, error) {
+	ownerID, err := requireExplicitPersonalUser(tr)
+	if err != nil {
+		return model.Project{}, err
+	}
+	r, err := scanProjectRow(tx.QueryRow(ctx,
+		`SELECT `+projectCols+` FROM project WHERE scope_kind = 'personal' AND owner_user_id = $1`,
+		ownerID,
+	))
+	if err == nil {
+		return r.project, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, err
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO actor (id, kind, active) VALUES ($1, 'user', TRUE) ON CONFLICT (id) DO NOTHING`,
+		ownerID,
+	); err != nil {
+		return model.Project{}, err
+	}
+	actor := strings.TrimSpace(tr.Actor)
+	if actor == "" {
+		actor = ownerID
+	} else if actor != ownerID {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO actor (id, kind, active) VALUES ($1, 'agent', TRUE) ON CONFLICT (id) DO NOTHING`,
+			actor,
+		); err != nil {
+			return model.Project{}, err
+		}
+	}
+
+	key := model.PersonalProjectKeyForUser(ownerID)
+	name := "Personal (" + ownerID + ")"
+	now := s.now()
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO project (key, name, scope_kind, owner_user_id, status, next_number, created_at, updated_at, created_by, updated_by)
+		 VALUES ($1, $2, 'personal', $3, 'active', 1, $4, $4, $5, $5)
+		 ON CONFLICT DO NOTHING`,
+		key, name, ownerID, now, actor,
+	); err != nil {
+		return model.Project{}, err
+	}
+	r, err = scanProjectRow(tx.QueryRow(ctx,
+		`SELECT `+projectCols+` FROM project WHERE scope_kind = 'personal' AND owner_user_id = $1`,
+		ownerID,
+	))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Project{}, err
+	}
+	return r.project, nil
+}
+
+func resolveScopeForRead(ctx context.Context, q Querier, tr Trace, projectKey string) (model.Project, error) {
+	projectKey = model.NormalizeProjectKey(projectKey)
+	if model.IsPersonalScopeAlias(projectKey) {
+		ownerID, err := requireExplicitPersonalUser(tr)
+		if err != nil {
+			return model.Project{}, err
+		}
+		r, err := scanProjectRow(q.QueryRow(ctx,
+			`SELECT `+projectCols+` FROM project WHERE scope_kind = 'personal' AND owner_user_id = $1`,
+			ownerID,
+		))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.Project{}, ErrNotFound
+		}
+		if err != nil {
+			return model.Project{}, err
+		}
+		return r.project, nil
+	}
+	r, err := scanProjectRow(q.QueryRow(ctx, `SELECT `+projectCols+` FROM project WHERE key = $1`, projectKey))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return model.Project{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Project{}, err
+	}
+	return r.project, nil
+}
+
+func (s *Store) resolveScopeForReadTx(ctx context.Context, tx pgx.Tx, tr Trace, projectKey string) (model.Project, error) {
+	return resolveScopeForRead(ctx, tx, tr, projectKey)
+}
+
+func (s *Store) resolveScopeForWriteTx(ctx context.Context, tx pgx.Tx, tr Trace, projectKey string) (model.Project, error) {
+	projectKey = model.NormalizeProjectKey(projectKey)
+	if model.IsPersonalScopeAlias(projectKey) {
+		return s.EnsurePersonalScopeTx(ctx, tx, tr)
+	}
+	return getProjectTx(ctx, tx, projectKey, false)
+}
+
 // CreateProject creates a new project-scoped project.
 func (s *Store) CreateProject(ctx context.Context, tr Trace, in CreateProjectInput) (model.Project, error) {
 	key := model.NormalizeProjectKey(in.Key)
+	if model.IsPersonalScopeAlias(key) {
+		return model.Project{}, ErrPersonalScopeProtected
+	}
 	if err := model.ValidateProject(key, in.Name); err != nil {
 		return model.Project{}, err
 	}
@@ -182,6 +299,9 @@ func (s *Store) ListProjects(ctx context.Context, statuses []model.ProjectStatus
 // UpdateProject applies a partial update to a project.
 func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch ProjectPatch) (model.Project, error) {
 	key = model.NormalizeProjectKey(key)
+	if model.IsPersonalScopeAlias(key) {
+		return model.Project{}, ErrPersonalScopeProtected
+	}
 	var out model.Project
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
 		curRow, err := getProjectRowTx(ctx, tx, key, true)
@@ -189,6 +309,9 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 			return err
 		}
 		cur := curRow.project
+		if cur.ScopeKind == model.ScopePersonal {
+			return ErrPersonalScopeProtected
+		}
 		next := cur
 		if patch.Name != nil {
 			next.Name = *patch.Name
@@ -256,11 +379,14 @@ func (s *Store) UpdateProject(ctx context.Context, tr Trace, key string, patch P
 	return out, err
 }
 
-// DeleteProject marks a project deleted. Deleting the GLOBAL scope project is rejected.
+// DeleteProject marks a project deleted. Deleting the GLOBAL or personal scope project is rejected.
 func (s *Store) DeleteProject(ctx context.Context, tr Trace, key string) (model.Project, error) {
 	key = model.NormalizeProjectKey(key)
 	if key == model.GlobalProjectKey {
 		return model.Project{}, ErrGlobalProjectProtected
+	}
+	if model.IsPersonalScopeAlias(key) {
+		return model.Project{}, ErrPersonalScopeProtected
 	}
 	deleted := model.ProjectDeleted
 	return s.UpdateProject(ctx, tr, key, ProjectPatch{Status: &deleted})

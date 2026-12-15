@@ -43,7 +43,7 @@ func (s *Store) CompatSearch(ctx context.Context, f store.SearchFilter) ([]model
 	}
 	projectCond := func(col string) string {
 		if len(f.Projects) == 0 {
-			return ""
+			return " AND p.scope_kind <> 'personal'"
 		}
 		return " AND " + col + " = ANY(" + add(f.Projects) + ")"
 	}

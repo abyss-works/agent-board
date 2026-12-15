@@ -306,19 +306,27 @@ func (s *Store) CreateIssue(ctx context.Context, tr Trace, projectKey string, in
 		return IssueWriteResult{}, err
 	}
 
+	if model.IsPersonalScopeAlias(projectKey) {
+		return IssueWriteResult{}, ErrProjectScopeRequired
+	}
+
 	var res IssueWriteResult
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
 		var projectID int64
+		var projectScopeKind string
 		var projectStatus string
 		var nextNum int64
 		err := tx.QueryRow(ctx,
-			`SELECT id, status, next_number FROM project WHERE key = $1 FOR UPDATE`, projectKey,
-		).Scan(&projectID, &projectStatus, &nextNum)
+			`SELECT id, scope_kind, status, next_number FROM project WHERE key = $1 FOR UPDATE`, projectKey,
+		).Scan(&projectID, &projectScopeKind, &projectStatus, &nextNum)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if model.ScopeKind(projectScopeKind) != model.ScopeProject {
+			return ErrProjectScopeRequired
 		}
 		if model.ProjectStatus(projectStatus) != model.ProjectActive {
 			return ErrProjectNotActive

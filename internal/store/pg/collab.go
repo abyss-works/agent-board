@@ -1189,6 +1189,9 @@ func hydrateMessageSessions(ctx context.Context, q Querier, rows []messageRow, n
 // CreateMessage inserts a message in an active project with full routing validation.
 func (s *Store) CreateMessage(ctx context.Context, tr Trace, projectKey string, in CreateMessageInput) (model.Message, error) {
 	projectKey = model.NormalizeProjectKey(projectKey)
+	if model.IsPersonalScopeAlias(projectKey) {
+		return model.Message{}, ErrProjectScopeRequired
+	}
 	verr := &model.ValidationError{}
 	if err := model.ValidateMessage(in.To, in.Title, in.Body, in.TTL); err != nil {
 		var ve *model.ValidationError
@@ -1217,6 +1220,9 @@ func (s *Store) CreateMessage(ctx context.Context, tr Trace, projectKey string, 
 		proj, err := getProjectTx(ctx, tx, projectKey, false)
 		if err != nil {
 			return err
+		}
+		if proj.ScopeKind != model.ScopeProject {
+			return ErrProjectScopeRequired
 		}
 		if proj.Status != model.ProjectActive {
 			return ErrProjectNotActive

@@ -600,7 +600,11 @@ func getDoc(ctx context.Context, q docQ, project, name string, withContent bool,
 
 // CompatGetDocument returns a document with its content.
 func (s *Store) CompatGetDocument(ctx context.Context, project, name string) (*model.Document, error) {
-	return getDoc(ctx, s.pool, project, name, true, s.now())
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), project)
+	if err != nil {
+		return nil, err
+	}
+	return getDoc(ctx, s.pool, proj.Key, name, true, s.now())
 }
 
 func (s *Store) docResult(ctx context.Context, q docQ, project, name string, warnings []model.DocumentWarning) (*model.DocumentResult, error) {
@@ -614,19 +618,15 @@ func (s *Store) docResult(ctx context.Context, q docQ, project, name string, war
 	return &model.DocumentResult{Document: *d, Warnings: warnings}, nil
 }
 
-func (s *Store) loadProjectForWrite(ctx context.Context, tx pgx.Tx, project string) (id int64, err error) {
-	var status string
-	err = tx.QueryRow(ctx, `SELECT id, status FROM project WHERE key = $1`, model.NormalizeProjectKey(project)).Scan(&id, &status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, ErrNotFound
-	}
+func (s *Store) loadProjectForWrite(ctx context.Context, tx pgx.Tx, tr Trace, project string) (id int64, resolvedKey string, err error) {
+	proj, err := s.resolveScopeForWriteTx(ctx, tx, tr, project)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
-	if model.ProjectStatus(status) != model.ProjectActive {
-		return 0, ErrProjectNotActive
+	if proj.Status != model.ProjectActive {
+		return 0, "", ErrProjectNotActive
 	}
-	return id, nil
+	return proj.ID, proj.Key, nil
 }
 
 func (s *Store) insertDocument(ctx context.Context, tx pgx.Tx, events *[]model.Event, tr Trace, sessionPK int64, at time.Time, projectID int64, project, name string, meta model.DocumentMeta, content, hash string) (int64, error) {
@@ -663,12 +663,14 @@ func (s *Store) CompatPutDocument(ctx context.Context, tr Trace, project, name s
 	at := s.now()
 	var warnings []model.DocumentWarning
 	var created bool
+	resolvedKey := model.NormalizeProjectKey(project)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-		projectID, err := s.loadProjectForWrite(ctx, tx, project)
+		projectID, pk, err := s.loadProjectForWrite(ctx, tx, tr, project)
 		if err != nil {
 			return err
 		}
-		self := docSelf{projectID: projectID, projectKey: model.NormalizeProjectKey(project), name: name}
+		resolvedKey = pk
+		self := docSelf{projectID: projectID, projectKey: pk, name: name}
 		var stored string
 		err = tx.QueryRow(ctx, `SELECT id, sha256 FROM record_document WHERE project_id = $1 AND name = $2 FOR UPDATE`, projectID, name).Scan(&self.id, &stored)
 		exists := err == nil
@@ -692,7 +694,7 @@ func (s *Store) CompatPutDocument(ctx context.Context, tr Trace, project, name s
 			if err != nil {
 				return err
 			}
-			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, project, name, meta, in.Content, hash)
+			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, pk, name, meta, in.Content, hash)
 			if err != nil {
 				return err
 			}
@@ -707,7 +709,7 @@ func (s *Store) CompatPutDocument(ctx context.Context, tr Trace, project, name s
 		case stored != hash:
 			return &store.ImmutableError{SHA256: stored}
 		}
-		cur, err := getDoc(ctx, tx, project, name, false, at)
+		cur, err := getDoc(ctx, tx, pk, name, false, at)
 		if err != nil {
 			return err
 		}
@@ -719,7 +721,7 @@ func (s *Store) CompatPutDocument(ctx context.Context, tr Trace, project, name s
 	if err != nil {
 		return nil, false, err
 	}
-	res, err := s.docResult(ctx, s.pool, project, name, warnings)
+	res, err := s.docResult(ctx, s.pool, resolvedKey, name, warnings)
 	return res, created, err
 }
 
@@ -758,12 +760,13 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 		prep[i] = prepared{name: it.Name, in: it.DocumentInput, meta: meta, hash: sha256Hex(it.Content)}
 	}
 	at := s.now()
+	resolvedKey := model.NormalizeProjectKey(project)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-		projectID, err := s.loadProjectForWrite(ctx, tx, project)
+		projectID, pk, err := s.loadProjectForWrite(ctx, tx, tr, project)
 		if err != nil {
 			return err
 		}
-		pk := model.NormalizeProjectKey(project)
+		resolvedKey = pk
 		if len(vfields) > 0 {
 			for i := range prep {
 				if prep[i].name == "" {
@@ -801,7 +804,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 			if p.exists {
 				continue
 			}
-			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, project, p.name, p.meta, p.in.Content, p.hash)
+			id, err := s.insertDocument(ctx, tx, events, tr, sessionPK, at, projectID, pk, p.name, p.meta, p.in.Content, p.hash)
 			if err != nil {
 				return err
 			}
@@ -829,7 +832,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 			if !p.exists {
 				continue
 			}
-			cur, err := getDoc(ctx, tx, project, p.name, false, at)
+			cur, err := getDoc(ctx, tx, pk, p.name, false, at)
 			if err != nil {
 				return err
 			}
@@ -869,7 +872,7 @@ func (s *Store) CompatPutDocumentsBatch(ctx context.Context, tr Trace, project s
 	}
 	out := make([]model.DocumentResult, len(prep))
 	for i := range prep {
-		r, err := s.docResult(ctx, s.pool, project, prep[i].name, prep[i].warnings)
+		r, err := s.docResult(ctx, s.pool, resolvedKey, prep[i].name, prep[i].warnings)
 		if err != nil {
 			return nil, err
 		}
@@ -1009,10 +1012,11 @@ func scanDocs(ctx context.Context, q docQ, rows pgx.Rows, now time.Time, snippet
 // CompatListDocuments returns a page of a project's documents by name, without
 // their content, and the number of documents the project has.
 func (s *Store) CompatListDocuments(ctx context.Context, project string, limit, offset int) ([]model.Document, int, error) {
-	if _, err := s.GetProject(ctx, project); err != nil {
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), project)
+	if err != nil {
 		return nil, 0, err
 	}
-	pk := model.NormalizeProjectKey(project)
+	pk := proj.Key
 	var total int
 	if err := s.pool.QueryRow(ctx, `SELECT count(*)`+docFrom+` WHERE p.key = $1`, pk).Scan(&total); err != nil {
 		return nil, 0, err
@@ -1037,7 +1041,28 @@ func (s *Store) CompatSearchDocuments(ctx context.Context, f store.DocumentFilte
 		return fmt.Sprintf("$%d", len(args))
 	}
 	if len(f.Projects) > 0 {
-		where = append(where, "p.key = ANY("+add(f.Projects)+")")
+		tr := model.TraceFromContext(ctx)
+		resolved := make([]string, 0, len(f.Projects))
+		for _, p := range f.Projects {
+			if model.IsPersonalScopeAlias(p) {
+				proj, err := resolveScopeForRead(ctx, s.pool, tr, p)
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return nil, 0, err
+				}
+				resolved = append(resolved, proj.Key)
+			} else {
+				resolved = append(resolved, model.NormalizeProjectKey(p))
+			}
+		}
+		if len(resolved) == 0 {
+			return []model.Document{}, 0, nil
+		}
+		where = append(where, "p.key = ANY("+add(resolved)+")")
+	} else {
+		where = append(where, "p.scope_kind <> 'personal'")
 	}
 	if len(f.Kinds) > 0 {
 		kinds := make([]string, len(f.Kinds))
@@ -1092,14 +1117,16 @@ type docRow struct {
 	imported, archived bool
 }
 
-func loadDocRow(ctx context.Context, tx pgx.Tx, s *Store, project, name string) (docRow, error) {
-	r := docRow{docSelf: docSelf{projectKey: model.NormalizeProjectKey(project), name: name}}
-	pid, err := s.loadProjectForWrite(ctx, tx, project)
+func loadDocRow(ctx context.Context, tx pgx.Tx, s *Store, tr Trace, project, name string) (docRow, error) {
+	proj, err := s.resolveScopeForReadTx(ctx, tx, tr, project)
 	if err != nil {
-		return r, err
+		return docRow{}, err
 	}
-	r.projectID = pid
-	err = tx.QueryRow(ctx, `SELECT id, imported, archived FROM record_document WHERE project_id = $1 AND name = $2 FOR UPDATE`, pid, name).Scan(&r.id, &r.imported, &r.archived)
+	if proj.Status != model.ProjectActive {
+		return docRow{}, ErrProjectNotActive
+	}
+	r := docRow{docSelf: docSelf{projectID: proj.ID, projectKey: proj.Key, name: name}}
+	err = tx.QueryRow(ctx, `SELECT id, imported, archived FROM record_document WHERE project_id = $1 AND name = $2 FOR UPDATE`, proj.ID, name).Scan(&r.id, &r.imported, &r.archived)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -1114,11 +1141,13 @@ func touchDocument(ctx context.Context, tx pgx.Tx, id int64, actor string, sessi
 // CompatSetDocumentArchived marks a document archived or takes the mark off.
 func (s *Store) CompatSetDocumentArchived(ctx context.Context, tr Trace, project, name string, archived bool) (*model.DocumentResult, error) {
 	at := s.now()
+	resolvedKey := model.NormalizeProjectKey(project)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-		row, err := loadDocRow(ctx, tx, s, project, name)
+		row, err := loadDocRow(ctx, tx, s, tr, project, name)
 		if err != nil {
 			return err
 		}
+		resolvedKey = row.projectKey
 		if row.archived == archived {
 			return nil
 		}
@@ -1145,18 +1174,20 @@ func (s *Store) CompatSetDocumentArchived(ctx context.Context, tr Trace, project
 	if err != nil {
 		return nil, err
 	}
-	return s.docResult(ctx, s.pool, project, name, nil)
+	return s.docResult(ctx, s.pool, resolvedKey, name, nil)
 }
 
 // CompatChangeDocumentRelation adds or removes one relation of a document.
 func (s *Store) CompatChangeDocumentRelation(ctx context.Context, tr Trace, project, name string, kind model.RelationKind, target string, add bool) (*model.DocumentResult, error) {
 	var warnings []model.DocumentWarning
 	at := s.now()
+	resolvedKey := model.NormalizeProjectKey(project)
 	err := s.withTx(ctx, func(tx pgx.Tx, events *[]model.Event) error {
-		row, err := loadDocRow(ctx, tx, s, project, name)
+		row, err := loadDocRow(ctx, tx, s, tr, project, name)
 		if err != nil {
 			return err
 		}
+		resolvedKey = row.projectKey
 		t, err := resolveTarget(ctx, tx, row.docSelf, kind, target)
 		if err != nil {
 			return err
@@ -1219,15 +1250,19 @@ func (s *Store) CompatChangeDocumentRelation(ctx context.Context, tr Trace, proj
 	if err != nil {
 		return nil, err
 	}
-	return s.docResult(ctx, s.pool, project, name, warnings)
+	return s.docResult(ctx, s.pool, resolvedKey, name, warnings)
 }
 
 // CompatListDocumentActivity returns a page of the activity of a document, newest
 // first, and the number of records it has.
 func (s *Store) CompatListDocumentActivity(ctx context.Context, project, name string, limit, offset int) ([]model.DocumentActivity, int, error) {
-	pk := model.NormalizeProjectKey(project)
+	proj, err := resolveScopeForRead(ctx, s.pool, model.TraceFromContext(ctx), project)
+	if err != nil {
+		return nil, 0, err
+	}
+	pk := proj.Key
 	var id int64
-	err := s.pool.QueryRow(ctx, `SELECT d.id FROM record_document d JOIN project p ON p.id = d.project_id WHERE p.key = $1 AND d.name = $2`, pk, name).Scan(&id)
+	err = s.pool.QueryRow(ctx, `SELECT d.id FROM record_document d JOIN project p ON p.id = d.project_id WHERE p.key = $1 AND d.name = $2`, pk, name).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, 0, ErrNotFound
 	}

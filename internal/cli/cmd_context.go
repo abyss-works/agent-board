@@ -70,6 +70,20 @@ type contextResult struct {
 	Items         []contextItem `json:"items"`
 }
 
+func checkPersonalScopeUser(c *client.Client, project string, includePersonal bool) error {
+	needsUser := includePersonal
+	for _, p := range splitCSV(project) {
+		if model.IsPersonalScopeAlias(p) {
+			needsUser = true
+			break
+		}
+	}
+	if needsUser && strings.TrimSpace(c.User) == "" {
+		return usageErrorf("personal 스코프 또는 --include-personal 사용 시 --user <ID>(또는 AGB_USER)가 필요합니다.")
+	}
+	return nil
+}
+
 var contextCmd = &command{
 	name: "context", summary: "질문 하나로 관련 문서·이슈와 연결된 이웃을 한 번에 조회 (하이브리드 검색 + 리랭크)",
 	usage: `사용법: agb context <질문...> [옵션]
@@ -79,7 +93,9 @@ var contextCmd = &command{
 리랭커가 실패하면 순위 합산(RRF)으로 대신하고 fallback_mode 에 그 사실을 적습니다.
 
 옵션:
-  --project, -p <P>       프로젝트 키. 없으면 모든 프로젝트
+  --project, -p <P>       프로젝트 키 또는 personal(--user 필수). 없으면 개인 스코프를 제외한 모든 프로젝트
+  --include-personal      개인 지식 베이스(personal)를 검색에 포함합니다(--user 필수, 기본 false)
+  --include-global        전역 프로젝트 문서를 결과에 포함합니다(-p personal 기본 false)
   --no-global             전역 프로젝트 문서를 결과에서 뺍니다
   --type <T>              issue, activity, spec, record. 쉼표 OR
   --max-results <N>       1~10. 기본 3
@@ -93,9 +109,11 @@ var contextCmd = &command{
 		var project, types string
 		var maxResults, hops int
 		var cutoff float64
-		var noGlobal, archived, superseded bool
+		var includePersonal, includeGlobal, noGlobal, archived, superseded bool
 		fs.StringVar(&project, "project", "", "")
 		fs.StringVar(&project, "p", "", "")
+		fs.BoolVar(&includePersonal, "include-personal", false, "")
+		fs.BoolVar(&includeGlobal, "include-global", false, "")
 		fs.BoolVar(&noGlobal, "no-global", false, "")
 		fs.StringVar(&types, "type", "", "")
 		fs.IntVar(&maxResults, "max-results", 0, "")
@@ -114,8 +132,13 @@ var contextCmd = &command{
 		if project != "" {
 			req["project"] = project
 		}
+		if includePersonal {
+			req["include_personal"] = true
+		}
 		if noGlobal {
 			req["include_global"] = false
+		} else if isSet(fs, "include-global") {
+			req["include_global"] = includeGlobal
 		}
 		if t := splitCSV(types); len(t) > 0 {
 			req["source_types"] = t
@@ -137,6 +160,9 @@ var contextCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, includePersonal); err != nil {
 			return err
 		}
 		resp, err := c.ContextQuery(ctx, req)
@@ -329,8 +355,8 @@ var edgeAddCmd = &command{
 확정(confirmed) 그래프 간선을 직접 추가합니다. 이미 같은 간선이 있으면 멱등하게 확정 상태를 유지합니다.
 
 노드 형식:
-  spec:<PROJECT>/<slug>     가변 스펙 문서 (--project 지정 시 spec:<slug> 가능)
-  record:<PROJECT>/<name>   불변 기록 문서 (--project 지정 시 record:<name> 가능)
+  spec:<PROJECT>/<slug>     가변 스펙 문서 (--project 지정 시 spec:<slug> 가능, personal --user <ID> 지원)
+  record:<PROJECT>/<name>   불변 기록 문서 (--project 지정 시 record:<name> 가능, personal --user <ID> 지원)
   issue:<KEY>               이슈 (예: issue:DEMO-1)
   epic:<KEY>                에픽 (예: epic:E-1)
   <type>:<ID>               숫자 노드 ID 직접 지정
@@ -339,7 +365,7 @@ var edgeAddCmd = &command{
   supersedes, related, about, depends_on
 
 옵션:
-  --project, -p <KEY>       프로젝트 키 (생략 시 source 노드에서 자동 결정)
+  --project, -p <KEY>       프로젝트 키 또는 personal(--user 필수). 생략 시 source 노드에서 자동 결정
   --evidence <TEXT>         근거 설명
   --confidence <F>          신뢰도 (0.0~1.0)
 `,
@@ -401,6 +427,18 @@ var edgeAddCmd = &command{
 		if err != nil {
 			return err
 		}
+		personalEdge := model.IsPersonalScopeAlias(project)
+		for _, k := range []string{src.key, dst.key} {
+			if p, _, ok := strings.Cut(k, "/"); ok && model.IsPersonalScopeAlias(p) {
+				personalEdge = true
+				break
+			}
+		}
+		if personalEdge {
+			if err := checkPersonalScopeUser(c, "personal", false); err != nil {
+				return err
+			}
+		}
 		resp, err := c.CreateEdge(ctx, req)
 		if err != nil {
 			return err
@@ -422,6 +460,7 @@ var edgeCandidatesCmd = &command{
 
 수집 단계가 제안한 간선(supersedes, about, depends_on, related) 중 아직 확정하거나 거절하지 않은 것을 보입니다.
 확정한 간선만 조회 결과의 이웃과 대체 관계에 반영됩니다. agb edge confirm <ID> 또는 agb edge reject <ID> 로 결정합니다.
+--project 에는 프로젝트 키 또는 personal(--user 필수)을 쓸 수 있습니다.
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
 		fs := leafFlags("edge candidates", g)
@@ -441,6 +480,9 @@ var edgeCandidatesCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.EdgeCandidates(ctx, project, kind, limit, offset)
@@ -639,7 +681,7 @@ var specListCmd = &command{
         agb spec list -p <PROJECT> [옵션]
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
   --kind <K>              종류 필터. 쉼표 OR
   --include-archived      아카이브된 스펙도 포함
   --limit <N>             최대 200. 기본 50
@@ -667,6 +709,9 @@ var specListCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
+			return err
+		}
 		resp, err := c.ListSpecs(ctx, project, f)
 		if err != nil {
 			return err
@@ -680,6 +725,7 @@ var specPutCmd = &command{
 	usage: `사용법: agb spec put <PROJECT> <slug> --body-file <파일|-> [옵션]
 
 같은 slug 가 있으면 새 개정을 쌓습니다. 본문은 UTF-8 텍스트·마크다운 2MiB 이하입니다.
+<PROJECT>에는 프로젝트 키 또는 personal(--user 필수)을 쓸 수 있습니다.
 
 옵션:
   --title <T>             제목
@@ -719,6 +765,9 @@ var specPutCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, pos[0], false); err != nil {
+			return err
+		}
 		resp, err := c.UpsertSpec(ctx, pos[0], pos[1], in, wait)
 		if err != nil {
 			return err
@@ -733,7 +782,7 @@ var specGetCmd = &command{
         agb spec get -p <PROJECT> <slug> [--content]
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
   --content               원문만 그대로 출력합니다
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
@@ -753,6 +802,9 @@ var specGetCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.GetSpec(ctx, project, slug)
@@ -838,7 +890,7 @@ var recordListCmd = &command{
 GET /v1/projects/{key}/records. 프로젝트의 불변 기록 문서를 조회합니다.
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
   --kind <K>              종류 필터. 쉼표 OR
   --session <세션>        세션 필터 (<세션 ID> 또는 <행위자>/<세션 ID>)
   --include-archived      아카이브된 기록도 포함
@@ -868,6 +920,9 @@ GET /v1/projects/{key}/records. 프로젝트의 불변 기록 문서를 조회�
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
+			return err
+		}
 		resp, err := c.ListRecords(ctx, project, f)
 		if err != nil {
 			return err
@@ -882,7 +937,7 @@ var recordGetCmd = &command{
         agb record get -p <PROJECT> <이름> [--content]
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
   --content               원문만 그대로 출력합니다
 `,
 	run: func(a *App, ctx context.Context, g *globals, args []string) error {
@@ -902,6 +957,9 @@ var recordGetCmd = &command{
 		}
 		c, err := a.client(g, true)
 		if err != nil {
+			return err
+		}
+		if err := checkPersonalScopeUser(c, project, false); err != nil {
 			return err
 		}
 		resp, err := c.GetRecord(ctx, project, name)
@@ -928,6 +986,7 @@ var recordAddCmd = &command{
 	usage: `사용법: agb record add <PROJECT> <이름> --kind <K> --body-file <파일|-> [옵션]
 
 기록 문서는 한 번 쓰면 바꾸지 않습니다. 같은 이름이 있으면 409 입니다.
+<PROJECT>에는 프로젝트 키 또는 personal(--user 필수)을 쓸 수 있습니다.
 
 옵션:
   --kind <K>              종류(필수)
@@ -968,6 +1027,9 @@ var recordAddCmd = &command{
 		if err != nil {
 			return err
 		}
+		if err := checkPersonalScopeUser(c, pos[0], false); err != nil {
+			return err
+		}
 		resp, err := c.CreateRecord(ctx, pos[0], in, wait)
 		if err != nil {
 			return err
@@ -996,6 +1058,9 @@ func recordArchiveCommand(name, summary, usage string, call func(c *client.Clien
 			if err != nil {
 				return err
 			}
+			if err := checkPersonalScopeUser(c, project, false); err != nil {
+				return err
+			}
 			resp, err := call(c, ctx, project, recName)
 			if err != nil {
 				return err
@@ -1013,7 +1078,7 @@ var recordArchiveCmd = recordArchiveCommand("archive", "기록 문서를 아카�
 이미 아카이브 상태이면 아무것도 바꾸지 않고 성공합니다.
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
 `, func(c *client.Client, ctx context.Context, project, recName string) (*client.Response, error) {
 		return c.ArchiveRecord(ctx, project, recName)
 	})
@@ -1026,7 +1091,7 @@ var recordUnarchiveCmd = recordArchiveCommand("unarchive", "기록 문서의 아
 아카이브 상태가 아니면 아무것도 바꾸지 않고 성공합니다.
 
 옵션:
-  --project, -p <KEY>     프로젝트 키. <PROJECT> 인자 대신 줍니다
+  --project, -p <KEY>     프로젝트 키 또는 personal(--user 필수). <PROJECT> 인자 대신 줍니다
 `, func(c *client.Client, ctx context.Context, project, recName string) (*client.Response, error) {
 		return c.UnarchiveRecord(ctx, project, recName)
 	})

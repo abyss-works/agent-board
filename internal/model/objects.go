@@ -1,9 +1,26 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
+
+type traceCtxKey struct{}
+
+// WithTrace returns a copy of ctx carrying tr.
+func WithTrace(ctx context.Context, tr Trace) context.Context {
+	return context.WithValue(ctx, traceCtxKey{}, tr)
+}
+
+// TraceFromContext extracts the Trace stored by WithTrace, or returns a zero Trace.
+func TraceFromContext(ctx context.Context) Trace {
+	if ctx == nil {
+		return Trace{}
+	}
+	tr, _ := ctx.Value(traceCtxKey{}).(Trace)
+	return tr
+}
 
 // Actor is a declared user or agent profile.
 type Actor struct {
@@ -16,11 +33,12 @@ type Actor struct {
 
 // Trace carries the request attribution fields into every write.
 type Trace struct {
-	Actor      string
-	SessionID  string
-	ClientHost string
-	UserID     string
-	Model      string
+	Actor          string
+	SessionID      string
+	ClientHost     string
+	UserID         string
+	UserIDExplicit bool `json:"-"`
+	Model          string
 }
 
 // Project is a project resource.
@@ -29,6 +47,7 @@ type Project struct {
 	Key            string          `json:"key"`
 	Name           string          `json:"name"`
 	ScopeKind      ScopeKind       `json:"scope_kind,omitempty"`
+	OwnerUserID    string          `json:"owner_user_id,omitempty"`
 	Status         ProjectStatus   `json:"status"`
 	CreatedAt      Time            `json:"created_at"`
 	UpdatedAt      Time            `json:"updated_at"`

@@ -95,8 +95,10 @@ func credentialFrom(ctx context.Context) credential {
 
 // TraceFrom returns the validated trace headers of the request.
 func TraceFrom(ctx context.Context) model.Trace {
-	t, _ := ctx.Value(ctxTrace).(model.Trace)
-	return t
+	if t, ok := ctx.Value(ctxTrace).(model.Trace); ok {
+		return t
+	}
+	return model.TraceFromContext(ctx)
 }
 
 type statusWriter struct {
@@ -453,7 +455,9 @@ func (h *handler) trace(next http.Handler) http.Handler {
 				}
 			}
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTrace, t)))
+		ctx := context.WithValue(r.Context(), ctxTrace, t)
+		ctx = model.WithTrace(ctx, t)
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -503,6 +507,7 @@ func readTrace(w http.ResponseWriter, r *http.Request, withActor bool) (model.Tr
 			return t, false
 		}
 		t.UserID = userValues[0]
+		t.UserIDExplicit = true
 	}
 	modelValues := r.Header.Values(headerModel)
 	switch {

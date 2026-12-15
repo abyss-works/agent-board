@@ -219,8 +219,8 @@ const Usage = `사용법: agb <명령> [옵션]
   issue             이슈 목록·단건·생성·수정·삭제·검증·댓글·활동
   span              작업 구간 시작·종료·Git 범위 기록·목록 조회
   commit            Git 커밋 SHA 접두사로 작업 구간·이슈·세션 역조회
-  spec              스펙 목록·등록·조회
-  record            불변 기록 목록·조회·추가
+  spec              스펙 목록·등록·조회 (personal --user <ID> 지원)
+  record            불변 기록 목록·조회·추가·아카이브 (archive/unarchive, personal --user <ID> 지원)
   msg               프로젝트별 짧게 사는 메시지 넣기·목록·조회·지우기
   release           릴리즈 전 미검증 항목 점검 (release check)
   init              저장소 최상위에 .agb.json 만들기 (agb 를 지식 저장소로 씀)
@@ -228,7 +228,7 @@ const Usage = `사용법: agb <명령> [옵션]
 조회:
   context <질문>    관련 문서·이슈와 연결된 이웃을 한 번에 조회
   ready             선행 이슈가 끝났고 아직 아무도 맡지 않은 이슈 큐
-  edge              그래프 간선 후보 검토 및 확정된 간선 삭제
+  edge              그래프 간선 추가(add)·후보 검토·확정·거절·제거 (personal --user <ID> 지원)
   agenda            프로젝트별 사용자 차례, 에이전트 할 일, 대기 (별칭 next)
   digest            시점 이후 프로젝트별 변경 요약 (--since 3d)
   board             상태별 보드
