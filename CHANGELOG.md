@@ -2,11 +2,11 @@
 
 버전마다 바뀐 점을 적는다. 버전은 `vX.Y.Z` 형식이며 `main` 브랜치의 병합 커밋 이름과 같다.
 
-## v0.20.0 (예정)
+## v0.20.0 (2026-12-15)
 
 ### 서버와 API
 
-- 개인 지식 베이스 스코프(`personal`)를 도입한다(마이그레이션 `0007_personal_kb_scope.sql`).
+- 개인 지식 베이스 스코프(`personal`)를 도입한다(마이그레이션 `0007_personal_scope.sql`).
   - `personal`은 예약된 프로젝트 키 별칭으로, 프로젝트 관리 경로(`/v1/projects`)의 생성·수정·삭제는 `422 personal_scope_protected`로 거절하고 기본 프로젝트 목록과 미지정 검색에서 격리한다.
   - `personal` 스코프 요청에는 명시적 `X-User` 헤더가 필수이며(미지정 시 `422`), 첫 쓰기 시 사용자별 결정적 내부 키(`U` + 9자 해시)로 개인 프로젝트를 지연 생성(lazy provisioning)한다.
   - 동적 작업 트래커(`issues`, `epics`, `milestones`, `messages`)에 대한 `personal` 쓰기는 `422 project_scope_required`로 차단하고, `spec`, `record`, 호환 `documents`, 그래프 간선(`GET /v1/edges/candidates`, `POST /v1/edges`)만 허용한다.
