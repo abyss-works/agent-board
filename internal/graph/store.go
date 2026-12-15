@@ -334,6 +334,8 @@ func (s *Store) ListCandidatesPaged(ctx context.Context, filter pg.CandidateFilt
 	if strings.TrimSpace(filter.Project) != "" {
 		args = append(args, model.NormalizeProjectKey(filter.Project))
 		conds = append(conds, fmt.Sprintf("p.key = $%d", len(args)))
+	} else {
+		conds = append(conds, "p.scope_kind <> 'personal'")
 	}
 	if filter.Kind != "" {
 		args = append(args, string(filter.Kind))

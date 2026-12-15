@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -159,5 +160,101 @@ func TestPGPersonalScopeHTTPContracts(t *testing.T) {
 	}, "alice")
 	if rec.Code != http.StatusCreated {
 		t.Errorf("POST /v1/edges project=personal with X-User: status=%d want 201 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPGPersonalScopeEdgeCandidatesIsolatedWhenUnscoped(t *testing.T) {
+	h, pgs := newPGFullStackTestHandler(t, nil)
+
+	doReq := func(method, path string, body any, xUser string) *httptest.ResponseRecorder {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatalf("encode body: %v", err)
+			}
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("X-Actor", "owner")
+		req.Header.Set("X-Session-Id", "sess-personal-cand-1")
+		req.Header.Set("X-Client-Host", "test-host")
+		if xUser != "" {
+			req.Header.Set("X-User", xUser)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := doReq(http.MethodPost, "/v1/projects/personal/records", map[string]any{
+		"name": "cand-note.md", "kind": "note", "title": "Cand Note", "content": "personal candidate note",
+	}, "alice")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST personal record: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var createdRec struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdRec); err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+
+	rec = doReq(http.MethodPut, "/v1/projects/personal/specs/cand-spec", map[string]any{
+		"kind": "spec", "title": "Cand Spec", "content": "# Cand Spec\n",
+	}, "alice")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT personal spec: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var createdSpec struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &createdSpec); err != nil {
+		t.Fatalf("decode spec: %v", err)
+	}
+
+	ctx := context.Background()
+	var projID int64
+	if err := pgs.Pool().QueryRow(ctx, `SELECT id FROM project WHERE scope_kind = 'personal' AND owner_user_id = 'alice'`).Scan(&projID); err != nil {
+		t.Fatalf("query personal project id: %v", err)
+	}
+	if _, err := pgs.Pool().Exec(ctx, `
+		INSERT INTO graph_edge (project_id, source_type, source_id, kind, target_type, target_id, origin, status, confidence, evidence, created_by)
+		VALUES ($1, 'spec', $2, 'supersedes', 'record', $3, 'inferred', 'candidate', 0.85, 'inferred candidate', 'system')
+	`, projID, createdSpec.ID, createdRec.ID); err != nil {
+		t.Fatalf("insert candidate edge: %v", err)
+	}
+
+	// Unscoped GET /v1/edges/candidates must exclude personal scope candidates.
+	rec = doReq(http.MethodGet, "/v1/edges/candidates", nil, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET unscoped /v1/edges/candidates: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var unscopedResp struct {
+		Total int `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &unscopedResp); err != nil {
+		t.Fatalf("decode unscoped candidates: %v", err)
+	}
+	if unscopedResp.Total != 0 {
+		t.Fatalf("unscoped /v1/edges/candidates leaked personal candidate: total=%d body=%s", unscopedResp.Total, rec.Body.String())
+	}
+
+	// Scoped GET /v1/edges/candidates?project=personal with explicit X-User returns the candidate.
+	rec = doReq(http.MethodGet, "/v1/edges/candidates?project=personal", nil, "alice")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET scoped personal /v1/edges/candidates: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var scopedResp struct {
+		Total int `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &scopedResp); err != nil {
+		t.Fatalf("decode scoped candidates: %v", err)
+	}
+	if scopedResp.Total != 1 {
+		t.Fatalf("scoped personal /v1/edges/candidates: total=%d want 1 body=%s", scopedResp.Total, rec.Body.String())
 	}
 }
